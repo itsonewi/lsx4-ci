@@ -49,6 +49,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release \
             -DEXECUTOR_ANDROID_RUNTIME_SHELL=ON \
             -DEXECUTOR_ANDROID_NATIVE_CORE_PROBE_NO_DESKTOP_MEDIA_USB=ON \
+            -DEXECUTOR_ANDROID_NATIVE_CORE_PROBE_ENABLE_AVPLAYER=OFF \
             2>&1 | tail -60
 
       - name: Build lsx4_executor_android
