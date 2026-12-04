@@ -88,9 +88,10 @@ jobs:
           /usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP_PATH/Info.plist"
           /usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP_PATH/Info.plist"
           size=$(stat -f%z "$IPA_PATH")
-          echo "ipa size: $size bytes"
-          if [ "$size" -lt 20000 ]; then
-            echo "error: ipa is suspiciously small ($size bytes)" >&2
+          binary=$(stat -f%z "$APP_PATH/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP_PATH/Info.plist")")
+          echo "ipa size: $size bytes, app binary: $binary bytes"
+          if [ "$binary" -lt 20000 ]; then
+            echo "error: app binary is suspiciously small ($binary bytes)" >&2
             exit 1
           fi
 
