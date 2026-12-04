@@ -1,0 +1,130 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="game_move_selected">%1$s seleccionado. Arrástralo o toca la posición de destino.</string>
+    <string name="game_move_completed">%1$s movido</string>
+    <string name="library_hold_hint">Mantén: 2 s seleccionar · 4 s no jugable · 5 s jugable. Arrastra la selección o toca su destino.</string>
+    <string name="library_hold_hint_dismiss">Ocultar ayuda de gestos de la lista</string>
+    <string name="game_hold_countdown">Objetivo de pulsación: %1$d s</string>
+    <string name="app_name">LSX4</string>
+    <string name="library_scanning">Buscando juegos instalados…</string>
+    <string name="library_found">Juegos encontrados: %1$d</string>
+    <string name="library_empty_status">No se encontraron juegos</string>
+    <string name="library_empty">No hay juegos instalados. Usa + para importar una carpeta extraída o un PKG.</string>
+    <string name="menu_import_directory">Importar carpeta</string>
+    <string name="menu_import_pkg">Importar PKG</string>
+    <string name="menu_settings">Ajustes</string>
+    <string name="menu_add">Añadir juego</string>
+    <string name="menu_remove_game">Eliminar el juego seleccionado</string><string name="game_remove_title">¿Eliminar el juego?</string><string name="game_remove_message">¿Eliminar %1$s y sus archivos instalados de este dispositivo?</string><string name="game_remove_confirm">Eliminar</string><string name="game_removing">Eliminando %1$s…</string><string name="game_removed">%1$s eliminado</string><string name="game_remove_failed">No se pudo eliminar %1$s</string>
+    <string name="game_selected_for_removal">%1$s seleccionado para eliminar</string><string name="game_selection_cleared">Selección de %1$s cancelada</string><string name="game_marked_unsupported">%1$s marcado como no jugable</string><string name="game_marked_supported">%1$s marcado como jugable</string>
+    <string name="game_status_unclassified">Sin clasificar</string><string name="game_status_unsupported">No jugable</string><string name="game_status_supported">Jugable</string>
+    <string name="game_item_accessibility">%1$s, %2$s. %3$s.</string>
+    <string name="metadata_only">Solo metadatos · falta eboot</string>
+    <string name="settings_title">Ajustes</string>
+    <string name="settings_subtitle">Los cambios se guardan automáticamente</string>
+    <string name="section_general">General</string>
+    <string name="language">Idioma de la aplicación</string>
+    <string name="category_graphics">Gráficos</string>
+    <string name="category_graphics_summary">GPU, resolución y parches</string>
+    <string name="category_audio">Audio</string><string name="category_audio_summary">Salida de audio</string>
+    <string name="category_controls">Controles</string><string name="category_controls_summary">Controles en pantalla</string>
+    <string name="category_cache">Caché</string><string name="category_cache_summary">Caché de bloques compilados</string>
+    <string name="category_other">Otros</string><string name="category_other_summary">HUD de depuración</string>
+    <string name="graphics_gpu">GPU</string><string name="graphics_gpu_summary">API gráfica y familia del dispositivo</string>
+    <string name="graphics_patches">Parches</string><string name="graphics_patches_summary">Parches gráficos por juego</string>
+    <string name="graphics_resolution">Resolución de renderizado interna</string>
+    <string name="graphics_upscaled_output_resolution">Resolución de salida reescalada</string>
+    <string name="gpu_vulkan">Vulkan (Snapdragon, Mali potente)</string><string name="gpu_opengl">OpenGL (Mali, otros)</string>
+    <string name="gpu_opengl_pending">En desarrollo</string>
+    <string name="audio_enable">Activar salida de audio</string>
+    <string name="controls_enable">Mostrar controles en pantalla</string><string name="controls_hint">Se ocultan al conectar un mando físico.</string>
+    <string name="controls_opacity">Opacidad de los controles</string>
+    <string name="cache_enable">Caché persistente de bloques compilados</string><string name="cache_hint">Reutiliza bloques compilados en lanzamientos posteriores.</string>
+    <string name="debug_hud">HUD de depuración</string>
+    <string name="test_mode">Modo de prueba</string>
+    <string name="test_mode_hint">Activa los diagnósticos de depuración e instala el módulo de audio NGS2 incluido. Reinicia cualquier juego en ejecución después de cambiar esta opción.</string>
+    <string name="test_mode_module_unavailable">El APK de depuración no contiene libSceNgs2.sprx. Configura la ruta del módulo de shad4pc al compilar.</string>
+    <string name="test_mode_audio_ready">Modo de prueba activado. El módulo de audio NGS2 está listo.</string>
+    <string name="test_mode_user_audio_ready">Modo de prueba activado. Se usa el módulo de audio NGS2 instalado anteriormente por el usuario.</string>
+    <string name="test_mode_audio_failed">No se pudo activar el modo de prueba: %1$s</string>
+    <string name="test_mode_disabled">Modo de prueba desactivado. Se eliminó cualquier módulo de audio NGS2 gestionado por la compilación de depuración.</string>
+    <string name="patch_select_game">Juego</string><string name="patch_no_games">No hay juegos con parches incluidos.</string>
+    <string name="patch_dynamic_shadows">Sombras dinámicas</string><string name="patch_ssao">Oclusión ambiental (SSAO)</string><string name="patch_motion_blur">Desenfoque de movimiento</string><string name="patch_depth_of_field">Profundidad de campo</string>
+    <string name="patch_enabled">Activado</string><string name="patch_disabled">Desactivado para rendimiento</string>
+    <string name="back">Atrás</string><string name="import_cancelled">Importación cancelada</string><string name="operation_wait">Espera a que termine la operación actual</string><string name="import_wait_before_launch">Espera a que termine la importación antes de iniciar</string><string name="folder_picker_unavailable">El selector de carpetas no está disponible</string><string name="file_picker_unavailable">El selector de archivos no está disponible</string><string name="hud_metrics">métricas</string>
+    <string name="import_checking_directory">Comprobando el juego extraído…</string><string name="import_copying_pkg">Copiando PKG…</string><string name="scan_error">No se pudo analizar la biblioteca de juegos</string><string name="import_already_running">Ya hay otra importación en curso</string><string name="import_error">Error de importación</string>
+    <string name="import_directory_success">Importado: %1$s (%2$s), %3$d archivos, %4$s</string><string name="import_pkg_copied">PKG copiado (%1$s), comprobando…</string><string name="import_pkg_registered">PKG registrado: %1$s. eboot.bin está disponible.</string><string name="import_pkg_metadata_only">Metadatos PKG importados: %1$s. eboot/PFS retail aún no se ha extraído, por lo que esta entrada no se puede iniciar.</string><string name="import_copy_progress">Copiando: %1$d archivos, %2$s</string><string name="import_pkg_copy_progress">Copiando PKG: %1$s</string>
+    <string name="game_activity_unavailable">La pantalla del juego no está disponible en esta compilación</string><string name="another_game_active">Ya hay otro juego en ejecución. Ciérralo por completo antes de cambiar de juego.</string>
+    <string name="hud_external_controller">Mando externo: %1$s | controles en pantalla ocultos</string><string name="hud_controller_disconnected">Mando externo desconectado</string><string name="hud_collapse">Contraer métricas</string><string name="hud_expand">Expandir métricas</string><string name="hud_frame_waiting">Fotograma: esperando una imagen estable</string><string name="hud_stats_pending">00:00  AArch64 JIT | esperando estadísticas</string>
+    <string name="hud_cache_checking">Caché: comprobando datos existentes / preparando una caché nueva</string><string name="hud_cache_disabled">Caché desactivada</string><string name="hud_runtime_waiting">bloques/recursos: esperando el runtime</string><string name="hud_cache_waiting">Caché: esperando telemetría ampliada</string><string name="hud_cache_old_and_new">Usando la caché existente y creando una nueva caché detectada</string><string name="hud_cache_old">Usando la caché existente</string><string name="hud_cache_new">Creando una caché nueva</string><string name="hud_frame_verified">Fotograma estable verificado @ %1$02d:%2$02d</string>
+    <string name="launching_game">Iniciando AArch64 JIT: %1$s</string>
+    <string name="select_runtime">Seleccionar entorno de ejecución</string>
+    <string name="initialize">Inicializar</string>
+    <string name="scan_games">Buscar juegos</string>
+    <string name="present_test">Probar imagen</string>
+    <string name="audio_probe">Probar audio</string>
+    <string name="runtime_not_loaded">El entorno de ejecución no está cargado.</string>
+    <string name="surface_not_attached">La superficie no está conectada.</string>
+    <string name="surface_detached">Superficie desconectada.</string>
+    <string name="surface_detach_failed">No se pudo desconectar la superficie: %1$s</string>
+    <string name="aarch64_jit">JIT AArch64</string>
+    <string name="guest_cpu_backend_current">JIT AArch64 actual</string>
+    <string name="guest_cpu_backend_fex_experimental">FEX (experimental)</string>
+    <string name="optimization_guest_cpu_backend">Backend de CPU invitada</string>
+    <string name="optimization_guest_cpu_backend_hint">Current es la opción segura predeterminada. FEX es un backend experimental solo para el invitado y se aplica al reiniciar el proceso del juego. Las compilaciones incompatibles informan explícitamente el retorno a Current.</string>
+    <string name="controls_gamepad_hint">Al conectar un mando compatible, el control en pantalla se oculta automáticamente. Se admiten mandos.</string>
+    <string name="resolution_native">Nativa (dispositivo)</string>
+    <string name="resolution_upscale_150">Escala 1,5× (2880×1620)</string>
+    <string name="audio_ngs2_module_ready">Módulo de audio NGS2 instalado. Se usará al iniciar el próximo juego.</string>
+    <string name="audio_ngs2_module_missing">Falta el módulo de audio NGS2. Los juegos que usan NGS2 no tendrán sonido.</string>
+    <string name="audio_import_ngs2_module">Importar libSceNgs2.sprx</string>
+    <string name="audio_ngs2_module_hint">Importa solo un módulo de firmware descifrado de tu propia PlayStation 4. Reinicia el juego tras importarlo; no es necesario reiniciar la aplicación.</string>
+    <string name="audio_ngs2_import_success">Módulo de audio NGS2 importado. Reinicia el juego para activar el sonido.</string>
+    <string name="audio_ngs2_import_failed">No se pudo importar el módulo de audio NGS2: %1$s</string>
+    <string name="audio_ngs2_error_directory">No se pudo crear el directorio de módulos del sistema</string>
+    <string name="audio_ngs2_error_open">No se pudo abrir el archivo seleccionado</string>
+    <string name="audio_ngs2_error_size">El módulo seleccionado es demasiado grande</string>
+    <string name="audio_ngs2_error_name">Selecciona el módulo de firmware llamado %1$s</string>
+    <string name="audio_ngs2_error_format">El archivo seleccionado no es un módulo de PS4 descifrado</string>
+    <string name="game_menu_title">Controles rápidos</string>
+    <string name="game_menu_hint">Desliza a la derecha o toca fuera para cerrar</string>
+    <string name="game_menu_open">Abrir controles rápidos</string>
+    <string name="game_menu_close">Cerrar controles rápidos</string>
+    <string name="game_menu_overlay">Controles en pantalla</string>
+    <string name="game_menu_opacity">Opacidad de los controles</string>
+    <string name="game_menu_opacity_value">%1$d%%</string>
+    <string name="game_menu_exit">Salir a la biblioteca</string>
+    <string name="category_managed_optimizations">Optimizaciones administradas</string>
+    <string name="category_managed_optimizations_summary">Rutas ARM rápidas opcionales con posibles incompatibilidades</string>
+    <string name="optimization_arm_gpu_fast_path">Ruta rápida ARM GPU</string>
+    <string name="optimization_arm_gpu_fast_path_hint">Envía las constantes de sombreado mediante memoria GPU directa y elimina el diagnóstico de Funnel de cada draw y submit. Puede mejorar el rendimiento, pero algunos controladores pueden mostrar errores gráficos o fallos. Reinicia el juego después de cambiarla.</string>
+    <string name="optimization_coarse_fragment_2x2">Sombreado de fragmentos 2×2</string>
+    <string name="optimization_coarse_fragment_2x2_hint">Ejecuta una invocación del fragment shader por cada grupo de píxeles 2×2. Puede reducir mucho la carga de la GPU, pero disminuye el detalle fino y puede alterar algunos efectos. Reinicia el juego después de cambiarla.</string>
+    <string name="optimization_disable_vk_robustness">Desactivar comprobaciones Vulkan robustness</string>
+    <string name="optimization_disable_vk_robustness_hint">Elimina la protección de límites de búferes e imágenes de la GPU. Puede acelerar juegos con sombreadores pesados, pero un acceso inválido puede corromper los gráficos o bloquear el controlador. Reinicia el juego después de cambiarla.</string>
+    <string name="controls_customize_overlay">Personalizar controles en pantalla</string>
+    <string name="controls_customize_overlay_summary">Mueve, redimensiona, oculta o restaura cada control.</string>
+    <string name="controls_optional_buttons">Botones opcionales</string>
+    <string name="controls_show_share">Mostrar Share</string>
+    <string name="controls_show_ps">Mostrar PS</string>
+    <string name="controls_show_touchpad">Mostrar panel táctil</string>
+    <string name="controls_phone_triggers">Gatillos del teléfono</string>
+    <string name="controls_phone_trigger_left">Gatillo izquierdo del teléfono</string>
+    <string name="controls_phone_trigger_right">Gatillo derecho del teléfono</string>
+    <string name="controls_phone_trigger_hint">Pulsa Detectar y después el gatillo físico. Una pulsación larga borra la asignación. La detección no depende del modelo del teléfono.</string>
+    <string name="controls_trigger_detect">Detectar gatillo</string>
+    <string name="controls_trigger_press_now">Pulsa el gatillo ahora…</string>
+    <string name="controls_trigger_detected">Detectado: %1$s</string>
+    <string name="overlay_editor_select_hint">Selecciona un control</string>
+    <string name="overlay_editor_selected">Seleccionado: %1$s</string>
+    <string name="overlay_editor_hide">Ocultar</string>
+    <string name="overlay_editor_add">Añadir</string>
+    <string name="overlay_editor_reset">Restablecer</string>
+    <string name="overlay_editor_done">Listo</string>
+    <string name="overlay_editor_none_hidden">Todos los controles ya están visibles.</string>
+    <string name="overlay_editor_reset_confirm">¿Restaurar posiciones, tamaños y visibilidad predeterminados?</string>
+    <string name="overlay_editor_gesture_hint">Arrastra para mover · pellizca para cambiar el tamaño · recupera controles ocultos con Añadir</string>
+    <string name="loading_active">Todo bien, cargando</string>
+    <string name="loading_waiting">Esperando al juego. Sin error confirmado</string>
+    <string name="loading_failed">Error detectado. Puedes cerrar el juego</string>
+    <string name="loading_blocks">Bloques: %1$,d</string>
+</resources>
