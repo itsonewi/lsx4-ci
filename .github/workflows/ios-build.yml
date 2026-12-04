@@ -1,0 +1,123 @@
+name: ios ipa
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_core:
+        description: Also try to compile the Funnel ARM renderer core for iOS
+        type: boolean
+        default: false
+      marketing_version:
+        description: CFBundleShortVersionString for the packaged app
+        type: string
+        default: "1.0"
+  push:
+    branches: [main]
+    paths:
+      - "ios/**"
+      - "scripts/package-ios-ipa.sh"
+      - ".github/workflows/ios-build.yml"
+
+env:
+  IOS_DEPLOYMENT_TARGET: "15.0"
+
+jobs:
+  ipa:
+    name: build unsigned ipa
+    runs-on: macos-14
+    timeout-minutes: 120
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain report
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcode-select -p
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun --sdk iphoneos --show-sdk-path
+          cmake --version | head -1
+          ninja --version
+
+      - name: Configure iOS project
+        run: |
+          set -euo pipefail
+          BUILD_NUMBER="${GITHUB_RUN_NUMBER}"
+          REVISION="${GITHUB_SHA:0:12}"
+          VERSION="${{ github.event.inputs.marketing_version || '1.0' }}"
+          echo "LSX4_IOS_MARKETING_VERSION=${VERSION}" >> "$GITHUB_ENV"
+          cmake -S ios -B build-ios -G Ninja \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="${IOS_DEPLOYMENT_TARGET}" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLSX4_IOS_BUILD_REVISION="${REVISION}" \
+            -DLSX4_IOS_BUILD_NUMBER="${BUILD_NUMBER}" \
+            -DLSX4_IOS_MARKETING_VERSION="${VERSION}" \
+            -DLSX4_IOS_DEPLOYMENT_TARGET="${IOS_DEPLOYMENT_TARGET}" \
+            -DLSX4_IOS_BUILD_CORE="${{ github.event.inputs.build_core == 'true' && 'ON' || 'OFF' }}" \
+            2>&1 | tee build-ios-configure.log
+
+      - name: Build app bundle
+        run: |
+          set -o pipefail
+          cmake --build build-ios --target LSX4 -j"$(sysctl -n hw.ncpu)" \
+            2>&1 | tee build-ios.log
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP_PATH="$(find build-ios -maxdepth 3 -name 'LSX4.app' -type d | head -1)"
+          if [ -z "$APP_PATH" ]; then
+            echo "error: LSX4.app was not produced" >&2
+            find build-ios -maxdepth 3 -name '*.app' -o -maxdepth 2 -name 'LSX4' | head -20
+            exit 1
+          fi
+          IPA_NAME="LSX4-${LSX4_IOS_MARKETING_VERSION}-${GITHUB_RUN_NUMBER}-unsigned.ipa"
+          bash scripts/package-ios-ipa.sh "$APP_PATH" "$PWD/$IPA_NAME"
+          echo "IPA_PATH=$PWD/$IPA_NAME" >> "$GITHUB_ENV"
+          echo "APP_PATH=$APP_PATH" >> "$GITHUB_ENV"
+
+      - name: Verify IPA contents
+        run: |
+          set -euo pipefail
+          unzip -l "$IPA_PATH" | head -20
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_PATH/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP_PATH/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP_PATH/Info.plist"
+          size=$(stat -f%z "$IPA_PATH")
+          echo "ipa size: $size bytes"
+          if [ "$size" -lt 20000 ]; then
+            echo "error: ipa is suspiciously small ($size bytes)" >&2
+            exit 1
+          fi
+
+      - name: Compile error summary
+        if: failure()
+        run: |
+          set -o pipefail
+          for log in build-ios-configure.log build-ios.log; do
+            [ -f "$log" ] || continue
+            echo "=== $log ==="
+            grep -nE "error:|CMake Error|fatal error" "$log" | head -60 || echo "(no compiler errors)"
+          done
+
+      - name: Upload IPA
+        if: always() && env.IPA_PATH != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: lsx4-ios-unsigned-ipa
+          path: ${{ env.IPA_PATH }}
+          if-no-files-found: error
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lsx4-ios-build-logs
+          path: |
+            build-ios.log
+            build-ios-configure.log
+          if-no-files-found: ignore

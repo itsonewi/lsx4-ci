@@ -1,32 +1,35 @@
 {
-  "version": 9,
+  "version": 6,
   "cmakeMinimumRequired": {
     "major": 3,
-    "minor": 30,
+    "minor": 24,
     "patch": 0
   },
   "configurePresets": [
     {
-      "name": "android-arm64-release",
-      "displayName": "LSX4 Android arm64 runtime",
+      "name": "ios-arm64-release",
+      "displayName": "LSX4 iOS arm64 (unsigned IPA)",
       "generator": "Ninja",
-      "binaryDir": "${sourceDir}/build/android-arm64-release",
+      "binaryDir": "${sourceDir}/build/ios-arm64-release",
       "cacheVariables": {
-        "CMAKE_TOOLCHAIN_FILE": "$env{ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake",
-        "ANDROID_ABI": "arm64-v8a",
-        "ANDROID_PLATFORM": "android-26",
+        "CMAKE_SYSTEM_NAME": "iOS",
+        "CMAKE_OSX_SYSROOT": "iphoneos",
+        "CMAKE_OSX_ARCHITECTURES": "arm64",
+        "CMAKE_OSX_DEPLOYMENT_TARGET": "15.0",
         "CMAKE_BUILD_TYPE": "Release",
-        "EXECUTOR_ANDROID_RUNTIME_SHELL": "ON",
-        "EXECUTOR_ANDROID_NATIVE_CORE_PROBE_NO_DESKTOP_MEDIA_USB": "ON"
+        "LSX4_IOS_DEPLOYMENT_TARGET": "15.0",
+        "LSX4_IOS_MARKETING_VERSION": "1.0",
+        "LSX4_IOS_BUILD_REVISION": "local",
+        "LSX4_IOS_BUILD_CORE": "OFF"
       }
     }
   ],
   "buildPresets": [
     {
-      "name": "android-arm64-release",
-      "configurePreset": "android-arm64-release",
+      "name": "ios-arm64-release",
+      "configurePreset": "ios-arm64-release",
       "targets": [
-        "lsx4_executor_android"
+        "LSX4"
       ]
     }
   ]
