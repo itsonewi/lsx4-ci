@@ -58,6 +58,8 @@ add_library(lsx4_apple_console_runtime STATIC ${CONSOLE_SOURCES}
     "${CMAKE_CURRENT_LIST_DIR}/AppleGuestPatchWrite.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/AppleFexPoolFallback.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/ApplePkgExtractFallback.c"
+    "${CMAKE_CURRENT_LIST_DIR}/AppleConsoleLinkFallbacks.cpp"
+    "${LSX4_ROOT}/LSX4iOS/NativeOverrides/producer_readback_bridge.cpp"
     "${LSX4_ROOT}/LSX4iOS/App/LSX4CrashCapture.mm"
     "${CMAKE_CURRENT_BINARY_DIR}/apple_scm_rev.cpp"
     "${LSX4_ROOT}/src/executor/native_runtime_api.cpp"
