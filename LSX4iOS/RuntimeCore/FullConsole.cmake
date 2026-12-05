@@ -122,7 +122,7 @@ if(LSX4_APPLE_FULL_CONSOLE_LINK_PROBE)
             set(CMAKE_Swift_COMPILER_TARGET "arm64-apple-ios${CMAKE_OSX_DEPLOYMENT_TARGET}")
             enable_language(Swift)
             add_library(lsx4_console_overlay STATIC
-                "${LSX4_ROOT}/LSX4iOS/LSX4iOS/DualShockOverlayView.swift"
+                "${CMAKE_CURRENT_SOURCE_DIR}/DualShockOverlayView.swift"
                 "${CMAKE_CURRENT_SOURCE_DIR}/FullConsoleLibrary.swift")
             set_target_properties(lsx4_console_overlay PROPERTIES
                 Swift_LANGUAGE_VERSION 5 Swift_COMPILATION_MODE wholemodule)
