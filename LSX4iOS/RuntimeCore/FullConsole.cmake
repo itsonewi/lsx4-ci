@@ -182,6 +182,7 @@ if(LSX4_APPLE_FULL_CONSOLE_LINK_PROBE)
         target_link_libraries(lsx4_full_console_link_probe PRIVATE Boost::headers tsl::robin_map
             Vulkan::Headers Dear_ImGui magic_enum::magic_enum xxHash::xxhash)
         target_include_directories(lsx4_full_console_link_probe PRIVATE "${APPLE_NATIVE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/Tests"
             "${LSX4_ROOT}/LSX4iOS/App"
             "${LSX4_ROOT}/LSX4iOS/NativeOverrides/Include"
             "${CMAKE_CURRENT_SOURCE_DIR}/Compatibility"
