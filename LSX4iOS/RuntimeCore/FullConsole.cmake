@@ -75,6 +75,7 @@ target_compile_definitions(lsx4_apple_console_runtime PRIVATE
 target_compile_definitions(Dear_ImGui PRIVATE
     IMGUI_USER_CONFIG="${LSX4_ARM_DESKTOP_SOURCE_DIR}/imgui/imgui_config.h")
 target_include_directories(lsx4_apple_console_runtime PRIVATE
+    "${LSX4_ROOT}/LSX4iOS/NativeOverrides/Include"
     "${LSX4_ROOT}" "${LSX4_ROOT}/src" "${LSX4_FUNNEL_ROOT}/src" "${LSX4_FUNNEL_ROOT}"
     "${LSX4_DEPENDENCY_ROOT}" "${CMAKE_CURRENT_LIST_DIR}" "${CMAKE_CURRENT_LIST_DIR}/Compatibility"
     "${LSX4_DEPENDENCY_ROOT}/externals/tracy/public"
@@ -170,6 +171,7 @@ if(LSX4_APPLE_FULL_CONSOLE_LINK_PROBE)
             Vulkan::Headers Dear_ImGui magic_enum::magic_enum xxHash::xxhash)
         target_include_directories(lsx4_full_console_link_probe PRIVATE "${APPLE_NATIVE}"
             "${LSX4_ROOT}/LSX4iOS/App"
+            "${LSX4_ROOT}/LSX4iOS/NativeOverrides/Include"
             "${CMAKE_CURRENT_SOURCE_DIR}/Compatibility"
             "${LSX4_DEPENDENCY_ROOT}/externals/tracy/public")
         if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
