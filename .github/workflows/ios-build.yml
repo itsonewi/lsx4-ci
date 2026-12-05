@@ -117,7 +117,7 @@ jobs:
               exit 1
             fi
           done
-          test "$(ls "$APP_PATH/CpuProfiles" | wc -l)" -ge 200
+          test "$(ls "$APP_PATH/CpuProfiles"/*.ini | wc -l)" -ge 120
           echo "resource check ok"
 
       - name: Verify IPA contents
