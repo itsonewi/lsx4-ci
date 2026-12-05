@@ -106,6 +106,20 @@ jobs:
             exit 1
           fi
 
+      - name: Verify runtime resources
+        run: |
+          set -euo pipefail
+          echo "CpuProfiles:    $(ls "$APP_PATH/CpuProfiles" | wc -l)"
+          echo "LocalLaunch:    $(ls "$APP_PATH/CpuProfiles/LocalLaunch" | wc -l)"
+          for f in IOSGamePatches.json IOSManagedOptimizations.json PS5IOSProfiles.json                    compatibility_catalog.json ConsoleStrings.json GoldStrings.json                    ReleaseStrings.json GenericCpuProfile.ini lsx4-local-jit.js; do
+            if [ ! -f "$APP_PATH/$f" ]; then
+              echo "error: missing bundle resource $f" >&2
+              exit 1
+            fi
+          done
+          test "$(ls "$APP_PATH/CpuProfiles" | wc -l)" -ge 200
+          echo "resource check ok"
+
       - name: Verify IPA contents
         run: |
           set -euo pipefail

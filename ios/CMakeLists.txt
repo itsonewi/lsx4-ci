@@ -110,7 +110,10 @@ add_custom_command(TARGET LSX4 POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E copy_directory
             "$<TARGET_BUNDLE_DIR:LSX4Runtime>"
             "$<TARGET_BUNDLE_DIR:LSX4>/Frameworks/LSX4Runtime.framework"
-    COMMENT "Embedding LSX4Runtime.framework"
+    COMMAND "${CMAKE_COMMAND}" -E copy_directory
+            "${CMAKE_CURRENT_LIST_DIR}/resources"
+            "$<TARGET_BUNDLE_DIR:LSX4>"
+    COMMENT "Embedding LSX4Runtime.framework and runtime resources"
     VERBATIM)
 
 # The renderer core is the same Funnel ARM tree the Android runtime links. It is
