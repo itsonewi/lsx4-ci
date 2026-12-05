@@ -25,7 +25,7 @@ env:
 jobs:
   build:
     name: build ios (${{ github.event.inputs.target || 'core' }})
-    runs-on: macos-14
+    runs-on: macos-latest
     timeout-minutes: 300
 
     steps:
