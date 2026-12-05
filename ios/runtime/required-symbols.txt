@@ -1,0 +1,23 @@
+# Symbols recovered from LSX4-JIT-128.9954.ipa (main binary + LSX4PS5Runtime)
+# that the iOS shell needs from the runtime framework. The CI checks that every
+# name below is exported by LSX4Runtime.framework.
+lsx4_apple_ps5_attach_metal_layer
+lsx4_apple_ps5_prepare_jit_pool
+lsx4_apple_ps5_install_signal_bridge
+lsx4_apple_ps5_finish_jit_setup
+lsx4_apple_ps5_launch_ready
+lsx4_apple_ps5_execution_probe
+lsx4_apple_ps5_last_fault_address
+lsx4_apple_consume_memory_pressure
+executor_lsx4_runtime_attach_metal_surface
+executor_lsx4_apple_note_guest_signal
+executor_lsx4_apple_note_unhandled_signal
+executor_lsx4_apple_set_pad_button
+executor_lsx4_apple_text_session
+executor_lsx4_apple_text_session_event
+executor_lsx4_apple_text_commit
+executor_lsx4_apple_text_submit
+executor_lsx4_apple_text_cancel
+executor_lsx4_apple_text_backspace
+lsx4_apple_runtime_abi_version
+lsx4_apple_runtime_describe

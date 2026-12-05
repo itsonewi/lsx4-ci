@@ -11,6 +11,8 @@
 
 #import <UIKit/UIKit.h>
 
+#include "LSX4AppleRuntime.h"
+
 #include <cstdio>
 #include <string>
 #include <sys/utsname.h>
@@ -57,10 +59,28 @@ std::string BuildReport() {
 #endif
     report += "\n";
 
+    char status[512] = {0};
+    if (lsx4_apple_runtime_describe(status, sizeof(status)) >= 0) {
+        report += "runtime      ";
+        report += status;
+        report += "\n";
+    }
+
+    char probe[512] = {0};
+    if (lsx4_apple_ps5_execution_probe(probe, sizeof(probe)) >= 0) {
+        report += "probe        ";
+        report += probe;
+        report += "\n";
+    }
+
+    report += "runtime abi  ";
+    report += std::to_string(lsx4_apple_runtime_abi_version());
     report += "\n";
-    report += "This build verifies the iOS toolchain, SDK and bundle packaging.\n"
-              "The runtime library is linked when the workflow is run with the\n"
-              "core option enabled.\n";
+
+    report += "\n";
+    report += "This build verifies the iOS toolchain, SDK, runtime ABI and bundle\n"
+              "packaging. The Funnel ARM renderer is linked when the workflow is\n"
+              "run with the core option enabled.\n";
     return report;
 }
 

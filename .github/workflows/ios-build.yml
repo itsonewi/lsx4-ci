@@ -80,10 +80,36 @@ jobs:
           echo "IPA_PATH=$PWD/$IPA_NAME" >> "$GITHUB_ENV"
           echo "APP_PATH=$APP_PATH" >> "$GITHUB_ENV"
 
+      - name: Verify runtime framework ABI
+        run: |
+          set -euo pipefail
+          FW="$APP_PATH/Frameworks/LSX4Runtime.framework/LSX4Runtime"
+          if [ ! -f "$FW" ]; then
+            echo "error: LSX4Runtime.framework was not embedded in the app" >&2
+            find "$APP_PATH" -maxdepth 3 | head -40
+            exit 1
+          fi
+          lipo -info "$FW"
+          otool -L "$FW" | head -8
+          nm -gU "$FW" | awk '{print $NF}' | sort -u > exported.txt
+          echo "exported symbols: $(wc -l < exported.txt)"
+          missing=0
+          while read -r sym; do
+            case "$sym" in ""|\#*) continue;; esac
+            if ! grep -qx "_$sym" exported.txt; then
+              echo "missing symbol: $sym"
+              missing=$((missing + 1))
+            fi
+          done < ios/runtime/required-symbols.txt
+          echo "missing required symbols: $missing"
+          if [ "$missing" -ne 0 ]; then
+            exit 1
+          fi
+
       - name: Verify IPA contents
         run: |
           set -euo pipefail
-          unzip -l "$IPA_PATH" | head -20
+          unzip -l "$IPA_PATH" | head -24
           /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_PATH/Info.plist"
           /usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP_PATH/Info.plist"
           /usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP_PATH/Info.plist"

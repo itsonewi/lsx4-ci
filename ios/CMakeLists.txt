@@ -80,6 +80,39 @@ set_target_properties(LSX4 PROPERTIES
     XCODE_ATTRIBUTE_ENABLE_BITCODE "NO"
     XCODE_ATTRIBUTE_TARGETED_DEVICE_FAMILY "1,2")
 
+# ---------------------------------------------------------------------------
+# LSX4AppleRuntime.framework — the iOS-facing C surface recovered from the
+# shipped build (see runtime/required-symbols.txt).
+# ---------------------------------------------------------------------------
+add_library(LSX4Runtime SHARED runtime/src/lsx4_apple_runtime.c)
+target_include_directories(LSX4Runtime PUBLIC "${CMAKE_CURRENT_LIST_DIR}/runtime/include")
+target_compile_features(LSX4Runtime PRIVATE c_std_11)
+
+target_link_libraries(LSX4 PRIVATE LSX4Runtime)
+target_include_directories(LSX4 PRIVATE "${CMAKE_CURRENT_LIST_DIR}/runtime/include")
+
+set_target_properties(LSX4Runtime PROPERTIES
+    FRAMEWORK TRUE
+    MACOSX_FRAMEWORK_IDENTIFIER "app.lsx4.runtime"
+    MACOSX_FRAMEWORK_INFO_PLIST "${CMAKE_CURRENT_LIST_DIR}/runtime/Info.plist.in"
+    MACOSX_BUNDLE_BUNDLE_NAME "LSX4Runtime"
+    MACOSX_BUNDLE_EXECUTABLE_NAME "LSX4Runtime"
+    MACOSX_BUNDLE_BUNDLE_VERSION "${LSX4_IOS_BUILD_NUMBER}"
+    MACOSX_BUNDLE_SHORT_VERSION_STRING "${LSX4_IOS_MARKETING_VERSION}"
+    INSTALL_NAME_DIR "@executable_path/Frameworks"
+    XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED "NO")
+
+set_target_properties(LSX4 PROPERTIES INSTALL_RPATH "@executable_path/Frameworks")
+
+add_custom_command(TARGET LSX4 POST_BUILD
+    COMMAND "${CMAKE_COMMAND}" -E make_directory
+            "$<TARGET_BUNDLE_DIR:LSX4>/Frameworks"
+    COMMAND "${CMAKE_COMMAND}" -E copy_directory
+            "$<TARGET_BUNDLE_DIR:LSX4Runtime>"
+            "$<TARGET_BUNDLE_DIR:LSX4>/Frameworks/LSX4Runtime.framework"
+    COMMENT "Embedding LSX4Runtime.framework"
+    VERBATIM)
+
 # The renderer core is the same Funnel ARM tree the Android runtime links. It is
 # opt-in because a few guest-library translation units still resolve Android
 # bionic APIs, so the first iOS bring-up has to shrink the set until it links.
