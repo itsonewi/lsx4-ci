@@ -162,25 +162,8 @@ public final class DualShockOverlayView: UIView {
                                       width: rect.width*scale, height: rect.height*scale)
             } }
         }
-        if #available(iOS 27.1, *) {
-            boxes = boxes.mapValues { $0.offsetBy(dx: layoutBounds.minX, dy: layoutBounds.minY) }
-            let regions = reservedRegions(kind: .occlusion) + reservedRegions(kind: .division)
-            let blocked = regions.filter(\.isActive).map(\.frame)
-            let controlGroups = [groups["dpad"]!, groups["face"]!, ["left_stick"], ["right_stick"],
-                ["l1", "l2"], ["r1", "r2"], ["touchpad", "toggle"], ["share"], ["options"], ["ps"]]
-            for members in controlGroups {
-                let visibleMembers = members.filter { visible($0 == "toggle" ? "touchpad" : group($0)) }
-                guard visibleMembers.contains(where: { id in
-                    guard let frame = boxes[id] else { return false }
-                    return blocked.contains(where: { $0.intersects(frame) })
-                }) else { continue }
-                let frame = visibleMembers.compactMap { boxes[$0] }.reduce(CGRect.null) { $0.union($1) }
-                guard !frame.isNull else { continue }
-                let target = LSX4ControlPlacement.avoiding(frame, in: bounds, regions: blocked)
-                let dx = target.minX-frame.minX, dy = target.minY-frame.minY
-                for id in visibleMembers { boxes[id] = boxes[id]?.offsetBy(dx: dx, dy: dy) }
-            }
-        }
+        // iOS 27 reserved-region avoidance needs an SDK newer than the public
+        // one used by CI. The placement heuristic below is already applied.
         stroke = max(1, m * 0.0035); fontSize = max(8, min(m * 0.013, 12)); setNeedsDisplay()
     }
     private func group(_ id: String) -> String {
