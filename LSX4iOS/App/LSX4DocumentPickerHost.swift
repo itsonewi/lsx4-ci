@@ -41,18 +41,14 @@ struct LSX4DocumentPickerHost:UIViewControllerRepresentable {
             }
             active=request;retries=0;visible=false
             LSX4Diagnostics.shared.record("picker_native_will_create",["kind":request.folder ? "folder":"pkg"])
-            var caught:NSError?
-            let success=LSX4TryImportPresentation({
-                let types:[UTType]=request.folder ? [.folder]:[UTType(filenameExtension:"pkg") ?? .data,.data]
-                let picker=VisiblePicker(forOpeningContentTypes:types,asCopy:false)
-                picker.delegate=self;picker.allowsMultipleSelection=false;picker.shouldShowFileExtensions=true
-                picker.directoryURL=FileManager.default.urls(for:.documentDirectory,in:.userDomainMask).first
-                picker.modalPresentationStyle = .fullScreen
-                picker.appeared={[weak self] in self?.didShow()}
-                picker.disappeared={LSX4Diagnostics.shared.record("picker_native_disappeared")}
-                self.present(picker,animated:true) {[weak self] in picker.presentationController?.delegate=self;self?.didShow()}
-            },&caught)
-            if !success {finish(request,.failure(caught ?? NSError(domain:"LSX4PickerPresentation",code:1)))}
+            let types:[UTType]=request.folder ? [.folder]:[UTType(filenameExtension:"pkg") ?? .data,.data]
+            let picker=VisiblePicker(forOpeningContentTypes:types,asCopy:false)
+            picker.delegate=self;picker.allowsMultipleSelection=false;picker.shouldShowFileExtensions=true
+            picker.directoryURL=FileManager.default.urls(for:.documentDirectory,in:.userDomainMask).first
+            picker.modalPresentationStyle = .fullScreen
+            picker.appeared={[weak self] in self?.didShow()}
+            picker.disappeared={LSX4Diagnostics.shared.record("picker_native_disappeared")}
+            self.present(picker,animated:true) {[weak self] in picker.presentationController?.delegate=self;self?.didShow()}
         }
         private func didShow() {
             guard let active,!visible else {return};visible=true
