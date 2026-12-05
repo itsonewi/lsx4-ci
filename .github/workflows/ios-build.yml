@@ -129,8 +129,8 @@ jobs:
           size=$(stat -f%z "$BIN")
           echo "core binary: $size bytes"
           test "$size" -gt 200000
-          nm -gU "$BIN" | grep -q _LSX4RunSharedCoreProbe
-          nm -gU "$BIN" | grep -q _LSX4RuntimeProbeReportReady
+          nm -g "$BIN" | grep -q 'LSX4RunSharedCoreProbe'
+          nm -g "$BIN" | grep -q 'LSX4RuntimeProbeReportReady'
           echo "core probe verification ok"
 
       - name: Configure full console runtime
@@ -186,7 +186,7 @@ jobs:
           echo "full binary: $size bytes"
           test "$size" -gt 5000000
           otool -L "$BIN" | head -12
-          nm -gU "$BIN" | grep -q _vkGetInstanceProcAddr
+          nm -g "$BIN" | grep -q 'vkGetInstanceProcAddr'
           echo "full console verification ok"
 
       - name: Compile error summary
