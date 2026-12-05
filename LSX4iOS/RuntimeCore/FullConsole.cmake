@@ -128,6 +128,11 @@ if(LSX4_APPLE_FULL_CONSOLE_LINK_PROBE)
         if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
             set(CMAKE_Swift_COMPILER_TARGET "arm64-apple-ios${CMAKE_OSX_DEPLOYMENT_TARGET}")
             enable_language(Swift)
+            # The device-local JIT marker must be consistent across the app
+            # entry, the Swift overlay and the code-memory bridge.
+            if(TARGET lsx4_apple_runtime_core)
+                target_compile_definitions(lsx4_apple_runtime_core PUBLIC LSX4_DEVICE_LOCAL_JIT)
+            endif()
             # The console target reuses the real application UI sources. The
             # stripped RuntimeCore copies predate the app-only view types.
             file(GLOB LSX4_CONSOLE_SWIFT_SOURCES CONFIGURE_DEPENDS
@@ -136,14 +141,19 @@ if(LSX4_APPLE_FULL_CONSOLE_LINK_PROBE)
                 ${LSX4_CONSOLE_SWIFT_SOURCES})
             set_target_properties(lsx4_console_overlay PROPERTIES
                 Swift_LANGUAGE_VERSION 5 Swift_COMPILATION_MODE wholemodule)
-            target_compile_definitions(lsx4_console_overlay PRIVATE LSX4_FULL_CONSOLE_UI)
+            target_compile_definitions(lsx4_console_overlay PRIVATE
+                LSX4_FULL_CONSOLE_UI LSX4_DEVICE_LOCAL_JIT)
             target_compile_options(lsx4_console_overlay PRIVATE
+                -DLSX4_FULL_CONSOLE_UI -DLSX4_DEVICE_LOCAL_JIT
                 -emit-objc-header-path "${CMAKE_CURRENT_BINARY_DIR}/LSX4Overlay-Swift.h")
             # Ninja's target ordering does not wait for a Swift archive before
             # compiling ObjC++. The archive build emits the imported header.
-            set_source_files_properties(Tests/DeviceProbeMain.mm PROPERTIES
+            set_source_files_properties("${LSX4_ROOT}/LSX4iOS/App/DeviceProbeMain.mm" PROPERTIES
                 OBJECT_DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/liblsx4_console_overlay.a")
-            add_executable(lsx4_full_console_link_probe Tests/FullConsoleRuntimeProbe.cpp Tests/DeviceProbeMain.mm AppleSystemTextInput.mm)
+            # The application entry point lives with the real UI sources; the
+            # RuntimeCore copy is the stripped probe harness.
+            add_executable(lsx4_full_console_link_probe Tests/FullConsoleRuntimeProbe.cpp
+                "${LSX4_ROOT}/LSX4iOS/App/DeviceProbeMain.mm" AppleSystemTextInput.mm)
             # Only the new UIKit responder owns weak delegates/timer callbacks.
             # Existing probe/capture translation units retain their MRC contract.
             set_source_files_properties(AppleSystemTextInput.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
@@ -168,7 +178,7 @@ if(LSX4_APPLE_FULL_CONSOLE_LINK_PROBE)
         endif()
         target_sources(lsx4_full_console_link_probe PRIVATE Tests/FullConsoleGuestHeapFixture.cpp)
         target_compile_definitions(lsx4_full_console_link_probe PRIVATE LSX4_APPLE_RUNTIME=1 LSX4_FULL_CONSOLE_PROBE=1
-            EXECUTOR_ANDROID_NATIVE_CORE_PROBE_NO_DESKTOP_MEDIA_USB)
+            LSX4_DEVICE_LOCAL_JIT EXECUTOR_ANDROID_NATIVE_CORE_PROBE_NO_DESKTOP_MEDIA_USB)
         target_link_libraries(lsx4_full_console_link_probe PRIVATE Boost::headers tsl::robin_map
             Vulkan::Headers Dear_ImGui magic_enum::magic_enum xxHash::xxhash)
         target_include_directories(lsx4_full_console_link_probe PRIVATE "${APPLE_NATIVE}"
@@ -179,7 +189,7 @@ if(LSX4_APPLE_FULL_CONSOLE_LINK_PROBE)
         if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
         set_target_properties(lsx4_full_console_link_probe PROPERTIES
             MACOSX_BUNDLE TRUE OUTPUT_NAME LSX4RuntimeProbe
-            MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/Tests/DeviceProbeInfo.plist"
+            MACOSX_BUNDLE_INFO_PLIST "${LSX4_ROOT}/LSX4iOS/App/Info.plist"
             XCODE_ATTRIBUTE_CODE_SIGN_ENTITLEMENTS "${CMAKE_CURRENT_SOURCE_DIR}/FullConsole.entitlements")
         endif()
     else()
