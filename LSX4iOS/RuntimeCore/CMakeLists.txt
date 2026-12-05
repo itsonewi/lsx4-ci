@@ -113,7 +113,8 @@ if(LSX4_APPLE_CORE_BUILD_PROBE)
         target_sources(lsx4_shared_core_probe PRIVATE Tests/DeviceProbeMain.mm)
         # DeviceProbeMain.mm imports LSX4LaunchPlan.h from the Swift app tree.
         target_include_directories(lsx4_shared_core_probe PRIVATE "${APPLE_APP}")
-        target_link_libraries(lsx4_shared_core_probe PRIVATE "-framework UIKit" "-framework CoreGraphics")
+        target_link_libraries(lsx4_shared_core_probe PRIVATE "-framework UIKit"
+            "-framework Foundation" "-framework CoreGraphics")
         set(LSX4_APPLE_DEVELOPMENT_TEAM "" CACHE STRING "Xcode signing team for the device probe")
         set_target_properties(lsx4_shared_core_probe PROPERTIES
             MACOSX_BUNDLE TRUE OUTPUT_NAME LSX4RuntimeProbe
