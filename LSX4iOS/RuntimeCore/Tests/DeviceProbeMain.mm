@@ -6,6 +6,8 @@ extern "C" void LSX4LocalDetachDebugger();
 extern "C" bool LSX4PrepareFexPool(size_t);
 extern "C" bool LSX4WaitFexDetached();
 extern "C" bool LSX4FexPreflightBeforePool();
+#include <cstdlib>
+#include <cstring>
 #include <string>
 #include <sys/sysctl.h>
 #include <unistd.h>
@@ -161,7 +163,14 @@ void LSX4RuntimeProbeReportReady() { asm volatile("" ::: "memory"); }
         [NSUserDefaults.standardUserDefaults setObject:@"en" forKey:@"ui_language"];
         [NSUserDefaults.standardUserDefaults setObject:@[@"en"] forKey:@"AppleLanguages"];
     }
-    [LSX4ScreencastRecorder beginIfRequested];
+    // The recorder lives in the Swift app layer and is not part of the core
+    // probe target, so look it up lazily instead of linking against it.
+    if(Class recorder=NSClassFromString(@"LSX4ScreencastRecorder")) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+        [recorder performSelector:@selector(beginIfRequested)];
+#pragma clang diagnostic pop
+    }
     if(const char* mode=std::getenv("LSX4_EXECUTION_MODE"); mode &&
        std::strcmp(mode,"jit")==0) {
         [NSUserDefaults.standardUserDefaults setObject:@(mode) forKey:@"lsx4.executionMode"];
