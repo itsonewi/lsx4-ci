@@ -55,6 +55,9 @@ add_library(lsx4_apple_console_runtime STATIC ${CONSOLE_SOURCES}
     "${CMAKE_CURRENT_LIST_DIR}/AppleTextInput.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/AppleHostServices.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/AppleOptionalBackends.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/AppleGuestPatchWrite.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/AppleFexPoolFallback.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/ApplePkgExtractFallback.c"
     "${CMAKE_CURRENT_BINARY_DIR}/apple_scm_rev.cpp"
     "${LSX4_ROOT}/src/executor/native_runtime_api.cpp"
     "${LSX4_ROOT}/src/executor/android_performance_hint.cpp"
@@ -121,9 +124,12 @@ if(LSX4_APPLE_FULL_CONSOLE_LINK_PROBE)
         if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
             set(CMAKE_Swift_COMPILER_TARGET "arm64-apple-ios${CMAKE_OSX_DEPLOYMENT_TARGET}")
             enable_language(Swift)
+            # The console target reuses the real application UI sources. The
+            # stripped RuntimeCore copies predate the app-only view types.
+            file(GLOB LSX4_CONSOLE_SWIFT_SOURCES CONFIGURE_DEPENDS
+                "${LSX4_ROOT}/LSX4iOS/App/*.swift")
             add_library(lsx4_console_overlay STATIC
-                "${CMAKE_CURRENT_SOURCE_DIR}/DualShockOverlayView.swift"
-                "${CMAKE_CURRENT_SOURCE_DIR}/FullConsoleLibrary.swift")
+                ${LSX4_CONSOLE_SWIFT_SOURCES})
             set_target_properties(lsx4_console_overlay PROPERTIES
                 Swift_LANGUAGE_VERSION 5 Swift_COMPILATION_MODE wholemodule)
             target_compile_definitions(lsx4_console_overlay PRIVATE LSX4_FULL_CONSOLE_UI)
