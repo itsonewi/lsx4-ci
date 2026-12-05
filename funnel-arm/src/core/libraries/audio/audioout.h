@@ -20,6 +20,16 @@ class PortBackend;
 
 void SetHostOutputEnabled(bool enabled);
 bool IsHostOutputEnabled();
+// Android lifecycle pause is distinct from the user's audio-enable setting.
+// It preserves guest ports and backend state while preventing the shared
+// scheduler from consuming another guest buffer until the title resumes.
+void SetSessionPaused(bool paused);
+bool IsSessionPaused();
+
+// Full, idempotent title-session teardown. Call only after guest execution has
+// stopped (or immediately before starting a new title), never for a transient
+// background/menu pause.
+void ResetForTitleSession();
 
 constexpr s32 ORBIS_AUDIO_OUT_NUM_PORTS = 25;
 constexpr s32 ORBIS_AUDIO_OUT_VOLUME_0DB = 32768;
@@ -129,11 +139,44 @@ struct PortOut {
     s8 ready_slot{-1};
     s8 processing_slot{-1};
     u8 next_write_slot{};
+    // Some host transports queue the acquired block asynchronously.  In that
+    // mode the guest must not receive its next AudioOut credit until the
+    // current block has actually reached the backend, matching the desktop
+    // AudioOut worker contract.  Kept per-port so diagnostics can opt in
+    // without changing the legacy/default path.
+    bool strict_output_credit{};
     bool closing{};
     u64 submitted_sequence{};
     u64 ready_sequence{};
     u64 ready_timestamp_ns{};
     u64 next_output_deadline_ns{};
+#ifdef __ANDROID__
+    // Short-lived, property-gated ownership probe.  It remains completely
+    // dormant unless debug.lsx4.audio_probe is set from adb and lets us prove
+    // whether a PCM block changed between the guest copy and backend consume.
+    std::array<u64, 2> diagnostic_slot_hash{};
+    std::array<u64, 2> diagnostic_slot_sequence{};
+    std::array<u64, 2> diagnostic_slot_probe_ordinal{};
+    u64 diagnostic_previous_hash{};
+    u64 diagnostic_two_back_hash{};
+    u64 diagnostic_probe_ordinal{};
+    u64 diagnostic_last_arrival_ns{};
+    u64 diagnostic_last_submit_ns{};
+    u64 diagnostic_arrival_delta_sum_ns{};
+    u64 diagnostic_submit_delta_sum_ns{};
+    u64 diagnostic_arrival_delta_min_ns{};
+    u64 diagnostic_arrival_delta_max_ns{};
+    u64 diagnostic_submit_delta_min_ns{};
+    u64 diagnostic_submit_delta_max_ns{};
+    u64 diagnostic_timing_samples{};
+    u64 diagnostic_exact_n2_count{};
+    u64 diagnostic_dup_arrival_late_count{};
+    u64 diagnostic_dup_arrival_ontime_count{};
+    u64 diagnostic_unique_arrival_late_count{};
+    u64 diagnostic_unique_arrival_ontime_count{};
+    bool diagnostic_probe_active{};
+    bool diagnostic_probe_exhausted{};
+#endif
     AudioStreamGuard stream_guard{};
     AudioConversionGuard normalize_guard{};
     AudioConversionGuard mix_guard{};
@@ -154,7 +197,7 @@ struct PortOut {
     }
 
     [[nodiscard]] bool CanAcceptBuffer() const {
-        return ready_slot < 0;
+        return ready_slot < 0 && (!strict_output_credit || processing_slot < 0);
     }
 
     [[nodiscard]] bool IsIdle() const {

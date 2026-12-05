@@ -7,6 +7,7 @@
 #include "common/config.h"
 #include "common/logging/log.h"
 #include "core/libraries/error_codes.h"
+#include "core/libraries/guest_callback.h"
 #include "core/libraries/libs.h"
 #include "core/libraries/np/np_manager.h"
 #include "core/libraries/np/np_matching2.h"
@@ -45,6 +46,17 @@ static std::deque<NpMatching2LobbyEvent> g_lobby_events;
 static std::deque<NpMatching2RoomEvent> g_room_events;
 static std::mutex g_responses_mutex;
 static std::deque<std::function<void()>> g_responses;
+
+template <typename Callback>
+bool RunMatchingGuestCallback(Callback callback, const u64 arg0, const u64 arg1,
+                              const u64 arg2, const u64 arg3, const u64 arg4,
+                              const u64 arg5, const u32 arg_count,
+                              const char* reason) {
+    return callback != nullptr &&
+           Libraries::RunGuestCallback6(
+               reinterpret_cast<void*>(callback), arg0, arg1, arg2, arg3, arg4,
+               arg5, arg_count, nullptr, reason) != 0;
+}
 
 struct OrbisNpMatching2CreateContextParameter {
     Libraries::Np::OrbisNpId* npId;
@@ -262,9 +274,15 @@ int PS4_SYSV_ABI sceNpMatching2CreateJoinRoomA(OrbisNpMatching2ContextId ctxId,
                                                   nullptr,
                                                   0};
             OrbisNpMatching2CreateJoinRoomResponseA resp{&room, {&me, 1, &me, &me}};
-            optParam->callback(ctxId, reqIdCopy,
-                               ORBIS_NP_MATCHING2_REQUEST_EVENT_CREATE_JOIN_ROOM_A, 0, &resp,
-                               optParam->arg);
+            if (!RunMatchingGuestCallback(
+                    optParam->callback, ctxId, reqIdCopy,
+                    ORBIS_NP_MATCHING2_REQUEST_EVENT_CREATE_JOIN_ROOM_A, 0,
+                    reinterpret_cast<u64>(&resp), reinterpret_cast<u64>(optParam->arg), 6,
+                    "np_matching2_create_join_room")) {
+                optParam->callback(ctxId, reqIdCopy,
+                                   ORBIS_NP_MATCHING2_REQUEST_EVENT_CREATE_JOIN_ROOM_A, 0,
+                                   &resp, optParam->arg);
+            }
         });
     }
     return ORBIS_OK;
@@ -286,7 +304,12 @@ int PS4_SYSV_ABI sceNpMatching2RegisterContextCallback(OrbisNpMatching2ContextCa
     }
 
     npMatching2ContextCallback = [callback, userdata](auto arg) {
-        callback(arg->contextId, arg->event, arg->cause, arg->errorCode, userdata);
+        if (!RunMatchingGuestCallback(
+                callback, arg->contextId, arg->event, arg->cause, arg->errorCode,
+                reinterpret_cast<u64>(userdata), 0, 5,
+                "np_matching2_context")) {
+            callback(arg->contextId, arg->event, arg->cause, arg->errorCode, userdata);
+        }
     };
 
     return ORBIS_OK;
@@ -307,7 +330,12 @@ int PS4_SYSV_ABI sceNpMatching2RegisterLobbyEventCallback(
     }
 
     npMatching2LobbyCallback = [callback, userdata](auto arg) {
-        callback(arg->contextId, arg->lobbyId, arg->event, arg->data, userdata);
+        if (!RunMatchingGuestCallback(
+                callback, arg->contextId, arg->lobbyId, arg->event,
+                reinterpret_cast<u64>(arg->data), reinterpret_cast<u64>(userdata), 0, 5,
+                "np_matching2_lobby")) {
+            callback(arg->contextId, arg->lobbyId, arg->event, arg->data, userdata);
+        }
     };
 
     return ORBIS_OK;
@@ -330,7 +358,12 @@ int PS4_SYSV_ABI sceNpMatching2RegisterRoomEventCallback(OrbisNpMatching2Context
     }
 
     npMatching2RoomCallback = [callback, userdata](auto arg) {
-        callback(arg->contextId, arg->roomId, arg->event, arg->data, userdata);
+        if (!RunMatchingGuestCallback(
+                callback, arg->contextId, arg->roomId, arg->event,
+                reinterpret_cast<u64>(arg->data), reinterpret_cast<u64>(userdata), 0, 5,
+                "np_matching2_room")) {
+            callback(arg->contextId, arg->roomId, arg->event, arg->data, userdata);
+        }
     };
 
     return ORBIS_OK;
@@ -361,8 +394,13 @@ int PS4_SYSV_ABI sceNpMatching2RegisterSignalingCallback(OrbisNpMatching2Context
     }
 
     npMatching2SignalingCallback = [callback, userdata](auto arg) {
-        callback(arg->contextId, arg->roomId, arg->roomMemberId, arg->event, arg->errorCode,
-                 userdata);
+        if (!RunMatchingGuestCallback(
+                callback, arg->contextId, arg->roomId, arg->roomMemberId, arg->event,
+                arg->errorCode, reinterpret_cast<u64>(userdata), 6,
+                "np_matching2_signaling")) {
+            callback(arg->contextId, arg->roomId, arg->roomMemberId, arg->event,
+                     arg->errorCode, userdata);
+        }
     };
 
     return ORBIS_OK;
@@ -390,33 +428,39 @@ int PS4_SYSV_ABI sceNpMatching2ContextStart(OrbisNpMatching2ContextId ctxId, u64
 }
 
 void ProcessEvents() {
+    std::deque<NpMatching2ContextEvent> ctx_events;
+    std::deque<NpMatching2LobbyEvent> lobby_events;
+    std::deque<NpMatching2RoomEvent> room_events;
     {
         std::scoped_lock lk{g_events_mutex};
-
         if (npMatching2ContextCallback) {
-            while (!g_ctx_events.empty()) {
-                npMatching2ContextCallback(&g_ctx_events.front());
-                g_ctx_events.pop_front();
-            }
+            ctx_events.swap(g_ctx_events);
         }
         if (npMatching2LobbyCallback) {
-            while (!g_lobby_events.empty()) {
-                npMatching2LobbyCallback(&g_lobby_events.front());
-                g_lobby_events.pop_front();
-            }
+            lobby_events.swap(g_lobby_events);
         }
         if (npMatching2RoomCallback) {
-            while (!g_room_events.empty()) {
-                npMatching2RoomCallback(&g_room_events.front());
-                g_room_events.pop_front();
-            }
+            room_events.swap(g_room_events);
         }
     }
 
-    std::scoped_lock lk{g_responses_mutex};
-    while (!g_responses.empty()) {
-        (g_responses.front())();
-        g_responses.pop_front();
+    for (auto& event : ctx_events) {
+        npMatching2ContextCallback(&event);
+    }
+    for (auto& event : lobby_events) {
+        npMatching2LobbyCallback(&event);
+    }
+    for (auto& event : room_events) {
+        npMatching2RoomCallback(&event);
+    }
+
+    std::deque<std::function<void()>> responses;
+    {
+        std::scoped_lock lk{g_responses_mutex};
+        responses.swap(g_responses);
+    }
+    for (auto& response : responses) {
+        response();
     }
 }
 
@@ -527,9 +571,15 @@ int PS4_SYSV_ABI sceNpMatching2GetWorldInfoList(OrbisNpMatching2ContextId ctxId,
         g_responses.emplace_back([=]() {
             OrbisNpMatching2World w{nullptr, 1, 10, 0, 10, 0, {}};
             OrbisNpMatching2GetWorldInfoListResponse resp{&w, 1};
-            optParam->callback(ctxId, reqIdCopy,
-                               ORBIS_NP_MATCHING2_REQUEST_EVENT_GET_WORLD_INFO_LIST, 0, &resp,
-                               optParam->arg);
+            if (!RunMatchingGuestCallback(
+                    optParam->callback, ctxId, reqIdCopy,
+                    ORBIS_NP_MATCHING2_REQUEST_EVENT_GET_WORLD_INFO_LIST, 0,
+                    reinterpret_cast<u64>(&resp), reinterpret_cast<u64>(optParam->arg), 6,
+                    "np_matching2_world_info")) {
+                optParam->callback(ctxId, reqIdCopy,
+                                   ORBIS_NP_MATCHING2_REQUEST_EVENT_GET_WORLD_INFO_LIST, 0,
+                                   &resp, optParam->arg);
+            }
         });
     }
 
@@ -568,8 +618,15 @@ int PS4_SYSV_ABI sceNpMatching2LeaveRoom(OrbisNpMatching2ContextId ctxId,
         std::scoped_lock lk{g_responses_mutex};
         auto reqIdCopy = *requestId;
         g_responses.emplace_back([=]() {
-            optParam->callback(ctxId, reqIdCopy, ORBIS_NP_MATCHING2_REQUEST_EVENT_LEAVE_ROOM, 0,
-                               nullptr, optParam->arg);
+            if (!RunMatchingGuestCallback(
+                    optParam->callback, ctxId, reqIdCopy,
+                    ORBIS_NP_MATCHING2_REQUEST_EVENT_LEAVE_ROOM, 0, 0,
+                    reinterpret_cast<u64>(optParam->arg), 6,
+                    "np_matching2_leave_room")) {
+                optParam->callback(ctxId, reqIdCopy,
+                                   ORBIS_NP_MATCHING2_REQUEST_EVENT_LEAVE_ROOM, 0,
+                                   nullptr, optParam->arg);
+            }
         });
     }
 
@@ -632,8 +689,15 @@ int PS4_SYSV_ABI sceNpMatching2SearchRoom(OrbisNpMatching2ContextId ctxId,
         auto requestCopy = *request;
         g_responses.emplace_back([=]() {
             OrbisNpMatching2SearchRoomResponseA resp{{0, 0, 0, {}}, nullptr};
-            optParam->callback(ctxId, reqIdCopy, ORBIS_NP_MATCHING2_REQUEST_EVENT_SEARCH_ROOM_A, 0,
-                               &resp, optParam->arg);
+            if (!RunMatchingGuestCallback(
+                    optParam->callback, ctxId, reqIdCopy,
+                    ORBIS_NP_MATCHING2_REQUEST_EVENT_SEARCH_ROOM_A, 0,
+                    reinterpret_cast<u64>(&resp), reinterpret_cast<u64>(optParam->arg), 6,
+                    "np_matching2_search_room")) {
+                optParam->callback(ctxId, reqIdCopy,
+                                   ORBIS_NP_MATCHING2_REQUEST_EVENT_SEARCH_ROOM_A, 0,
+                                   &resp, optParam->arg);
+            }
         });
     }
 
@@ -669,8 +733,15 @@ int PS4_SYSV_ABI sceNpMatching2SetUserInfo(OrbisNpMatching2ContextId ctxId,
         std::scoped_lock lk{g_responses_mutex};
         auto reqIdCopy = *requestId;
         g_responses.emplace_back([=]() {
-            optParam->callback(ctxId, reqIdCopy, ORBIS_NP_MATCHING2_REQUEST_EVENT_SET_USER_INFO, 0,
-                               nullptr, optParam->arg);
+            if (!RunMatchingGuestCallback(
+                    optParam->callback, ctxId, reqIdCopy,
+                    ORBIS_NP_MATCHING2_REQUEST_EVENT_SET_USER_INFO, 0, 0,
+                    reinterpret_cast<u64>(optParam->arg), 6,
+                    "np_matching2_set_user_info")) {
+                optParam->callback(ctxId, reqIdCopy,
+                                   ORBIS_NP_MATCHING2_REQUEST_EVENT_SET_USER_INFO, 0,
+                                   nullptr, optParam->arg);
+            }
         });
     }
 
@@ -698,8 +769,15 @@ int PS4_SYSV_ABI sceNpMatching2SendRoomMessage(OrbisNpMatching2ContextId ctxId, 
         std::scoped_lock lk{g_responses_mutex};
         auto reqIdCopy = *requestId;
         g_responses.emplace_back([=]() {
-            optParam->callback(ctxId, reqIdCopy, ORBIS_NP_MATCHING2_REQUEST_EVENT_SEND_ROOM_MESSAGE,
-                               0, nullptr, optParam->arg);
+            if (!RunMatchingGuestCallback(
+                    optParam->callback, ctxId, reqIdCopy,
+                    ORBIS_NP_MATCHING2_REQUEST_EVENT_SEND_ROOM_MESSAGE, 0, 0,
+                    reinterpret_cast<u64>(optParam->arg), 6,
+                    "np_matching2_send_room_message")) {
+                optParam->callback(ctxId, reqIdCopy,
+                                   ORBIS_NP_MATCHING2_REQUEST_EVENT_SEND_ROOM_MESSAGE, 0,
+                                   nullptr, optParam->arg);
+            }
         });
     }
 
@@ -727,9 +805,15 @@ int PS4_SYSV_ABI sceNpMatching2SetRoomDataExternal(OrbisNpMatching2ContextId ctx
         std::scoped_lock lk{g_responses_mutex};
         auto reqIdCopy = *requestId;
         g_responses.emplace_back([=]() {
-            optParam->callback(ctxId, reqIdCopy,
-                               ORBIS_NP_MATCHING2_REQUEST_EVENT_SET_ROOM_DATA_EXTERNAL, 0, nullptr,
-                               optParam->arg);
+            if (!RunMatchingGuestCallback(
+                    optParam->callback, ctxId, reqIdCopy,
+                    ORBIS_NP_MATCHING2_REQUEST_EVENT_SET_ROOM_DATA_EXTERNAL, 0, 0,
+                    reinterpret_cast<u64>(optParam->arg), 6,
+                    "np_matching2_set_room_data_external")) {
+                optParam->callback(ctxId, reqIdCopy,
+                                   ORBIS_NP_MATCHING2_REQUEST_EVENT_SET_ROOM_DATA_EXTERNAL, 0,
+                                   nullptr, optParam->arg);
+            }
         });
     }
 
@@ -757,9 +841,15 @@ int PS4_SYSV_ABI sceNpMatching2SetRoomDataInternal(OrbisNpMatching2ContextId ctx
         std::scoped_lock lk{g_responses_mutex};
         auto reqIdCopy = *requestId;
         g_responses.emplace_back([=]() {
-            optParam->callback(ctxId, reqIdCopy,
-                               ORBIS_NP_MATCHING2_REQUEST_EVENT_SET_ROOM_DATA_INTERNAL, 0, nullptr,
-                               optParam->arg);
+            if (!RunMatchingGuestCallback(
+                    optParam->callback, ctxId, reqIdCopy,
+                    ORBIS_NP_MATCHING2_REQUEST_EVENT_SET_ROOM_DATA_INTERNAL, 0, 0,
+                    reinterpret_cast<u64>(optParam->arg), 6,
+                    "np_matching2_set_room_data_internal")) {
+                optParam->callback(ctxId, reqIdCopy,
+                                   ORBIS_NP_MATCHING2_REQUEST_EVENT_SET_ROOM_DATA_INTERNAL, 0,
+                                   nullptr, optParam->arg);
+            }
         });
     }
 

@@ -1,12 +1,18 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <atomic>
 #include <cstdio>
 #include <mutex>
 
 #include <imgui.h>
 
 #include "imgui_impl_vulkan.h"
+
+#if defined(__ANDROID__)
+#include <android/log.h>
+#include <unistd.h>
+#endif
 
 #ifndef IM_MAX
 #define IM_MAX(A, B) (((A) >= (B)) ? (A) : (B))
@@ -20,6 +26,7 @@ struct RenderBuffer {
     vk::DeviceMemory buffer_memory{};
     vk::DeviceSize buffer_size{};
     vk::Buffer buffer{};
+    void* mapped{};
 };
 
 struct FrameRenderBuffers {
@@ -34,7 +41,7 @@ struct WindowRenderBuffers {
 };
 
 struct VkData {
-    const InitInfo init_info;
+    InitInfo init_info;
     vk::DeviceSize buffer_memory_alignment = 256;
     vk::PipelineCreateFlags pipeline_create_flags{};
     vk::DescriptorPool descriptor_pool{};
@@ -56,6 +63,7 @@ struct VkData {
 
     WindowRenderBuffers render_buffers{};
     bool enabled_blending{true};
+    bool persistent_mapping_enabled{};
 
     VkData(const InitInfo init_info) : init_info(init_info) {
         render_buffers.count = init_info.image_count;
@@ -136,6 +144,29 @@ static uint32_t glsl_shader_frag_spv[] = {
 static VkData* GetBackendData() {
     return ImGui::GetCurrentContext() ? (VkData*)ImGui::GetIO().BackendRendererUserData : nullptr;
 }
+
+#if defined(__ANDROID__)
+static bool ConfigurePersistentMappingAb(const InitInfo& info) {
+    constexpr const char* MarkerPath =
+        "/data/data/app.lsx4.android/files/lsx4-home/"
+        "run-ab-turnip-imgui-persistent-map";
+    if (::access(MarkerPath, F_OK) != 0) {
+        return false;
+    }
+
+    const bool enabled = info.allow_persistent_mapping_ab;
+
+    static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+    if (!logged.test_and_set(std::memory_order_relaxed)) {
+        __android_log_print(
+            enabled ? ANDROID_LOG_INFO : ANDROID_LOG_WARN, "LSX4Native",
+            "[EXECUTOR_IMGUI_PERSISTENT_MAP_AB] requested=1 enabled=%d profileAllowed=%d "
+            "flush=preserved unmapBeforeFree=1",
+            enabled ? 1 : 0, info.allow_persistent_mapping_ab ? 1 : 0);
+    }
+    return enabled;
+}
+#endif
 
 static uint32_t FindMemoryType(vk::MemoryPropertyFlags properties, uint32_t type_bits) {
     VkData* bd = GetBackendData();
@@ -424,6 +455,10 @@ static void CreateOrResizeBuffer(RenderBuffer& rb, size_t new_size, vk::BufferUs
     VkData* bd = GetBackendData();
     IM_ASSERT(bd != nullptr);
     const InitInfo& v = bd->init_info;
+    if (rb.mapped != nullptr) {
+        v.device.unmapMemory(rb.buffer_memory);
+        rb.mapped = nullptr;
+    }
     if (rb.buffer != VK_NULL_HANDLE) {
         v.device.destroyBuffer(rb.buffer, v.allocator);
     }
@@ -451,6 +486,10 @@ static void CreateOrResizeBuffer(RenderBuffer& rb, size_t new_size, vk::BufferUs
 
     CheckVkErr(v.device.bindBufferMemory(rb.buffer, rb.buffer_memory, 0));
     rb.buffer_size = buffer_size_aligned;
+    if (bd->persistent_mapping_enabled) {
+        rb.mapped = CheckVkResult(
+            v.device.mapMemory(rb.buffer_memory, 0, VK_WHOLE_SIZE, vk::MemoryMapFlags{}));
+    }
 }
 
 static void SetupRenderState(ImDrawData& draw_data, vk::Pipeline pipeline, vk::CommandBuffer cmdbuf,
@@ -523,12 +562,18 @@ void RenderDrawData(ImDrawData& draw_data, vk::CommandBuffer command_buffer,
             CreateOrResizeBuffer(frb.index, index_size, vk::BufferUsageFlagBits::eIndexBuffer);
         }
 
-        ImDrawVert* vtx_dst = nullptr;
-        ImDrawIdx* idx_dst = nullptr;
-        vtx_dst = (ImDrawVert*)CheckVkResult(
-            v.device.mapMemory(frb.vertex.buffer_memory, 0, vertex_size, vk::MemoryMapFlags{}));
-        idx_dst = (ImDrawIdx*)CheckVkResult(
-            v.device.mapMemory(frb.index.buffer_memory, 0, index_size, vk::MemoryMapFlags{}));
+        const bool transient_vertex_map = frb.vertex.mapped == nullptr;
+        const bool transient_index_map = frb.index.mapped == nullptr;
+        ImDrawVert* vtx_dst = static_cast<ImDrawVert*>(frb.vertex.mapped);
+        ImDrawIdx* idx_dst = static_cast<ImDrawIdx*>(frb.index.mapped);
+        if (transient_vertex_map) {
+            vtx_dst = static_cast<ImDrawVert*>(CheckVkResult(v.device.mapMemory(
+                frb.vertex.buffer_memory, 0, vertex_size, vk::MemoryMapFlags{})));
+        }
+        if (transient_index_map) {
+            idx_dst = static_cast<ImDrawIdx*>(CheckVkResult(v.device.mapMemory(
+                frb.index.buffer_memory, 0, index_size, vk::MemoryMapFlags{})));
+        }
         for (int n = 0; n < draw_data.CmdListsCount; n++) {
             const ImDrawList* cmd_list = draw_data.CmdLists[n];
             memcpy(vtx_dst, cmd_list->VtxBuffer.Data,
@@ -548,8 +593,12 @@ void RenderDrawData(ImDrawData& draw_data, vk::CommandBuffer command_buffer,
             },
         };
         CheckVkErr(v.device.flushMappedMemoryRanges({range}));
-        v.device.unmapMemory(frb.vertex.buffer_memory);
-        v.device.unmapMemory(frb.index.buffer_memory);
+        if (transient_vertex_map) {
+            v.device.unmapMemory(frb.vertex.buffer_memory);
+        }
+        if (transient_index_map) {
+            v.device.unmapMemory(frb.index.buffer_memory);
+        }
     }
 
     SetupRenderState(draw_data, pipeline, command_buffer, frb, fb_width, fb_height);
@@ -791,6 +840,20 @@ static bool CreateFontsTexture() {
     v.device.destroyBuffer(upload_buffer, v.allocator);
     v.device.freeMemory(upload_buffer_memory, v.allocator);
 
+    if (v.release_font_cpu_pixels) {
+        // The submitted copy has completed at queue.waitIdle() above, so the
+        // 8K alpha/RGBA build buffers no longer back any GPU access. ImGui
+        // retains font configs and rebuilds these pixels if the font texture
+        // ever has to be recreated.
+        io.Fonts->ClearTexData();
+#if defined(__ANDROID__)
+        __android_log_print(
+            ANDROID_LOG_INFO, "LSX4Native",
+            "[EXECUTOR_A750_HOST_METADATA_COMPACTION] phase=font-upload "
+            "cpuPixelsReleased=1 completion=queue-idle");
+#endif
+    }
+
     return true;
 }
 
@@ -821,6 +884,10 @@ static void DestroyFontsTexture() {
 
 static void DestroyFrameRenderBuffers(vk::Device device, RenderBuffer& rb,
                                       const vk::AllocationCallbacks* allocator) {
+    if (rb.mapped != nullptr) {
+        device.unmapMemory(rb.buffer_memory);
+        rb.mapped = nullptr;
+    }
     if (rb.buffer) {
         device.destroyBuffer(rb.buffer, allocator);
         rb.buffer = VK_NULL_HANDLE;
@@ -966,8 +1033,12 @@ static void CreatePipeline(vk::Device device, const vk::AllocationCallbacks* all
         .pDynamicStates = dynamic_states,
     };
 
+    const vk::PipelineRenderingCreateInfo pipeline_rendering_info{
+        .colorAttachmentCount = 1,
+        .pColorAttachmentFormats = &v.color_attachment_format,
+    };
     vk::GraphicsPipelineCreateInfo info{
-        .pNext = &v.pipeline_rendering_create_info,
+        .pNext = v.use_dynamic_rendering ? &pipeline_rendering_info : nullptr,
         .flags = bd->pipeline_create_flags,
         .stageCount = 2,
         .pStages = stage,
@@ -1053,7 +1124,8 @@ bool CreateDeviceObjects() {
             CheckVkResult(v.device.createPipelineLayout(layout_info, v.allocator));
     }
 
-    CreatePipeline(v.device, v.allocator, v.pipeline_cache, nullptr, &bd->pipeline, v.subpass);
+    CreatePipeline(v.device, v.allocator, v.pipeline_cache, v.render_pass, &bd->pipeline,
+                   v.subpass);
 
     if (bd->command_pool == VK_NULL_HANDLE) {
         vk::CommandPoolCreateInfo info{
@@ -1137,6 +1209,9 @@ bool Init(InitInfo info) {
 
     auto* bd = IM_NEW(VkData)(info);
     io.BackendRendererUserData = (void*)bd;
+#if defined(__ANDROID__)
+    bd->persistent_mapping_enabled = ConfigurePersistentMappingAb(info);
+#endif
     io.BackendRendererName = "imgui_impl_vulkan_shadps4";
     io.BackendFlags |= ImGuiBackendFlags_RendererHasVtxOffset;
 
@@ -1158,17 +1233,16 @@ void Shutdown() {
     IM_DELETE(bd);
 }
 
-void OnSurfaceFormatChange(vk::Format surface_format) {
+void OnSurfaceFormatChange(vk::Format surface_format, vk::RenderPass render_pass) {
     VkData* bd = GetBackendData();
-    const InitInfo& v = bd->init_info;
-    auto& pl_format = const_cast<vk::Format&>(
-        bd->init_info.pipeline_rendering_create_info.pColorAttachmentFormats[0]);
-    if (pl_format != surface_format) {
-        pl_format = surface_format;
+    auto& v = bd->init_info;
+    if (v.color_attachment_format != surface_format || v.render_pass != render_pass) {
+        v.color_attachment_format = surface_format;
+        v.render_pass = render_pass;
         if (bd->pipeline) {
             v.device.destroyPipeline(bd->pipeline, v.allocator);
             bd->pipeline = VK_NULL_HANDLE;
-            CreatePipeline(v.device, v.allocator, v.pipeline_cache, nullptr, &bd->pipeline,
+            CreatePipeline(v.device, v.allocator, v.pipeline_cache, v.render_pass, &bd->pipeline,
                            v.subpass);
         }
     }

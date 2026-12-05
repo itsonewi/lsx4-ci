@@ -15,14 +15,14 @@
 #include "core/memory.h"
 #include "core/module.h"
 #include "core/tls.h"
-#if defined(__ANDROID__) || defined(__linux__)
+#if defined(__ANDROID__) || defined(__linux__) || defined(LSX4_APPLE_RUNTIME)
 #include <cerrno>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <sys/mman.h>
 #endif
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 #include <android/log.h>
 #include <dlfcn.h>
 
@@ -37,7 +37,7 @@ extern "C" int executor_lsx4_install_gc_disable_collect(void* seg_host, std::siz
 extern "C" int executor_lsx4_install_mono_value_copy_probe(void* target_addr);
 #endif
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 namespace Core::AeroLib {
 void ExecutorPatchLibcInternalAllocators(u64 exec_seg_addr, u64 exec_seg_size);
 }
@@ -64,7 +64,7 @@ static std::string SegmentProtString(const u32 flags) {
 
 static void ExecutorModuleTrace(const char* stage, const std::filesystem::path& path,
                                 const std::string& detail = {}) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     const char* trace = std::getenv("EXECUTOR_VERBOSE_MODULE_STAGE");
     if (trace == nullptr || trace[0] == '\0' || std::strcmp(trace, "0") == 0) {
         return;
@@ -79,7 +79,7 @@ static void ExecutorModuleTrace(const char* stage, const std::filesystem::path& 
 #endif
 }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 using ExecutorFexRegisterGuestExecutableRangeFn = int (*)(std::uint64_t address,
                                                           std::uint64_t size,
                                                           std::uint32_t prot);
@@ -195,7 +195,7 @@ Module::Module(Core::MemoryManager* memory_, const std::filesystem::path& file_,
         ExecutorModuleTrace("symbols_begin", file);
         LoadSymbols();
         ExecutorModuleTrace("symbols_done", file);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         if (file.filename().string() == "mono-ps4.sprx") {
             static const char* const kMonoHookTargets[] = {
                 "mono_value_copy",       "mono_value_copy_array", "mono_array_new",
@@ -229,7 +229,7 @@ Module::Module(Core::MemoryManager* memory_, const std::filesystem::path& file_,
 static void RestoreHostSegmentProtection(const VAddr segment_addr, const u64 segment_size,
                                          const u32 flags, const std::filesystem::path& path,
                                          const u16 index) {
-#if defined(__ANDROID__) || defined(__linux__)
+#if defined(__ANDROID__) || defined(__linux__) || defined(LSX4_APPLE_RUNTIME)
     if ((flags & PF_EXEC) == 0 || segment_size == 0) {
         return;
     }
@@ -239,18 +239,21 @@ static void RestoreHostSegmentProtection(const VAddr segment_addr, const u64 seg
     const VAddr page_end = Common::AlignUp(segment_addr + segment_size, PageSize);
     const u64 page_size = page_end - page_base;
 
-    int host_prot = PROT_NONE;
+    MemoryProt memory_prot = MemoryProt::NoAccess;
     if (flags & PF_READ) {
-        host_prot |= PROT_READ;
+        memory_prot |= MemoryProt::CpuRead;
     }
     if (flags & PF_WRITE) {
-        host_prot |= PROT_WRITE;
+        memory_prot |= MemoryProt::CpuWrite;
     }
     if (flags & PF_EXEC) {
-        host_prot |= PROT_EXEC;
+        memory_prot |= MemoryProt::CpuExec;
     }
 
-    const int rc = ::mprotect(reinterpret_cast<void*>(page_base), page_size, host_prot);
+    MemoryManager* memory = Memory::Instance();
+    const int rc = memory != nullptr
+                       ? memory->Protect(page_base, page_size, memory_prot)
+                       : -1;
     ExecutorModuleTrace(
         rc == 0 ? "host_exec_protect_done" : "host_exec_protect_failed", path,
         std::string("index=") + std::to_string(index) + ",addr=" + std::to_string(page_base) +
@@ -272,7 +275,7 @@ s32 Module::Start(u64 args, const void* argp, void* param) {
     LOG_INFO(Core_Linker, "Module started : {}", name);
     lifecycle_state.store(LifecycleState::Starting, std::memory_order_release);
     const VAddr addr = dynamic_info.init_virtual_addr + GetBaseAddress();
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     int result = 0;
     __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
                         "[EXECUTOR_MODULE_START_BRIDGE] path=%s function=0x%llx args=0x%llx",
@@ -382,7 +385,7 @@ void Module::LoadModuleToMemory(u32& max_tls_index) {
                                      (unsigned long long)segment_addr,
                                      (unsigned long long)segment_file_size);
                         std::fflush(stderr);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                         __android_log_print(
                             ANDROID_LOG_INFO, "LSX4Native",
                             "[EXECUTOR_LIBC_OWNER] owner=guest-libc action=preserve-module-bytes "
@@ -422,13 +425,13 @@ void Module::LoadModuleToMemory(u32& max_tls_index) {
                                      (unsigned long long)segment_file_size, patched ? 1 : 0);
                         std::fclose(lf);
                     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                     Core::AeroLib::ExecutorPatchLibcInternalAllocators(segment_addr,
                                                                        segment_file_size);
 #endif
                     }
                 }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                 std::FILE* aot_flag =
                     file.filename().string() == "mono-ps4.sprx"
                         ? std::fopen(
@@ -534,7 +537,7 @@ void Module::LoadModuleToMemory(u32& max_tls_index) {
 #endif
             RestoreHostSegmentProtection(segment_addr, segment_memory_size, elf_pheader[i].p_flags,
                                          file, i);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             ExecutorRegisterFexGuestExecutableRange(segment_addr, segment_memory_size,
                                                     elf_pheader[i].p_flags, file, i);
 #endif
@@ -701,6 +704,7 @@ void Module::LoadDynamicInfo() {
             dynamic_info.symbol_table_total_size = dyn->d_un.d_val;
             break;
         case DT_INIT:
+            dynamic_info.has_init = true;
             dynamic_info.init_virtual_addr = dyn->d_un.d_ptr;
             break;
         case DT_FINI:
@@ -848,14 +852,14 @@ void Module::LoadDynamicInfo() {
 void Module::LoadSymbols() {
     std::size_t export_count = 0;
     std::size_t import_count = 0;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     std::size_t mono_named_exports = 0;
     std::size_t mono_named_imports = 0;
     std::string mono_export_samples;
     std::string mono_import_samples;
 #endif
     const auto symbol_database = [this, &export_count, &import_count
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                                   ,
                                   &mono_named_exports, &mono_named_imports, &mono_export_samples,
                                   &mono_import_samples
@@ -912,7 +916,7 @@ void Module::LoadSymbols() {
             }
             const VAddr sym_addr = export_func ? sym->st_value + base_virtual_addr : 0;
             symbol.AddSymbol(sym_r, sym_addr);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             auto append_sample = [](std::string& out, const std::string& value) {
                 if (out.size() > 512) {
                     return;
@@ -943,7 +947,7 @@ void Module::LoadSymbols() {
     };
     symbol_database(export_sym, true);
     symbol_database(import_sym, false);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (file.string().find("mono-ps4") != std::string::npos) {
         __android_log_print(
             ANDROID_LOG_INFO, "LSX4Native",

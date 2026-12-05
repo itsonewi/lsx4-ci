@@ -87,11 +87,19 @@ void Visit(Info& info, const IR::Inst& inst) {
         break;
     case IR::Opcode::QuadShuffle:
         info.uses_group_quad = true;
+        info.uses_subgroup_ops = true;
         break;
     case IR::Opcode::ReadLane:
     case IR::Opcode::ReadFirstLane:
     case IR::Opcode::WriteLane:
+    case IR::Opcode::Ballot:
+    case IR::Opcode::BallotFindLsb:
         info.uses_group_ballot = true;
+        info.uses_subgroup_ops = true;
+        break;
+    case IR::Opcode::GroupAny:
+        info.uses_group_vote = true;
+        info.uses_subgroup_ops = true;
         break;
     case IR::Opcode::Discard:
     case IR::Opcode::DiscardCond:
@@ -125,6 +133,7 @@ void Visit(Info& info, const IR::Inst& inst) {
         break;
     case IR::Opcode::LaneId:
         info.uses_lane_id = true;
+        info.uses_subgroup_ops = true;
         break;
     case IR::Opcode::ReadConst:
         if (!info.uses_dma) {
@@ -168,18 +177,36 @@ void CollectShaderInfoPass(IR::Program& program, const Profile& profile) {
         });
     }
 
-    if (!Config::directMemoryAccess()) {
+    if (!Config::directMemoryAccess() || !profile.supports_buffer_device_address) {
         info.uses_dma = false;
         info.readconst_types = Info::ReadConstType::None;
     }
 
     if (info.uses_dma) {
+        const bool segmented_bda =
+            profile.HasCodegenQuirk(CodegenQuirk::SegmentedBdaPageTable);
+        const u64 bda_descriptor_size =
+            segmented_bda ? VideoCore::BufferCache::BDA_PAGETABLE_SIZE / 4
+                          : VideoCore::BufferCache::BDA_PAGETABLE_SIZE;
         info.buffers.push_back({
             .used_types = IR::Type::U64,
-            .inline_cbuf = AmdGpu::Buffer::Placeholder(VideoCore::BufferCache::BDA_PAGETABLE_SIZE),
+            .inline_cbuf = AmdGpu::Buffer::Placeholder(bda_descriptor_size),
             .buffer_type = BufferType::BdaPagetable,
             .is_written = true,
         });
+        if (segmented_bda) {
+            for (const BufferType segment_type : {
+                     BufferType::BdaPagetableSegment1,
+                     BufferType::BdaPagetableSegment2,
+                     BufferType::BdaPagetableSegment3}) {
+                info.buffers.push_back({
+                    .used_types = IR::Type::U64,
+                    .inline_cbuf = AmdGpu::Buffer::Placeholder(bda_descriptor_size),
+                    .buffer_type = segment_type,
+                    .is_written = true,
+                });
+            }
+        }
         info.buffers.push_back({
             .used_types = IR::Type::U32,
             .inline_cbuf = AmdGpu::Buffer::Placeholder(std::numeric_limits<u32>::max()),

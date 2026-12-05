@@ -26,7 +26,11 @@ struct InitInfo {
     vk::DeviceSize min_allocation_size;
     vk::PipelineCache pipeline_cache;
     uint32_t subpass;
-    vk::PipelineRenderingCreateInfoKHR pipeline_rendering_create_info;
+    vk::Format color_attachment_format;
+    bool use_dynamic_rendering{true};
+    vk::RenderPass render_pass;
+    bool allow_persistent_mapping_ab{false};
+    bool release_font_cpu_pixels{false};
 
     const vk::AllocationCallbacks* allocator{};
     void (*check_vk_result_fn)(vk::Result err);
@@ -62,6 +66,6 @@ void RenderDrawData(ImDrawData& draw_data, vk::CommandBuffer command_buffer,
                     vk::Pipeline pipeline = VK_NULL_HANDLE);
 
 void SetBlendEnabled(bool enabled);
-void OnSurfaceFormatChange(vk::Format surface_format);
+void OnSurfaceFormatChange(vk::Format surface_format, vk::RenderPass render_pass);
 
 }

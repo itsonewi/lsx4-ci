@@ -3,12 +3,16 @@
 
 #include <cstring>
 #include <cstdlib>
+#include <chrono>
+#include <thread>
 #ifdef __ANDROID__
 #include <android/log.h>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <thread>
+#include <unordered_map>
+#include <vector>
 #endif
 #include "common/assert.h"
 #include "core/libraries/kernel/kernel.h"
@@ -18,8 +22,21 @@
 #include "core/libraries/kernel/threads/thread_state.h"
 #include "core/libraries/libs.h"
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 extern "C" void executor_live_mono_run_pending_signal_safe_point() __attribute__((weak));
+#endif
+#ifdef __ANDROID__
+extern "C" int executor_live_get_current_hle_call_site(std::uint64_t* guest_return,
+                                                       std::uint64_t* return_off,
+                                                       std::uint64_t* arg0, char* symbol,
+                                                       std::size_t symbol_size, char* module,
+                                                       std::size_t module_size)
+    __attribute__((weak));
+extern "C" void executor_live_dump_current_hle_context(const char* reason,
+                                                        std::uint64_t focus)
+    __attribute__((weak));
+extern "C" void executor_live_dump_kernel_wait_probe() __attribute__((weak));
+extern "C" void executor_jit_dump_thread_states(const char* reason) __attribute__((weak));
 #endif
 
 namespace Libraries::Kernel {
@@ -46,8 +63,240 @@ static void ExecutorCondPersistSpurious(const char* name, std::uint64_t n) {
     }
 }
 
+// Diagnostic-only queue/wake probe.  Keeping the selector in a marker file
+// lets us observe one emulated pthread without widening the already hot
+// condvar logs for every title.  The marker is absent in production runs.
+static const std::string& ExecutorCondWakeProbeThread() {
+    static const std::string target = [] {
+        constexpr const char* path =
+            "/data/data/app.lsx4.android/files/lsx4-home/diag-kernel-cond-wake";
+        std::FILE* file = std::fopen(path, "r");
+        if (file == nullptr) {
+            return std::string{};
+        }
+        char name[64]{};
+        const char* const read = std::fgets(name, sizeof(name), file);
+        std::fclose(file);
+        if (read == nullptr) {
+            return std::string{};
+        }
+        name[std::strcspn(name, "\r\n")] = '\0';
+        return std::string{name};
+    }();
+    return target;
+}
+
+static bool ExecutorFiosProbeEnabled() {
+    return !ExecutorCondWakeProbeThread().empty();
+}
+
+static std::atomic<PthreadCond*> ExecutorCondWakeProbeTarget{};
+static std::atomic<Pthread*> ExecutorCondWakeProbeWaiter{};
+static std::atomic<PthreadMutex*> ExecutorCondWakeProbeMutex{};
+static std::atomic<std::uint64_t> ExecutorCondWakeProbeGeneration{};
+static std::atomic<std::uint64_t> ExecutorCondWakeProbeSequence{};
+static std::atomic<std::uint64_t> ExecutorCondWakeProbeGuestReturn{};
+static std::atomic_bool ExecutorCondWakeProbeWaiting{};
+static std::atomic_bool ExecutorCondWakeProbeQuiescent{};
+static std::atomic_bool ExecutorCondWakeProbeWatcherStarted{};
+static std::atomic_flag ExecutorCondWakeProbeContextDumped = ATOMIC_FLAG_INIT;
+
+struct ExecutorCondWaitSnapshot {
+    PthreadCond* cond{};
+    PthreadMutex* mutex{};
+};
+
+static std::mutex ExecutorCondWaitSnapshotMutex;
+static std::unordered_map<Pthread*, ExecutorCondWaitSnapshot> ExecutorCondWaitSnapshots;
+
+static void RecordCondWaitSnapshot(Pthread* thread, PthreadCond* cond, PthreadMutex* mutex) {
+    if (!ExecutorFiosProbeEnabled() || thread == nullptr) {
+        return;
+    }
+    std::scoped_lock lock{ExecutorCondWaitSnapshotMutex};
+    ExecutorCondWaitSnapshots[thread] = {cond, mutex};
+}
+
+static void EraseCondWaitSnapshot(Pthread* thread, PthreadCond* cond) {
+    if (!ExecutorFiosProbeEnabled() || thread == nullptr) {
+        return;
+    }
+    std::scoped_lock lock{ExecutorCondWaitSnapshotMutex};
+    const auto it = ExecutorCondWaitSnapshots.find(thread);
+    if (it != ExecutorCondWaitSnapshots.end() && it->second.cond == cond) {
+        ExecutorCondWaitSnapshots.erase(it);
+    }
+}
+
+static bool IsCondProbeThread(const std::string& name) {
+    return name.find("Game:Main") != std::string::npos ||
+           name.find("SceFios") != std::string::npos ||
+           name.find("Loading.") != std::string::npos ||
+           name.find("UnityPreload") != std::string::npos ||
+           name.find("GC Finalizer") != std::string::npos ||
+           name.find("Requests Thread") != std::string::npos ||
+           name.find("Thread12") != std::string::npos ||
+           name.find("Job.Worker") != std::string::npos ||
+           name.find("IL2CPP Threadpool") != std::string::npos ||
+           name.find("Geo") != std::string::npos ||
+           name.find("Enlighten") != std::string::npos;
+}
+
+static void DumpCondWaitSnapshots() {
+    std::vector<std::pair<Pthread*, ExecutorCondWaitSnapshot>> waits;
+    {
+        std::scoped_lock lock{ExecutorCondWaitSnapshotMutex};
+        waits.reserve(ExecutorCondWaitSnapshots.size());
+        for (const auto& entry : ExecutorCondWaitSnapshots) {
+            if (entry.first != nullptr && IsCondProbeThread(entry.first->name)) {
+                waits.push_back(entry);
+            }
+        }
+    }
+
+    __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
+                        "[EXECUTOR_COND_WAIT_SNAPSHOT] phase=begin count=%zu", waits.size());
+    for (const auto& [thread, wait] : waits) {
+        bool wake_posted = false;
+        const char* last_wake_site = "";
+        {
+            std::scoped_lock wake_lock{thread->wake_sema_mutex};
+            wake_posted = thread->wake_sema_posted;
+            last_wake_site = thread->last_wake_site;
+        }
+        Pthread* const owner = wait.mutex != nullptr ? wait.mutex->m_owner : nullptr;
+        __android_log_print(
+            ANDROID_LOG_INFO, "LSX4Native",
+            "[EXECUTOR_COND_WAIT_SNAPSHOT] thread=%p name=%s tid=%d cond=%p condName=%s "
+            "wchan=%p mutex=%p owner=%p ownerName=%s mutexFlags=0x%x wakePosted=%d "
+            "lastWake=%s defers=%d willSleep=%d hleDepth=%u hleFlags=0x%x",
+            thread, thread->name.c_str(), thread->tid.load(std::memory_order_relaxed), wait.cond,
+            wait.cond ? wait.cond->name.c_str() : "<null>", thread->wchan, wait.mutex, owner,
+            owner ? owner->name.c_str() : "<none>",
+            wait.mutex ? static_cast<unsigned>(wait.mutex->m_flags) : 0u,
+            wake_posted ? 1 : 0, last_wake_site ? last_wake_site : "", thread->nwaiter_defer,
+            thread->will_sleep ? 1 : 0,
+            thread->fex_hle_atomic_depth.load(std::memory_order_acquire),
+            thread->fex_hle_atomic_flags.load(std::memory_order_acquire));
+    }
+    __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
+                        "[EXECUTOR_COND_WAIT_SNAPSHOT] phase=end");
+
+    auto* const thread_state = ThrState::Instance();
+    if (thread_state != nullptr) {
+        std::scoped_lock list_lock{thread_state->thread_list_lock};
+        __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
+                            "[EXECUTOR_PTHREAD_WAIT_SNAPSHOT] phase=begin");
+        for (Pthread* const thread : thread_state->threads) {
+            if (thread == nullptr || !IsCondProbeThread(thread->name)) {
+                continue;
+            }
+            bool wake_posted = false;
+            const char* last_wake_site = "";
+            {
+                std::scoped_lock wake_lock{thread->wake_sema_mutex};
+                wake_posted = thread->wake_sema_posted;
+                last_wake_site = thread->last_wake_site;
+            }
+            PthreadMutex* const mutex = thread->mutex_obj;
+            Pthread* const owner = mutex != nullptr ? mutex->m_owner : nullptr;
+            __android_log_print(
+                ANDROID_LOG_INFO, "LSX4Native",
+                "[EXECUTOR_PTHREAD_WAIT_SNAPSHOT] thread=%p name=%s tid=%d state=%u "
+                "wchan=%p mutex=%p owner=%p ownerName=%s wakePosted=%d lastWake=%s "
+                "defers=%d willSleep=%d hleDepth=%u hleFlags=0x%x",
+                thread, thread->name.c_str(), thread->tid.load(std::memory_order_relaxed),
+                static_cast<unsigned>(thread->state), thread->wchan, mutex, owner,
+                owner ? owner->name.c_str() : "<none>", wake_posted ? 1 : 0,
+                last_wake_site ? last_wake_site : "", thread->nwaiter_defer,
+                thread->will_sleep ? 1 : 0,
+                thread->fex_hle_atomic_depth.load(std::memory_order_acquire),
+                thread->fex_hle_atomic_flags.load(std::memory_order_acquire));
+        }
+        __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
+                            "[EXECUTOR_PTHREAD_WAIT_SNAPSHOT] phase=end");
+    }
+    if (executor_live_dump_kernel_wait_probe != nullptr) {
+        executor_live_dump_kernel_wait_probe();
+    }
+    if (executor_jit_dump_thread_states != nullptr) {
+        executor_jit_dump_thread_states("enlighten-wait-quiescent");
+    }
+}
+
+static void TraceCondWakeProbe(const char* phase, PthreadCond* cond, Pthread* waiter,
+                               PthreadMutex* mutex, bool queued) {
+    const auto& target = ExecutorCondWakeProbeThread();
+    if (target.empty()) {
+        return;
+    }
+    const std::uint64_t sequence =
+        ExecutorCondWakeProbeSequence.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (sequence > 64) {
+        return;
+    }
+    bool wake_posted = false;
+    if (waiter != nullptr) {
+        std::scoped_lock wake_lock{waiter->wake_sema_mutex};
+        wake_posted = waiter->wake_sema_posted;
+    }
+    Pthread* const owner = mutex != nullptr ? mutex->m_owner : nullptr;
+    __android_log_print(
+        ANDROID_LOG_INFO, "LSX4Native",
+        "[EXECUTOR_COND_WAKE_PROBE] seq=%llu phase=%s cond=%p condName=%s "
+        "current=%p currentName=%s waiter=%p waiterName=%s waiterWchan=%p "
+        "wakePosted=%d mutex=%p owner=%p ownerName=%s ownerDefers=%d flags=0x%x "
+        "queued=%d guestReturn=0x%llx",
+        static_cast<unsigned long long>(sequence), phase ? phase : "?", cond,
+        cond ? cond->name.c_str() : "<null>", g_curthread,
+        g_curthread ? g_curthread->name.c_str() : "<none>", waiter,
+        waiter ? waiter->name.c_str() : "<none>", waiter ? waiter->wchan : nullptr,
+        wake_posted ? 1 : 0, mutex, owner,
+        owner ? owner->name.c_str() : "<none>", owner ? owner->nwaiter_defer : 0,
+        mutex ? static_cast<unsigned>(mutex->m_flags) : 0u, queued ? 1 : 0,
+        static_cast<unsigned long long>(
+            ExecutorCondWakeProbeGuestReturn.load(std::memory_order_acquire)));
+}
+
+static void StartCondWakeProbeWatcher() {
+    if (ExecutorCondWakeProbeWatcherStarted.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    std::thread([] {
+        std::uint64_t observed_generation = 0;
+        unsigned stable_intervals = 0;
+        // Exit 8 reaches its terminal UE frame-fence wait after the first
+        // minute on a cold JIT cache.  Keep this diagnostic observer alive
+        // long enough to see that wait, without adding work to the wait path.
+        for (unsigned interval = 0; interval < 720; ++interval) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            const std::uint64_t generation =
+                ExecutorCondWakeProbeGeneration.load(std::memory_order_acquire);
+            const bool waiting =
+                ExecutorCondWakeProbeWaiting.load(std::memory_order_acquire);
+            if (waiting && generation == observed_generation) {
+                ++stable_intervals;
+            } else {
+                observed_generation = generation;
+                stable_intervals = 0;
+                ExecutorCondWakeProbeQuiescent.store(false, std::memory_order_release);
+            }
+            if (waiting && stable_intervals >= 2 &&
+                !ExecutorCondWakeProbeQuiescent.exchange(true,
+                                                          std::memory_order_acq_rel)) {
+                TraceCondWakeProbe(
+                    "quiescent_wait", ExecutorCondWakeProbeTarget.load(std::memory_order_acquire),
+                    ExecutorCondWakeProbeWaiter.load(std::memory_order_acquire),
+                    ExecutorCondWakeProbeMutex.load(std::memory_order_acquire), true);
+                DumpCondWaitSnapshots();
+            }
+        }
+    }).detach();
+}
+
 static bool ShouldTraceUnityCond() {
-    if (std::getenv("EXECUTOR_TRACE_LIVE_WIDE") == nullptr &&
+    const bool marker_probe = ExecutorFiosProbeEnabled();
+    if (!marker_probe && std::getenv("EXECUTOR_TRACE_LIVE_WIDE") == nullptr &&
         std::getenv("EXECUTOR_TRACE_LIVE_SYNC") == nullptr &&
         std::getenv("EXECUTOR_LIGHT_ORACLE") == nullptr) {
         return false;
@@ -56,6 +305,10 @@ static bool ShouldTraceUnityCond() {
         return false;
     }
     const auto& name = g_curthread->name;
+    if (marker_probe) {
+        return name.find("Game:Main") != std::string::npos ||
+               name.find("SceFios") != std::string::npos;
+    }
     if (std::getenv("EXECUTOR_TRACE_LIVE_RENDER_THREAD_ONLY") != nullptr) {
         return name.find("Game:Main") != std::string::npos ||
                name.find("UnityGfxDeviceWorker") != std::string::npos ||
@@ -101,7 +354,7 @@ static void TraceUnityCond(const char* op, PthreadCondT* cond, PthreadCond* nati
 
 static void TraceFiosCondDefer(const char* op, PthreadCond* cv, Pthread* waiter,
                                PthreadMutex* mutex, bool deferred) {
-    if (std::getenv("EXECUTOR_LIGHT_ORACLE") == nullptr &&
+    if (!ExecutorFiosProbeEnabled() && std::getenv("EXECUTOR_LIGHT_ORACLE") == nullptr &&
         std::getenv("EXECUTOR_TRACE_LIVE_WIDE") == nullptr &&
         std::getenv("EXECUTOR_TRACE_LIVE_SYNC") == nullptr) {
         return;
@@ -225,12 +478,43 @@ int PthreadCond::Wait(PthreadMutexT* mutex, const OrbisKernelTimespec* abstime, 
     curthread->mutex_obj = mp;
     SleepqAdd(this, curthread);
 
+#ifdef __ANDROID__
+    RecordCondWaitSnapshot(curthread, this, mp);
+#endif
+
+#ifdef __ANDROID__
+    const auto& wake_probe_thread = ExecutorCondWakeProbeThread();
+    const bool wake_probe_wait =
+        abstime == nullptr && !wake_probe_thread.empty() &&
+        (wake_probe_thread == "*" || curthread->name == wake_probe_thread);
+    if (wake_probe_wait) {
+        std::uint64_t guest_return = 0;
+        if (executor_live_get_current_hle_call_site != nullptr) {
+            (void)executor_live_get_current_hle_call_site(&guest_return, nullptr, nullptr, nullptr,
+                                                          0, nullptr, 0);
+        }
+        if (guest_return == 0x8003a4a2bULL &&
+            executor_live_dump_current_hle_context != nullptr &&
+            !ExecutorCondWakeProbeContextDumped.test_and_set(std::memory_order_acq_rel)) {
+            executor_live_dump_current_hle_context("cond-wait-entry", guest_return);
+        }
+        ExecutorCondWakeProbeGuestReturn.store(guest_return, std::memory_order_release);
+        ExecutorCondWakeProbeTarget.store(this, std::memory_order_release);
+        ExecutorCondWakeProbeWaiter.store(curthread, std::memory_order_release);
+        ExecutorCondWakeProbeMutex.store(mp, std::memory_order_release);
+        ExecutorCondWakeProbeQuiescent.store(false, std::memory_order_release);
+        ExecutorCondWakeProbeWaiting.store(true, std::memory_order_release);
+        ExecutorCondWakeProbeGeneration.fetch_add(1, std::memory_order_acq_rel);
+        StartCondWakeProbeWatcher();
+    }
+#endif
+
     int error = 0;
     for (;;) {
         curthread->ClearWake();
         SleepqUnlock(this);
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         if (executor_live_mono_run_pending_signal_safe_point) {
             executor_live_mono_run_pending_signal_safe_point();
         }
@@ -253,18 +537,38 @@ int PthreadCond::Wait(PthreadMutexT* mutex, const OrbisKernelTimespec* abstime, 
             has_user_waiters = SleepqRemove(sq, curthread);
             break;
         }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         {
             const std::uint64_t n =
                 curthread->spurious_cond_wakes.fetch_add(1, std::memory_order_relaxed) + 1;
+#ifdef __ANDROID__
             if ((n & (n - 1)) == 0) {
                 ExecutorCondPersistSpurious(curthread->name.c_str(), n);
             }
+#else
+            (void)n;
+#endif
             SleepqUnlock(this);
-            if (!ExecutorCondSpuriousBackoffDisabled()) {
+#ifdef __ANDROID__
+            if (!ExecutorCondSpuriousBackoffDisabled())
+#endif
+            {
                 std::this_thread::sleep_for(std::chrono::microseconds(200));
             }
             SleepqLock(this);
+            // Signal/cancel can arrive while the queue is unlocked for the
+            // backoff. Do not clear that wake and park an already removed
+            // waiter. Android and Apple must retain the same queue contract.
+            if (curthread->wchan == nullptr) {
+                error = 0;
+                break;
+            }
+            if (curthread->ShouldCancel()) {
+                SleepQueue* sq = SleepqLookup(this);
+                has_user_waiters = SleepqRemove(sq, curthread);
+                error = 0;
+                break;
+            }
             continue;
         }
 #else
@@ -273,6 +577,18 @@ int PthreadCond::Wait(PthreadMutexT* mutex, const OrbisKernelTimespec* abstime, 
     }
     SleepqUnlock(this);
     curthread->mutex_obj = nullptr;
+#ifdef __ANDROID__
+    EraseCondWaitSnapshot(curthread, this);
+    if (wake_probe_wait) {
+        const bool was_quiescent =
+            ExecutorCondWakeProbeQuiescent.exchange(false, std::memory_order_acq_rel);
+        ExecutorCondWakeProbeWaiting.store(false, std::memory_order_release);
+        ExecutorCondWakeProbeGeneration.fetch_add(1, std::memory_order_acq_rel);
+        if (was_quiescent) {
+            TraceCondWakeProbe("quiescent_removed", this, curthread, mp, false);
+        }
+    }
+#endif
     const int error2 = mp->CvLock(recurse);
     if (error == 0) {
         error = error2;
@@ -339,6 +655,19 @@ int PthreadCond::Signal(Pthread* thread) {
 
     SleepqLock(this);
     SleepQueue* sq = SleepqLookup(this);
+#ifdef __ANDROID__
+    if (ExecutorCondWakeProbeTarget.load(std::memory_order_acquire) == this &&
+        ExecutorCondWakeProbeQuiescent.load(std::memory_order_acquire)) {
+        TraceCondWakeProbe("signal_observed", this,
+                           sq != nullptr && !sq->sq_blocked.empty()
+                               ? (thread != nullptr ? thread : sq->sq_blocked.front())
+                               : thread,
+                           sq != nullptr && !sq->sq_blocked.empty()
+                               ? (thread != nullptr ? thread : sq->sq_blocked.front())->mutex_obj
+                               : nullptr,
+                           sq != nullptr);
+    }
+#endif
     if (sq == nullptr) {
         SleepqUnlock(this);
         return 0;
@@ -349,33 +678,33 @@ int PthreadCond::Signal(Pthread* thread) {
     PthreadMutex* mp = td->mutex_obj;
     has_user_waiters = SleepqRemove(sq, td);
 
-    BinarySemaphore* waddr = nullptr;
+    Pthread* wake_thread = nullptr;
     if (mp->m_owner == curthread) {
         if (curthread->nwaiter_defer >= Pthread::MaxDeferWaiters) {
             curthread->WakeAll();
         }
-        curthread->defer_waiters[curthread->nwaiter_defer++] = &td->wake_sema;
+        curthread->defer_waiters[curthread->nwaiter_defer++] = td;
         mp->m_flags |= PthreadMutexFlags::Deferred;
 #ifdef __ANDROID__
         TraceFiosCondDefer("signal_defer", this, td, mp, true);
 #endif
     } else {
-        waddr = &td->wake_sema;
+        wake_thread = td;
 #ifdef __ANDROID__
         TraceFiosCondDefer("signal_direct", this, td, mp, false);
 #endif
     }
 
     SleepqUnlock(this);
-    if (waddr != nullptr) {
-        waddr->release();
+    if (wake_thread != nullptr) {
+        wake_thread->PostWake("cond-signal");
     }
     return 0;
 }
 
 struct BroadcastArg {
     Pthread* curthread;
-    BinarySemaphore* waddrs[Pthread::MaxDeferWaiters];
+    Pthread* waiters[Pthread::MaxDeferWaiters];
     int count;
 };
 
@@ -393,7 +722,7 @@ int PthreadCond::Broadcast() {
             if (curthread->nwaiter_defer >= Pthread::MaxDeferWaiters) {
                 curthread->WakeAll();
             }
-            curthread->defer_waiters[curthread->nwaiter_defer++] = &td->wake_sema;
+            curthread->defer_waiters[curthread->nwaiter_defer++] = td;
             mp->m_flags |= PthreadMutexFlags::Deferred;
 #ifdef __ANDROID__
             TraceFiosCondDefer("broadcast_defer", nullptr, td, mp, true);
@@ -401,11 +730,11 @@ int PthreadCond::Broadcast() {
         } else {
             if (ba2->count >= Pthread::MaxDeferWaiters) {
                 for (int i = 0; i < ba2->count; i++) {
-                    ba2->waddrs[i]->release();
+                    ba2->waiters[i]->PostWake("cond-broadcast-batch");
                 }
                 ba2->count = 0;
             }
-            ba2->waddrs[ba2->count++] = &td->wake_sema;
+            ba2->waiters[ba2->count++] = td;
 #ifdef __ANDROID__
             TraceFiosCondDefer("broadcast_direct", nullptr, td, mp, false);
 #endif
@@ -414,6 +743,15 @@ int PthreadCond::Broadcast() {
 
     SleepqLock(this);
     SleepQueue* sq = SleepqLookup(this);
+#ifdef __ANDROID__
+    if (ExecutorCondWakeProbeTarget.load(std::memory_order_acquire) == this &&
+        ExecutorCondWakeProbeQuiescent.load(std::memory_order_acquire)) {
+        Pthread* const waiter =
+            sq != nullptr && !sq->sq_blocked.empty() ? sq->sq_blocked.front() : nullptr;
+        TraceCondWakeProbe("broadcast_observed", this, waiter,
+                           waiter != nullptr ? waiter->mutex_obj : nullptr, sq != nullptr);
+    }
+#endif
     if (sq == nullptr) {
         SleepqUnlock(this);
         return 0;
@@ -424,7 +762,7 @@ int PthreadCond::Broadcast() {
     SleepqUnlock(this);
 
     for (int i = 0; i < ba.count; i++) {
-        ba.waddrs[i]->release();
+        ba.waiters[i]->PostWake("cond-broadcast");
     }
     return 0;
 }

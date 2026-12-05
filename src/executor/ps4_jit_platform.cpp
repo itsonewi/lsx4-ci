@@ -29,7 +29,7 @@ extern "C" bool ExecutorJitIsWritableGuestAddress(
 }
 
 extern "C" std::uint64_t executor_jit_ensure_hle_thunk_slab() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     return Core::AeroLib::EnsureAndroidX64ZeroStubSlab();
 #else
     return 0;
@@ -37,7 +37,7 @@ extern "C" std::uint64_t executor_jit_ensure_hle_thunk_slab() {
 }
 
 extern "C" std::uint64_t executor_jit_hle_thunk_slab_base() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     return Core::AeroLib::GetAndroidX64ZeroStubSlabBase();
 #else
     return 0;
@@ -45,7 +45,7 @@ extern "C" std::uint64_t executor_jit_hle_thunk_slab_base() {
 }
 
 extern "C" std::uint64_t executor_jit_hle_thunk_slab_size() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     return Core::AeroLib::GetAndroidX64ZeroStubSlabSize();
 #else
     return 0;
@@ -54,7 +54,7 @@ extern "C" std::uint64_t executor_jit_hle_thunk_slab_size() {
 
 extern "C" std::uint64_t executor_jit_get_hle_stub_for_native(
     const char* label, const std::uint64_t native_function) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     return Core::AeroLib::GetAndroidX64HleStubForNative(label, native_function);
 #else
     (void)label;

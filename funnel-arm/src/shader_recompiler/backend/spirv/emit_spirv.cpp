@@ -381,11 +381,21 @@ void SetupCapabilities(const Info& info, const Profile& profile, const RuntimeIn
     ctx.AddCapability(spv::Capability::Image1D);
     ctx.AddCapability(spv::Capability::Sampled1D);
     ctx.AddCapability(spv::Capability::ImageQuery);
-    ctx.AddCapability(spv::Capability::Int8);
-    ctx.AddCapability(spv::Capability::Int16);
-    ctx.AddCapability(spv::Capability::Int64);
-    ctx.AddCapability(spv::Capability::UniformAndStorageBuffer8BitAccess);
-    ctx.AddCapability(spv::Capability::UniformAndStorageBuffer16BitAccess);
+    if (profile.support_int8) {
+        ctx.AddCapability(spv::Capability::Int8);
+    }
+    if (profile.support_int16) {
+        ctx.AddCapability(spv::Capability::Int16);
+    }
+    if (profile.support_int64) {
+        ctx.AddCapability(spv::Capability::Int64);
+    }
+    if (profile.support_int8 && profile.supported_spirv >= 0x00010500) {
+        ctx.AddCapability(spv::Capability::StorageBuffer8BitAccess);
+    }
+    if (profile.support_int16) {
+        ctx.AddCapability(spv::Capability::StorageBuffer16BitAccess);
+    }
     if (info.uses_fp16) {
         ctx.AddCapability(spv::Capability::Float16);
     }
@@ -420,6 +430,9 @@ void SetupCapabilities(const Info& info, const Profile& profile, const RuntimeIn
     }
     if (info.uses_group_ballot) {
         ctx.AddCapability(spv::Capability::GroupNonUniformBallot);
+    }
+    if (info.uses_group_vote) {
+        ctx.AddCapability(spv::Capability::GroupNonUniformVote);
     }
     const auto stage = info.l_stage;
     if (stage == LogicalStage::Vertex) {
@@ -527,7 +540,7 @@ void DefineEntryPoint(const Info& info, EmitContext& ctx, Id main) {
         } else {
             ctx.AddExecutionMode(main, spv::ExecutionMode::OriginUpperLeft);
         }
-        if (info.has_discard) {
+        if (info.has_discard && ctx.profile.supported_spirv >= 0x00010600) {
             ctx.AddCapability(spv::Capability::DemoteToHelperInvocation);
         }
         if (info.stores.GetAny(IR::Attribute::Depth)) {
@@ -552,7 +565,7 @@ void DefineEntryPoint(const Info& info, EmitContext& ctx, Id main) {
 
 void SetupFloatMode(EmitContext& ctx, const Profile& profile, const RuntimeInfo& runtime_info,
                     Id main_func) {
-    if (profile.has_broken_spirv_float_controls) {
+    if (profile.has_broken_spirv_float_controls || profile.supported_spirv < 0x00010400) {
         return;
     }
 #ifdef __ANDROID__
@@ -604,11 +617,16 @@ void PatchPhiNodes(const IR::Program& program, EmitContext& ctx) {
 
 std::vector<u32> EmitSPIRV(const Profile& profile, const RuntimeInfo& runtime_info,
                            const IR::Program& program, Bindings& binding) {
-    EmitContext ctx{profile, runtime_info, program.info, binding};
+    Profile effective_profile = profile;
+    if (program.info.stage == Stage::Compute &&
+        profile.HasCodegenQuirk(CodegenQuirk::RequireExactComputeBufferBounds)) {
+        effective_profile.supports_robust_buffer_access = false;
+    }
+    EmitContext ctx{effective_profile, runtime_info, program.info, binding};
     const Id main{DefineMain(ctx, program)};
     DefineEntryPoint(program.info, ctx, main);
-    SetupCapabilities(program.info, profile, runtime_info, ctx);
-    SetupFloatMode(ctx, profile, runtime_info, main);
+    SetupCapabilities(program.info, effective_profile, runtime_info, ctx);
+    SetupFloatMode(ctx, effective_profile, runtime_info, main);
     PatchPhiNodes(program, ctx);
     binding.user_data += program.info.ud_mask.NumRegs();
     return ctx.Assemble();

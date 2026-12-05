@@ -3,7 +3,7 @@
 
 #pragma once
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 
 #include <algorithm>
 #include <array>
@@ -51,8 +51,18 @@ inline bool BaseEnabled() noexcept {
     return enabled;
 }
 
+inline bool DynamicCaptureEnabled() noexcept {
+    // Production-quiet runs do not consume diagnostic arm markers. Cache that
+    // contract so the disabled trace path avoids an acquire atomic load for
+    // every PM4 packet.
+    static const bool enabled = std::getenv("EXECUTOR_LIVE_QUIET") == nullptr;
+    return enabled;
+}
+
 inline bool Enabled() noexcept {
-    return BaseEnabled() || LateFrameCaptureFlag().load(std::memory_order_acquire);
+    return BaseEnabled() ||
+           (DynamicCaptureEnabled() &&
+            LateFrameCaptureFlag().load(std::memory_order_acquire));
 }
 
 enum class Stage : u8 {
@@ -159,6 +169,9 @@ inline State& GetState() {
 }
 
 inline bool ConsumeLateFrameArmMarker() noexcept {
+    if (!DynamicCaptureEnabled()) {
+        return false;
+    }
     std::FILE* marker = std::fopen(LateFrameArmMarker, "rb");
     if (marker == nullptr) {
         return false;
@@ -192,7 +205,8 @@ inline u64 ArmLateFrameCapture() noexcept {
 }
 
 inline bool LateFrameCaptureActive() noexcept {
-    return LateFrameCaptureFlag().load(std::memory_order_acquire);
+    return DynamicCaptureEnabled() &&
+           LateFrameCaptureFlag().load(std::memory_order_acquire);
 }
 
 inline u64 LateFrameCaptureEpoch() noexcept {

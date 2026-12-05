@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
+#include <type_traits>
 
 #include <atomic>
 #include <string>
@@ -106,6 +107,10 @@ struct DynamicModuleInfo {
     u64 symbol_table_total_size = 0;
     u64 symbol_table_entries_size = 0;
 
+    // Preserve DT_INIT tag presence separately from its value.  A zero value
+    // names the module-base lifecycle entry in PS4 PRX files; absence of the
+    // tag is the only reliable "no DT_INIT" representation.
+    bool has_init = false;
     u64 init_virtual_addr = 0;
     u64 fini_virtual_addr = 0;
     u64 pltgot_virtual_addr = 0;
@@ -182,7 +187,11 @@ public:
 
     template <typename T = VAddr>
     T GetProcParam() const noexcept {
-        return reinterpret_cast<T>(proc_param_virtual_addr);
+        if constexpr (std::is_pointer_v<T>) {
+            return reinterpret_cast<T>(proc_param_virtual_addr);
+        } else {
+            return static_cast<T>(proc_param_virtual_addr);
+        }
     }
 
     std::span<const ModuleInfo> GetImportModules() const {

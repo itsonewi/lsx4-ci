@@ -11,6 +11,7 @@
 #endif
 
 #include "common/assert.h"
+#include "common/cpu_tuning_policy.h"
 #include "common/debug.h"
 #include "common/logging/log.h"
 #include "common/singleton.h"
@@ -237,9 +238,11 @@ int EqueueInternal::WaitForEvents(OrbisKernelEvent* ev, int num, const OrbisKern
 
     if (micros == 0) {
         std::unique_lock lock{m_mutex};
+        Common::NoteCpuTuningEvent(Common::CpuTuningEvent::WaitParks);
         m_cond.wait(lock, predicate);
     } else {
         std::unique_lock lock{m_mutex};
+        Common::NoteCpuTuningEvent(Common::CpuTuningEvent::WaitParks);
         m_cond.wait_for(lock, std::chrono::microseconds(micros), predicate);
     }
 
@@ -330,6 +333,7 @@ int EqueueInternal::WaitForSmallTimer(OrbisKernelEvent* ev, int num, u32 micros)
     const auto wait_end_us = (micros == 0) ? std::chrono::steady_clock::time_point::max()
                                            : curr_clock + std::chrono::microseconds{micros};
     int count = 0;
+    const auto cpu_policy = Common::GetCpuTuningPolicy();
     do {
         curr_clock = std::chrono::steady_clock::now();
         {
@@ -348,7 +352,15 @@ int EqueueInternal::WaitForSmallTimer(OrbisKernelEvent* ev, int num, u32 micros)
             if (count > 0)
                 return count;
         }
-        std::this_thread::yield();
+        if (cpu_policy.wait_loop_detection == 0) {
+            std::this_thread::yield();
+        } else {
+            const auto park = cpu_policy.wait_loop_detection >= 2
+                                  ? std::chrono::microseconds(150)
+                                  : std::chrono::microseconds(40);
+            Common::NoteCpuTuningEvent(Common::CpuTuningEvent::WaitParks);
+            std::this_thread::sleep_for(park);
+        }
     } while (curr_clock < wait_end_us);
 
     return 0;
@@ -560,6 +572,12 @@ s32 PS4_SYSV_ABI sceKernelAddHRTimerEvent(OrbisKernelEqueue eq, int id, OrbisKer
     if (!kqueues.contains(eq)) {
         return ORBIS_KERNEL_ERROR_EBADF;
     }
+    if (ts == nullptr) {
+        return ORBIS_KERNEL_ERROR_EFAULT;
+    }
+    if (ts->tv_sec < 0 || ts->tv_nsec < 0 || ts->tv_nsec >= 1'000'000'000) {
+        return ORBIS_KERNEL_ERROR_EINVAL;
+    }
 
     const auto total_ns = ts->tv_sec * 1000000000 + ts->tv_nsec;
 
@@ -568,12 +586,20 @@ s32 PS4_SYSV_ABI sceKernelAddHRTimerEvent(OrbisKernelEqueue eq, int id, OrbisKer
     event.event.filter = OrbisKernelEvent::Filter::HrTimer;
     event.event.flags = OrbisKernelEvent::Flags::Add | OrbisKernelEvent::Flags::OneShot;
     event.event.fflags = 0;
-    OrbisKernelBintime time{ts->tv_sec, ts->tv_nsec * 0x44b82fa09};
+    const auto cpu_policy = Common::GetCpuTuningPolicy();
+    const bool instant_safe_timer = cpu_policy.fast_event_timing >= 2 &&
+                                    cpu_policy.force_real_clock_sync == 0 &&
+                                    total_ns < HrTimerSpinlockThresholdNs;
+    OrbisKernelBintime time{
+        instant_safe_timer ? 0 : ts->tv_sec,
+        instant_safe_timer ? 0 : ts->tv_nsec * 0x44b82fa09};
     event.event.data = reinterpret_cast<u64>(&time);
     event.event.udata = udata;
 
     auto& equeue = kqueues[eq];
-    if (total_ns < HrTimerSpinlockThresholdNs) {
+    if (cpu_policy.fast_event_timing != 0 &&
+        total_ns < HrTimerSpinlockThresholdNs) {
+        Common::NoteCpuTuningEvent(Common::CpuTuningEvent::HleFastTimers);
         return equeue->AddSmallTimer(event) ? ORBIS_OK : ORBIS_KERNEL_ERROR_ENOMEM;
     }
 

@@ -11,6 +11,13 @@
 
 namespace Core {
 
+struct BackingSpanLease {
+    u8* data{};
+#if defined(LSX4_APPLE_RUNTIME)
+    std::shared_ptr<void> owner;
+#endif
+};
+
 enum class MemoryPermission : u32 {
     None = 0,
     Read = 1 << 0,
@@ -26,9 +33,21 @@ public:
     explicit AddressSpace();
     ~AddressSpace();
 
+#if defined(LSX4_APPLE_RUNTIME)
+    [[nodiscard]] BackingSpanLease AcquireBackingSpan(PAddr offset, u64 size);
+    [[nodiscard]] u64 CachedBackingBytes() const;
+    // Serialized by mapping admission; expected_address is an exact mmap hint,
+    // never permission to replace an existing host mapping.
+    [[nodiscard]] VAddr ReserveAdditionalRange(u64 size, u64 alignment, VAddr expected_address = 0);
+    u8* BackingBase() const = delete;
+#else
     [[nodiscard]] u8* BackingBase() const noexcept {
         return backing_base;
     }
+    [[nodiscard]] BackingSpanLease AcquireBackingSpan(PAddr offset, u64) const noexcept {
+        return {backing_base + offset};
+    }
+#endif
 
     [[nodiscard]] VAddr SystemManagedVirtualBase() noexcept {
         return reinterpret_cast<VAddr>(system_managed_base);
@@ -61,6 +80,11 @@ public:
     }
 
     [[nodiscard]] bool ContainsOwnedRange(VAddr virtual_addr, u64 size) const noexcept;
+
+    // Drops physical pages from the shared guest-memory backing without
+    // changing its size. The caller must have already removed every live
+    // alias of the range and must provide page-aligned bounds.
+    [[nodiscard]] bool DiscardBackingRange(PAddr phys_addr, u64 size) noexcept;
 
     void* Map(VAddr virtual_addr, u64 size, PAddr phys_addr = -1, bool exec = false);
 

@@ -5,7 +5,7 @@
 
 #include <cstdint>
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(__APPLE__)
 extern "C" int executor_lsx4_android_run_guest_callback6(
     void* callback, std::uint64_t arg0, std::uint64_t arg1, std::uint64_t arg2,
     std::uint64_t arg3, std::uint64_t arg4, std::uint64_t arg5,
@@ -25,7 +25,7 @@ inline int RunGuestCallback6(void* callback, const std::uint64_t arg0,
                              const std::uint64_t arg3, const std::uint64_t arg4,
                              const std::uint64_t arg5, const std::uint32_t arg_count,
                              std::uint64_t* result_out, const char* reason) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(__APPLE__)
     if (executor_lsx4_android_run_guest_callback6 != nullptr) {
         return executor_lsx4_android_run_guest_callback6(
             callback, arg0, arg1, arg2, arg3, arg4, arg5, arg_count, result_out,
@@ -54,7 +54,7 @@ inline int RunGuestCallback4(void* callback, const std::uint64_t arg0,
                              const std::uint64_t arg1, const std::uint64_t arg2,
                              const std::uint64_t arg3, const std::uint32_t arg_count,
                              std::uint64_t* result_out, const char* reason) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(__APPLE__)
     if (executor_lsx4_android_run_guest_callback4 != nullptr) {
         return executor_lsx4_android_run_guest_callback4(
             callback, arg0, arg1, arg2, arg3, arg_count, result_out, reason);

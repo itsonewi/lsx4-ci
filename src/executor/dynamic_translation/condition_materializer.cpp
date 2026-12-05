@@ -79,9 +79,9 @@ bool Materialize(Xbyak_aarch64::CodeGenerator& code, const X86Mnemonic mnemonic,
         return false;
     }
     if (recipe->relation == Relation::Flag) {
-
-
-
+        // The flags word is not read again for a single-bit condition, so the
+        // extract can land straight in the destination instead of going through
+        // a scratch register and a move.
         code.ubfx(result, flags, recipe->first_bit, 1);
     } else {
         code.ubfx(scratch_a, flags, recipe->first_bit, 1);
@@ -140,11 +140,11 @@ bool EmitGuestBranchReturn(Xbyak_aarch64::CodeGenerator& code,
         return false;
     }
     if (recipe->relation == Relation::Flag) {
-
-
-
-
-
+        // A single-bit condition needs no boolean in a register at all: test the
+        // bit where it already lies and let csel read the host flags. That drops
+        // the extract, the move and the compare. The two immediate moves expand
+        // to MOVZ/MOVK, which leave NZCV alone, but they are emitted before the
+        // test anyway so the ordering carries no assumption.
         code.mov(code.x11, fallthrough);
         code.mov(code.x12, taken);
         code.tst(code.x9, std::uint64_t{1} << recipe->first_bit);

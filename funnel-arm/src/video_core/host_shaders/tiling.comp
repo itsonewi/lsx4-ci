@@ -93,6 +93,9 @@ layout (set = 0, binding = 2, scalar) uniform TilingInfo {
     uint num_slices;
     uint num_mips;
     MipInfo mips[16];
+#ifdef EXPLICIT_TILING_BUFFER_BOUNDS
+    uint buffer_elements;
+#endif
 } info;
 
 uint32_t ComputePixelIndexWithinMicroTile(uint32_t x, uint32_t y, uint32_t z) {
@@ -440,11 +443,18 @@ bool GetTiledIndex(uint linear_index, out uint tiled_index) {
 
 void main() {
     uint linear_index = gl_GlobalInvocationID.x;
-    if (linear_index >= linear_data.length()) {
+#ifdef EXPLICIT_TILING_BUFFER_BOUNDS
+    uint linear_elements = info.buffer_elements;
+    uint tiled_elements = info.buffer_elements;
+#else
+    uint linear_elements = uint(linear_data.length());
+    uint tiled_elements = uint(tiled_data.length());
+#endif
+    if (linear_index >= linear_elements) {
         return;
     }
     uint tiled_index;
-    if (!GetTiledIndex(linear_index, tiled_index) || tiled_index >= tiled_data.length()) {
+    if (!GetTiledIndex(linear_index, tiled_index) || tiled_index >= tiled_elements) {
         return;
     }
 

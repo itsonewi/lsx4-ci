@@ -3,9 +3,11 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <queue>
@@ -33,7 +35,13 @@ namespace Vulkan {
 
 class Instance;
 
-#ifdef __ANDROID__
+enum class GpuTimelineSchedulerKind : u8 {
+    GuestDraw,
+    Present,
+    RepeatFlip,
+};
+
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 enum class ExecutorVkJournalDrawType : u32 {
     Direct = 1,
     IndexedDirect = 2,
@@ -41,7 +49,42 @@ enum class ExecutorVkJournalDrawType : u32 {
     IndexedIndirect = 4,
 };
 
+enum class ExecutorVkJournalPresenterStage : u32 {
+    PrepareSourceBegin = 1,
+    PrepareSourceReady = 2,
+    PrepareDirectBlitBegin = 3,
+    PrepareDirectBlitEnd = 4,
+    PrepareFsrBegin = 5,
+    PrepareFsrEnd = 6,
+    PreparePostProcessBegin = 7,
+    PreparePostProcessEnd = 8,
+    PrepareSubmit = 9,
+    HostUiBegin = 10,
+    HostUiRenderEnd = 11,
+    HostUiSubmit = 12,
+    FsrEnterBarrier = 13,
+    FsrEasuDispatch = 14,
+    FsrRcasBarrier = 15,
+    FsrRcasDispatch = 16,
+    FsrOutputBarrier = 17,
+    PostProcessDraw = 18,
+    PostProcessOutputBarrier = 19,
+};
+
 bool ExecutorVkJournalRequested() noexcept;
+bool ExecutorVkJournalWouldRecord(bool force_record = false) noexcept;
+
+// Diagnostic frame epoch shared by every Vulkan scheduler. The epoch advances
+// only after VideoOut has published all work for a guest flip, allowing raw GPU
+// timestamp intervals from separate scheduler/query pools to be merged offline.
+[[nodiscard]] u64 ExecutorVkGpuTimelineReserveFrameToken() noexcept;
+void ExecutorVkGpuTimelineFrameBoundary(s64 flip_arg, bool is_eop,
+                                        u64 frame_token) noexcept;
+[[nodiscard]] u64 ExecutorVkGpuTimelineCurrentFrameEpoch() noexcept;
+[[nodiscard]] u64 ExecutorVkGpuTimelineQueuePresentBegin(
+    u64& cpu_begin_ns) noexcept;
+void ExecutorVkGpuTimelineQueuePresentEnd(u64 sequence, u64 cpu_begin_ns,
+                                          bool success) noexcept;
 
 u64 ExecutorVkJournalGraphicsDraw(const void* stream, u64 tick, u64 pipeline_key_hash,
                                   u64 pipeline_handle, u64 vs_hash, u64 ps_hash,
@@ -61,6 +104,11 @@ void ExecutorVkJournalComputeDispatch(const void* stream, u64 tick, u64 pipeline
                                       VAddr argument_address, u32 descriptor_writes,
                                       u32 buffer_descriptors, u32 image_descriptors,
                                       bool force_record = false) noexcept;
+void ExecutorVkJournalPresenter(const void* stream, u64 tick,
+                                ExecutorVkJournalPresenterStage stage, u32 frame_id,
+                                u32 source_width, u32 source_height,
+                                u32 destination_width, u32 destination_height,
+                                u32 flags = 0) noexcept;
 void ExecutorVkJournalSubmit(const void* stream, u64 tick, bool completed,
                              vk::Result result) noexcept;
 void ExecutorVkJournalArmContentProbe(const void* stream, u64 journal_sequence,
@@ -73,6 +121,8 @@ void ExecutorVkJournalDump(const char* reason, u64 failing_tick) noexcept;
 struct RenderAttachment {
     vk::ImageView image_view;
     vk::ImageLayout image_layout;
+    vk::Format format;
+    vk::SampleCountFlagBits samples;
     std::array<u32, 4> clear_value;
     union {
         u32 is_clear;
@@ -423,6 +473,7 @@ public:
         TextureReadback,
         TextureProbe,
         Rasterizer,
+        BufferCacheRetirement,
         PresenterShutdown,
         Count,
     };
@@ -462,14 +513,58 @@ public:
         Count,
     };
 
-    explicit Scheduler(const Instance& instance);
+    // Defers only the implicit Upload-origin flush while a draw/dispatch/HLE
+    // prepares its resources. Explicit conflict, lifetime and submit boundaries
+    // still call FlushPendingBufferTransfers and remain authoritative.
+    class ScopedBufferUploadBatch {
+    public:
+        ScopedBufferUploadBatch() = default;
+        ScopedBufferUploadBatch(const ScopedBufferUploadBatch&) = delete;
+        ScopedBufferUploadBatch& operator=(const ScopedBufferUploadBatch&) = delete;
+        ScopedBufferUploadBatch(ScopedBufferUploadBatch&& other) noexcept;
+        ScopedBufferUploadBatch& operator=(ScopedBufferUploadBatch&&) = delete;
+        ~ScopedBufferUploadBatch();
+
+        void Flush();
+
+    private:
+        friend class Scheduler;
+        explicit ScopedBufferUploadBatch(Scheduler& scheduler_) noexcept;
+
+        Scheduler* scheduler{};
+    };
+
+    explicit Scheduler(
+        const Instance& instance,
+        GpuTimelineSchedulerKind gpu_timeline_kind =
+            GpuTimelineSchedulerKind::GuestDraw);
     ~Scheduler();
 
     void Flush(SubmitInfo& info);
 
     void Flush();
 
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    // Close and publish the current command-buffer epoch, then reclaim only
+    // callbacks whose timeline ticks are already complete. This is a
+    // non-blocking memory-pressure boundary: it never waits for the GPU.
+    void PublishMemoryPressureBoundary();
+
+    // A long D9 command recording can grow driver-private KGSL references for
+    // several seconds without reaching Rasterizer::OnSubmit. Observe that
+    // pressure here, but defer any publication to a real VideoOut boundary.
+    void MaybePublishExactA750D9SampledRecordingPressureBoundary(const char* source);
+
+#endif
+
     void Finish(ExecutorFinishReason reason = ExecutorFinishReason::Unknown);
+
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    // Queue-external synchronization owner for additive sparse residency.
+    // The call publishes any deferred queue packets first, but never waits for
+    // device completion; later uploads are ordered by the same graphics queue.
+    vk::Result BindSparseBufferMemory(const vk::BindSparseInfo& bind_info);
+#endif
 
     void Wait(u64 tick);
 
@@ -496,6 +591,8 @@ public:
     void QueueBufferUploadCopies(vk::Buffer source, vk::Buffer destination,
                                  std::span<const vk::BufferCopy> regions,
                                  VAddr destination_guest_address, u64 destination_size);
+
+    [[nodiscard]] ScopedBufferUploadBatch BeginBufferUploadBatch();
 
     void FlushPendingBufferTransfers();
 
@@ -525,16 +622,31 @@ public:
 
     vk::CommandBuffer CommandBuffer() const {
         command_buffer_used = true;
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        if (gpu_timestamp_enabled && !gpu_timestamp_attempted) {
+            BeginGpuTimestampSample();
+        }
+#endif
         command_recording_epoch.fetch_add(1, std::memory_order_relaxed);
         return current_cmdbuf;
     }
 
     vk::CommandBuffer CommandBuffer(u64& access_epoch) const {
         command_buffer_used = true;
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        if (gpu_timestamp_enabled && !gpu_timestamp_attempted) {
+            BeginGpuTimestampSample();
+        }
+#endif
         access_epoch =
             command_recording_epoch.fetch_add(1, std::memory_order_relaxed) + 1;
         return current_cmdbuf;
     }
+
+    void BindHostDescriptors(vk::CommandBuffer cmdbuf, vk::PipelineBindPoint bind_point,
+                             vk::PipelineLayout pipeline_layout,
+                             vk::DescriptorSetLayout descriptor_set_layout,
+                             vk::ArrayProxy<const vk::WriteDescriptorSet> writes);
 
     [[nodiscard]] u64 CommandRecordingEpoch() const noexcept {
         return command_recording_epoch.load(std::memory_order_relaxed);
@@ -605,10 +717,14 @@ public:
     [[nodiscard]] bool HasPendingWork() const noexcept {
         return command_buffer_used ||
                !pending_buffer_transfers.empty() ||
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                pending_submit_count.load(std::memory_order_acquire) != 0 ||
 #endif
                pending_ops_count.load(std::memory_order_acquire) != 0;
+    }
+
+    [[nodiscard]] u64 PendingOperationCount() const noexcept {
+        return pending_ops_count.load(std::memory_order_acquire);
     }
 
     [[nodiscard]] bool IsDeviceLost() const noexcept {
@@ -616,7 +732,7 @@ public:
     }
 
     [[nodiscard]] bool HasRecordingCommandBuffer() const noexcept {
-        return command_buffer_recording;
+        return !master_semaphore.IsDeviceLost() && command_buffer_recording;
     }
 
     [[nodiscard]] bool IsRendering() const noexcept {
@@ -638,10 +754,38 @@ public:
         return &master_semaphore;
     }
 
+    [[nodiscard]] const Instance& GetInstance() const noexcept {
+        return instance;
+    }
+
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    void SetGpuTimelineFrameEpoch(const u64 epoch) noexcept {
+        gpu_timeline_epoch_override.store(epoch, std::memory_order_release);
+    }
+
+    // Diagnostic-only command-buffer frontier for the exact proprietary
+    // Adreno 750 profile. The implementation is a no-op unless vk-journal is
+    // explicitly enabled and the exact device/driver capability gate matched.
+    void RecordGpuFaultDrawCheckpoint(u64 journal_sequence, u64 pipeline_key_hash,
+                                      u64 element_count,
+                                      ExecutorVkJournalDrawType draw_type,
+                                      u32 primitive_type) const;
+#endif
+
     void MarkTerminal(vk::Result result, const char* where) noexcept;
 
+    bool BeginResourceBinding();
+    void EndResourceBinding();
+    void DeferResourceDestruction(Common::UniqueFunction<void>&& operation);
+
     void DeferOperation(Common::UniqueFunction<void>&& func) {
+        if (master_semaphore.IsDeviceLost()) {
+            return;
+        }
         std::scoped_lock lk{pending_ops_mutex};
+        if (master_semaphore.IsDeviceLost()) {
+            return;
+        }
         pending_ops.emplace(std::move(func), CurrentTick());
         const u64 previous_count =
             pending_ops_count.fetch_add(1, std::memory_order_release);
@@ -673,7 +817,15 @@ private:
 
     void SubmitExecution(SubmitInfo& info, ExecutorSubmitKind kind,
                          ExecutorFinishReason finish_reason = ExecutorFinishReason::Unknown);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    void InitializeGpuTimestampRing();
+    void BeginGpuTimestampSample() const;
+    void FinishGpuTimestampSample(u64 logical_tick);
+    void CollectGpuTimestampSample() const;
+    void RecordGpuFaultPreEndCheckpoint() const;
+    void DumpGpuTimestampFaultState(u64 final_tick,
+                                    vk::Result submit_result) const noexcept;
+
     void PendingSubmitThread(std::stop_token stoken);
     void PublishPendingSubmitBatch();
     bool SubmitPendingBatchLocked(const vk::SubmitInfo* trailing_submit = nullptr,
@@ -687,6 +839,16 @@ private:
 
     void PriorityPendingOpsThread(std::stop_token stoken);
     void RetirementPendingOpsThread(std::stop_token stoken);
+    void PublishRetirementTick(u64 tick) noexcept;
+
+    struct LegacyRenderScope {
+        vk::RenderPass render_pass{};
+        vk::Framebuffer framebuffer{};
+        std::array<vk::ClearValue, 9> clear_values{};
+        u32 clear_value_count{};
+    };
+
+    LegacyRenderScope CreateLegacyRenderScope(const RenderState& state);
 
 private:
     struct PendingBufferTransfer {
@@ -719,9 +881,84 @@ private:
     std::atomic<u64> vertex_buffer_bind_epoch{};
     std::atomic<u64> index_buffer_bind_epoch{};
     CommandPool command_pool;
+    std::unique_ptr<DescriptorHeap> legacy_descriptor_heap;
     DynamicState dynamic_state;
     vk::CommandBuffer current_cmdbuf;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    static constexpr u32 GpuTimestampPairCount = 64;
+    static constexpr u32 InvalidGpuTimestampSlot = GpuTimestampPairCount;
+    static constexpr u32 GpuFaultCheckpointInterval = 10;
+    static constexpr u32 GpuFaultDrawCheckpointCount = 15;
+    static constexpr u32 GpuFaultCheckpointQueryCount = 16;
+
+    enum class GpuTimestampSlotState : u8 {
+        Free,
+        Recording,
+        Pending,
+    };
+
+    struct GpuFaultDrawCheckpoint {
+        u64 journal_sequence{};
+        u64 pipeline_key_hash{};
+        u64 element_count{};
+        u32 draw_ordinal{};
+        u32 draw_type{};
+        u32 primitive_type{};
+    };
+
+    struct GpuTimestampSlot {
+        GpuTimestampSlotState state{GpuTimestampSlotState::Free};
+        u64 submit_ordinal{};
+        u64 frame_epoch{};
+        u64 logical_tick{};
+        u64 physical_submit_sequence{};
+        u32 physical_submit_index{};
+        u64 cpu_record_begin_ns{};
+        u64 cpu_record_end_ns{};
+        u64 cpu_submit_begin_ns{};
+        u64 cpu_submit_end_ns{};
+        s32 last_query_result{};
+        u32 query_poll_count{};
+        bool last_query_data_valid{};
+        u64 last_top_value{};
+        u64 last_top_available{};
+        u64 last_bottom_value{};
+        u64 last_bottom_available{};
+        u32 fault_draw_count{};
+        u32 fault_checkpoint_count{};
+        u32 fault_checkpoint_overflow{};
+        u64 fault_last_journal_sequence{};
+        u32 fault_pre_end_draw_count{};
+        bool fault_pre_end_recorded{};
+        std::array<GpuFaultDrawCheckpoint, GpuFaultDrawCheckpointCount>
+            fault_checkpoints{};
+    };
+
+    vk::UniqueQueryPool gpu_timestamp_query_pool;
+    vk::UniqueQueryPool gpu_fault_checkpoint_query_pool;
+    mutable std::mutex gpu_timestamp_slots_mutex;
+    mutable std::array<GpuTimestampSlot, GpuTimestampPairCount> gpu_timestamp_slots{};
+    mutable u32 gpu_timestamp_write_cursor{};
+    mutable u32 gpu_timestamp_active_slot{InvalidGpuTimestampSlot};
+    mutable bool gpu_timestamp_attempted{};
+    mutable bool gpu_timestamp_enabled{};
+    bool gpu_fault_journal_enabled{};
+    bool gpu_fault_draw_checkpoints_enabled{};
+    mutable u32 gpu_timestamp_valid_bits{};
+    mutable double gpu_timestamp_period_ns{};
+    mutable u64 gpu_timestamp_submit_ordinal{};
+    mutable u64 gpu_timestamp_attempts{};
+    mutable u64 gpu_timestamp_recorded{};
+    mutable u64 gpu_timestamp_samples{};
+    mutable u64 gpu_timestamp_window_samples{};
+    mutable u64 gpu_timestamp_window_ticks{};
+    mutable u64 gpu_timestamp_window_min_ticks{std::numeric_limits<u64>::max()};
+    mutable u64 gpu_timestamp_window_max_ticks{};
+    mutable u64 gpu_timestamp_ring_full_skips{};
+    mutable u64 gpu_timestamp_not_ready_polls{};
+    GpuTimelineSchedulerKind gpu_timeline_kind{GpuTimelineSchedulerKind::GuestDraw};
+    std::atomic<u64> gpu_timeline_epoch_override{};
+
     // Only internal, synchronization-free FlushPlain packets enter this batch.
     // FlushInfo/fence/wait/Finish packets remain publication boundaries and are
     // appended as a distinct VkSubmitInfo in the same vkQueueSubmit call.
@@ -735,6 +972,8 @@ private:
     std::atomic<u64> pending_submit_last_tick{};
     std::condition_variable_any pending_submit_cv;
     std::jthread pending_submit_thread;
+    u64 exact_a750_d9_last_recording_pressure_sample{};
+    u64 exact_a750_d9_recording_pressure_boundary_count{};
 #endif
     std::condition_variable_any event_cv;
     struct PendingOp {
@@ -755,15 +994,18 @@ private:
     std::mutex retirement_pending_ops_mutex;
     std::condition_variable_any retirement_pending_ops_cv;
     std::jthread retirement_pending_ops_thread;
+    std::atomic<u64> retirement_last_published_tick{};
     std::atomic<u64> retirement_completed_tick{};
     std::vector<PendingBufferTransfer> pending_buffer_transfers;
+    LegacyRenderScope current_legacy_render_scope{};
     u64 pending_buffer_transfer_requests{};
     u64 pending_buffer_transfer_request_epoch{};
     u64 pending_buffer_transfer_regions{};
     u64 pending_gnm_dma_transfers{};
     u32 pending_buffer_transfer_origins{};
+    u32 scoped_buffer_upload_batch_depth{};
     bool flushing_buffer_transfers{};
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     std::array<u64, static_cast<std::size_t>(ExecutorSubmitKind::Count)>
         executor_submit_kind_counts{};
     std::array<u64, static_cast<std::size_t>(ExecutorFinishReason::Count)>
@@ -776,26 +1018,29 @@ private:
         executor_finish_wait_max_ns{};
     u64 executor_finish_wait_total{};
     u64 executor_submit_kind_total{};
-    inline static u64 executor_buffer_transfers_queued{};
-    inline static u64 executor_buffer_transfer_regions_queued{};
-    inline static u64 executor_buffer_transfer_flushes{};
-    inline static u64 executor_buffer_transfer_copy_calls{};
-    inline static u64 executor_buffer_transfer_copy_regions_emitted{};
-    inline static u64 executor_buffer_transfer_barriers_requested{};
-    inline static u64 executor_buffer_transfer_barriers_emitted{};
-    inline static u64 executor_buffer_transfer_max_queued{};
-    inline static u64 executor_buffer_transfer_dependency_barriers{};
-    inline static u64 executor_hle_buffer_transfers_queued{};
-    inline static u64 executor_buffer_uploads_queued{};
-    inline static u64 executor_gnm_dma_transfers_queued{};
-    inline static u64 executor_gnm_dma_regions_queued{};
-    inline static u64 executor_submit_batches{};
-    inline static u64 executor_submit_logical_packets{};
-    inline static u64 executor_submit_command_buffers{};
-    inline static u64 executor_submit_calls_saved{};
-    inline static u64 executor_submit_forced_boundaries{};
-    inline static u64 executor_submit_timer_flushes{};
-    inline static u64 executor_submit_max_batch{};
+    u64 executor_buffer_transfers_queued{};
+    u64 executor_buffer_transfer_regions_queued{};
+    u64 executor_buffer_transfer_flushes{};
+    u64 executor_buffer_transfer_copy_calls{};
+    u64 executor_buffer_transfer_copy_regions_emitted{};
+    u64 executor_buffer_transfer_barriers_requested{};
+    u64 executor_buffer_transfer_barriers_emitted{};
+    u64 executor_buffer_transfer_max_queued{};
+    u64 executor_buffer_transfer_dependency_barriers{};
+    u64 executor_hle_buffer_transfers_queued{};
+    u64 executor_buffer_uploads_queued{};
+    u64 executor_gnm_dma_transfers_queued{};
+    u64 executor_gnm_dma_regions_queued{};
+    u64 executor_submit_batches{};
+    u64 executor_submit_logical_packets{};
+    u64 executor_submit_command_buffers{};
+    u64 executor_submit_calls_saved{};
+    u64 executor_submit_forced_boundaries{};
+    u64 executor_submit_timer_flushes{};
+    u64 executor_submit_max_batch{};
+    u64 executor_submit_latency_samples{};
+    u64 executor_submit_latency_total_ns{};
+    u64 executor_submit_latency_max_ns{};
 #endif
     RenderState render_state;
     u64 rendering_epoch{};

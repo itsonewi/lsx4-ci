@@ -3,6 +3,10 @@
 
 #pragma once
 
+#include <cstring>
+#include <limits>
+#include <optional>
+
 #include "common/assert.h"
 #include "common/types.h"
 #include "shader_recompiler/params.h"
@@ -207,28 +211,97 @@ struct ComputeProgram {
     }
 };
 
-static constexpr const BinaryInfo& SearchBinaryInfo(const u32* code) {
+static constexpr size_t ShaderBinarySearchBytes = 0x10000;
+static constexpr size_t ShaderBinaryProbeBytes = ShaderBinarySearchBytes + sizeof(BinaryInfo);
+
+// Guest shader memory is mutable and can be observed between a page-fault
+// invalidation and the retry of the faulting store. Never return a reference
+// into that memory and never trust the fast-token offset without bounding it.
+// Runtime callers use the non-fatal result to retry after the producer has
+// published the bytes; strict diagnostic callers retain SearchBinaryInfo.
+static inline std::optional<BinaryInfo> TrySearchBinaryInfo(
+    const u32* code, const bool word_signature_prefilter = false) {
+    if (code == nullptr) {
+        return std::nullopt;
+    }
+
+    const auto* const bytes = reinterpret_cast<const u8*>(code);
+    const auto read_info = [&](const size_t offset) -> std::optional<BinaryInfo> {
+        if (offset > ShaderBinaryProbeBytes ||
+            sizeof(BinaryInfo) > ShaderBinaryProbeBytes - offset) {
+            return std::nullopt;
+        }
+        BinaryInfo info{};
+        std::memcpy(&info, bytes + offset, sizeof(info));
+        constexpr u32 MaxShaderBytes = 16u * 1024u * 1024u;
+        if (!info.Valid() || info.length == 0 || info.length > MaxShaderBytes) {
+            return std::nullopt;
+        }
+        return info;
+    };
+
     constexpr u32 token_mov_vcchi = 0xBEEB03FF;
-    if (code[0] == token_mov_vcchi) {
-        const auto* info = std::bit_cast<const BinaryInfo*>(code + (code[1] + 1) * 2);
-        if (info->Valid()) {
-            return *info;
+    u32 token{};
+    u32 token_offset{};
+    std::memcpy(&token, bytes, sizeof(token));
+    std::memcpy(&token_offset, bytes + sizeof(token), sizeof(token_offset));
+    if (token == token_mov_vcchi) {
+        const u64 info_offset = (u64{token_offset} + 1) * 2 * sizeof(u32);
+        if (info_offset <= std::numeric_limits<size_t>::max()) {
+            if (auto info = read_info(static_cast<size_t>(info_offset))) {
+                return info;
+            }
         }
     }
-    constexpr u32 signature_size = sizeof(BinaryInfo::signature_ref) / sizeof(u8);
-    constexpr u32 search_limit = 0x4000;
-    const u32* end = code + search_limit;
-    for (const u32* it = code; it < end; ++it) {
-        if (const BinaryInfo* info = std::bit_cast<const BinaryInfo*>(it); info->Valid()) {
-            return *info;
+
+    if (word_signature_prefilter) {
+        static_assert(BinaryInfo::signature_ref.size() > sizeof(u32));
+        u32 signature_prefix{};
+        std::memcpy(&signature_prefix, BinaryInfo::signature_ref.data(),
+                    sizeof(signature_prefix));
+        for (size_t offset = 0; offset < ShaderBinarySearchBytes;
+             offset += sizeof(u32)) {
+            u32 candidate_prefix{};
+            std::memcpy(&candidate_prefix, bytes + offset,
+                        sizeof(candidate_prefix));
+            if (candidate_prefix != signature_prefix) {
+                continue;
+            }
+            if (std::memcmp(bytes + offset + sizeof(u32),
+                            BinaryInfo::signature_ref.data() + sizeof(u32),
+                            BinaryInfo::signature_ref.size() - sizeof(u32)) != 0) {
+                continue;
+            }
+            if (auto info = read_info(offset)) {
+                return info;
+            }
         }
+        return std::nullopt;
+    }
+
+    for (size_t offset = 0; offset < ShaderBinarySearchBytes;
+         offset += sizeof(u32)) {
+        if (std::memcmp(bytes + offset, BinaryInfo::signature_ref.data(),
+                        BinaryInfo::signature_ref.size()) != 0) {
+            continue;
+        }
+        if (auto info = read_info(offset)) {
+            return info;
+        }
+    }
+    return std::nullopt;
+}
+
+static inline BinaryInfo SearchBinaryInfo(const u32* code) {
+    if (auto info = TrySearchBinaryInfo(code)) {
+        return *info;
     }
     UNREACHABLE_MSG("Shader binary info not found.");
 }
 
-static constexpr Shader::ShaderParams GetParams(const auto& sh) {
+static inline Shader::ShaderParams GetParams(const auto& sh) {
     const auto* code = sh.template Address<u32*>();
-    const auto& bininfo = SearchBinaryInfo(code);
+    const auto bininfo = SearchBinaryInfo(code);
     return {
         .user_data = sh.user_data,
         .code = std::span{code, bininfo.length / sizeof(u32)},

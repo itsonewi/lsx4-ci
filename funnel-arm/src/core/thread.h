@@ -21,6 +21,11 @@ public:
 
     int Create(ThreadFunc func, void* arg, const ::Libraries::Kernel::PthreadAttr* attr);
     int CreateDefaultStack(ThreadFunc func, void* arg);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    // Native Android helpers must not let bionic place pthread_internal_t in a
+    // guest stack whose storage is owned and recycled by the emulated kernel.
+    int CreateDetachedDefaultStack(ThreadFunc func, void* arg);
+#endif
     void Exit();
     void CleanupBeforeReturn();
 

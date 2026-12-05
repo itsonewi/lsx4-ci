@@ -288,7 +288,12 @@ enum class AvPlayerAvSyncMode {
     None,
 };
 
-using AvPlayerLogCallback = int PS4_SYSV_ABI (*)(void* p, const char* format, va_list args);
+// AMD64 va_list is an array type and decays to a pointer in a function
+// parameter.  Keep the guest-facing callback independent of the host libc
+// va_list layout (AArch64's host va_list is a different aggregate).
+using AvPlayerGuestVaList = const void*;
+using AvPlayerLogCallback =
+    int PS4_SYSV_ABI (*)(void* p, const char* format, AvPlayerGuestVaList args);
 
 void RegisterLib(Core::Loader::SymbolsResolver* sym);
 

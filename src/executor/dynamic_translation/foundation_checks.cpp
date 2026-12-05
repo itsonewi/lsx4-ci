@@ -431,9 +431,9 @@ bool CheckVectorSemantics() {
         return false;
     }
 
-
-
-
+    // Exact Islets frontier: vtestps xmm2,xmm2.  The shared negative sign bit
+    // clears ZF, while (~xmm2 & xmm2) is empty and therefore sets CF.  The
+    // remaining arithmetic status flags are architecturally cleared.
     constexpr std::array<std::uint8_t, 5> vtestps{
         0xc4, 0xe2, 0x79, 0x0e, 0xd2};
     const std::uint32_t negative_zero = 0x80000000u;

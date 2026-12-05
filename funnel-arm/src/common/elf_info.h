@@ -80,7 +80,7 @@ public:
         return *Singleton<ElfInfo>::Instance();
     }
 
-#if defined(__ANDROID__) && defined(EXECUTOR_ANDROID_NATIVE_CORE_PROBE_NO_DESKTOP_MEDIA_USB)
+#if (defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)) && defined(EXECUTOR_ANDROID_NATIVE_CORE_PROBE_NO_DESKTOP_MEDIA_USB)
     void InitializeForAndroidProbe(const std::filesystem::path& folder, u32 compiled_sdk_ver) {
         initialized = true;
         game_serial = "EXECANDROID";

@@ -2,19 +2,24 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdarg>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <semaphore>
+#include <string>
 #include <thread>
 #include <vector>
 
 #ifdef __ANDROID__
 #include <aaudio/AAudio.h>
 #include <android/log.h>
+#include <sys/system_properties.h>
 #endif
 
 #include <SDL3/SDL_audio.h>
@@ -22,6 +27,9 @@
 
 #include "common/config.h"
 #include "common/logging/log.h"
+#ifdef __ANDROID__
+#include "common/path_util.h"
+#endif
 #include "core/libraries/audio/audio_mix.h"
 #include "core/libraries/audio/audioout.h"
 #include "core/libraries/audio/audioout_backend.h"
@@ -57,12 +65,351 @@ constexpr u32 QUEUE_MULTIPLIER = 4;
 constexpr size_t AUDIO_BUFFER_ALIGNMENT = 32;
 
 #ifdef __ANDROID__
+static_assert(std::atomic<u64>::is_always_lock_free,
+              "AAudio callback counters must stay lock-free on the RT thread");
+static_assert(std::atomic<AAudioStream*>::is_always_lock_free,
+              "AAudio callback stream publication must stay lock-free on the RT thread");
+static_assert(std::atomic<aaudio_result_t>::is_always_lock_free,
+              "AAudio callback errors must stay lock-free on the RT thread");
+static_assert(std::atomic<bool>::is_always_lock_free,
+              "AAudio callback flags must stay lock-free on the RT thread");
+
 static void AndroidAudioLog(const char* format, ...) {
     va_list args;
     va_start(args, format);
     __android_log_vprint(ANDROID_LOG_INFO, "LSX4Native", format, args);
     va_end(args);
 }
+
+static bool AndroidSdlAudioRequested() {
+    char value[PROP_VALUE_MAX]{};
+    if (__system_property_get("debug.lsx4.audio_backend", value) > 0 &&
+        std::strcmp(value, "sdl") == 0) {
+        return true;
+    }
+    const char* force_sdl = std::getenv("EXECUTOR_FORCE_SDL_AUDIO");
+    return force_sdl != nullptr && std::strcmp(force_sdl, "1") == 0;
+}
+
+static bool AndroidAudioCallbackTransportRequested() {
+    char value[PROP_VALUE_MAX]{};
+    return __system_property_get("debug.lsx4.audio_transport", value) > 0 &&
+           std::strcmp(value, "callback") == 0;
+}
+
+static bool AndroidAudioConsumedCreditRequested() {
+    char value[PROP_VALUE_MAX]{};
+    return __system_property_get("debug.lsx4.audio_credit", value) > 0 &&
+           std::strcmp(value, "consume") == 0;
+}
+
+static bool AndroidAudioOutputDisabledRequested() {
+    const char* value = std::getenv("EXECUTOR_DISABLE_AUDIO_OUTPUT");
+    return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
+}
+
+static constexpr char AndroidRawPcmCaptureProperty[] = "debug.lsx4.audio_raw_capture";
+static constexpr char AndroidRawPcmCaptureFile[] =
+    "diag-audio-raw-preconvert-f32.wav";
+static std::atomic_flag AndroidRawPcmCaptureOwner = ATOMIC_FLAG_INIT;
+
+static bool AndroidRawPcmCaptureRequested() {
+    char value[PROP_VALUE_MAX]{};
+    return __system_property_get(AndroidRawPcmCaptureProperty, value) > 0 &&
+           value[0] != '\0' && std::strcmp(value, "0") != 0;
+}
+
+class AndroidRawPcmCapture final {
+public:
+    static constexpr u32 CaptureSeconds = 12;
+    static constexpr u64 MaxCaptureBytes = UINT64_C(64) * 1024 * 1024;
+
+    static bool Supports(const u32 sample_rate, const u32 channels, const u32 sample_size,
+                         const bool source_is_float) noexcept {
+        if (sample_rate < 8000 || sample_rate > 192000 ||
+            (channels != 2 && channels != 8) ||
+            sample_size != (source_is_float ? sizeof(float) : sizeof(s16))) {
+            return false;
+        }
+        const u64 output_bytes = static_cast<u64>(sample_rate) * CaptureSeconds * channels *
+                                 sizeof(float);
+        return output_bytes <= MaxCaptureBytes;
+    }
+
+    AndroidRawPcmCapture(const u32 sample_rate_, const u32 channels_,
+                         const bool source_is_float_, const bool standard_8ch_)
+        : sample_rate(sample_rate_), channels(channels_), source_is_float(source_is_float_),
+          standard_8ch(standard_8ch_),
+          target_frames(static_cast<u64>(sample_rate) * CaptureSeconds),
+          output_path((Common::FS::GetUserPath(Common::FS::PathType::UserDir) /
+                       AndroidRawPcmCaptureFile)
+                          .string()),
+          samples(static_cast<size_t>(target_frames) * channels),
+          writer_thread([this] {
+              writer_signal.acquire();
+              WriteCapture();
+          }) {
+        (void)std::remove(output_path.c_str());
+        AndroidAudioLog(
+            "[EXECUTOR_AUDIO_RAW_CAPTURE] state=armed property=%s path=%s seconds=%u "
+            "sampleRate=%u channels=%u source=%s standard8=%u capacityBytes=%llu",
+            AndroidRawPcmCaptureProperty, output_path.c_str(), CaptureSeconds, sample_rate,
+            channels, source_is_float ? "float32" : "s16", standard_8ch ? 1u : 0u,
+            static_cast<unsigned long long>(samples.size() * sizeof(float)));
+    }
+
+    ~AndroidRawPcmCapture() {
+        Finish();
+        if (writer_thread.joinable()) {
+            writer_thread.join();
+        }
+        AndroidRawPcmCaptureOwner.clear(std::memory_order_release);
+    }
+
+    void AppendGuest(const void* source, const u32 frames) noexcept {
+        if (!source || !accepting || frames == 0) {
+            return;
+        }
+        const u64 frames_to_copy = std::min<u64>(frames, target_frames - captured_frames);
+        const size_t sample_count = static_cast<size_t>(frames_to_copy) * channels;
+        if (!capture_started && !HasSignal(source, sample_count)) {
+            return;
+        }
+        MarkStarted();
+        float* destination = samples.data() + static_cast<size_t>(captured_frames) * channels;
+        if (source_is_float) {
+            std::memcpy(destination, source, sample_count * sizeof(float));
+        } else {
+            const auto* source_s16 = static_cast<const s16*>(source);
+            for (size_t sample = 0; sample < sample_count; ++sample) {
+                destination[sample] = static_cast<float>(source_s16[sample]) * INV_VOLUME_0DB;
+            }
+        }
+        CommitFrames(frames_to_copy);
+    }
+
+    void AppendFloat(const float* source, const u32 frames, const u32 source_channels) noexcept {
+        if (!source || !accepting || frames == 0 || source_channels != channels) {
+            return;
+        }
+        const u64 frames_to_copy = std::min<u64>(frames, target_frames - captured_frames);
+        const size_t sample_count = static_cast<size_t>(frames_to_copy) * channels;
+        if (!capture_started && !HasFloatSignal(source, sample_count)) {
+            return;
+        }
+        MarkStarted();
+        float* destination = samples.data() + static_cast<size_t>(captured_frames) * channels;
+        std::memcpy(destination, source, sample_count * sizeof(float));
+        CommitFrames(frames_to_copy);
+    }
+
+private:
+    [[nodiscard]] static bool HasFloatSignal(const float* source,
+                                             const size_t sample_count) noexcept {
+        for (size_t sample = 0; sample < sample_count; ++sample) {
+            if (source[sample] != 0.0f) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool HasSignal(const void* source, const size_t sample_count) const noexcept {
+        if (source_is_float) {
+            return HasFloatSignal(static_cast<const float*>(source), sample_count);
+        }
+        const auto* source_s16 = static_cast<const s16*>(source);
+        for (size_t sample = 0; sample < sample_count; ++sample) {
+            if (source_s16[sample] != 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void MarkStarted() noexcept {
+        if (capture_started) {
+            return;
+        }
+        capture_started = true;
+        AndroidAudioLog(
+            "[EXECUTOR_AUDIO_RAW_CAPTURE] state=started sampleRate=%u channels=%u source=%s",
+            sample_rate, channels, source_is_float ? "float32" : "s16");
+    }
+
+    static void StoreU16(std::array<u8, 44>& header, const size_t offset, const u16 value) {
+        header[offset] = static_cast<u8>(value);
+        header[offset + 1] = static_cast<u8>(value >> 8);
+    }
+
+    static void StoreU32(std::array<u8, 44>& header, const size_t offset, const u32 value) {
+        header[offset] = static_cast<u8>(value);
+        header[offset + 1] = static_cast<u8>(value >> 8);
+        header[offset + 2] = static_cast<u8>(value >> 16);
+        header[offset + 3] = static_cast<u8>(value >> 24);
+    }
+
+    void CommitFrames(const u64 frames) noexcept {
+        captured_frames += frames;
+        if (captured_frames == target_frames) {
+            SignalWriter();
+        }
+    }
+
+    void SignalWriter() noexcept {
+        accepting = false;
+        frames_ready = captured_frames;
+        if (!write_signaled.exchange(true, std::memory_order_acq_rel)) {
+            writer_signal.release();
+        }
+    }
+
+    void Finish() noexcept {
+        if (!write_signaled.load(std::memory_order_acquire)) {
+            SignalWriter();
+        }
+    }
+
+    void WriteCapture() noexcept {
+        const u64 output_bytes_64 = frames_ready * channels * sizeof(float);
+        const u32 output_bytes = static_cast<u32>(output_bytes_64);
+        std::array<u8, 44> header{};
+        std::memcpy(header.data(), "RIFF", 4);
+        StoreU32(header, 4, 36 + output_bytes);
+        std::memcpy(header.data() + 8, "WAVEfmt ", 8);
+        StoreU32(header, 16, 16);
+        StoreU16(header, 20, 3); // WAVE_FORMAT_IEEE_FLOAT
+        StoreU16(header, 22, static_cast<u16>(channels));
+        StoreU32(header, 24, sample_rate);
+        StoreU32(header, 28, sample_rate * channels * sizeof(float));
+        StoreU16(header, 32, static_cast<u16>(channels * sizeof(float)));
+        StoreU16(header, 34, 32);
+        std::memcpy(header.data() + 36, "data", 4);
+        StoreU32(header, 40, output_bytes);
+
+        std::FILE* file = std::fopen(output_path.c_str(), "wb");
+        bool success = file != nullptr;
+        if (success) {
+            success = std::fwrite(header.data(), 1, header.size(), file) == header.size();
+        }
+        if (success && output_bytes != 0) {
+            success = std::fwrite(samples.data(), 1, output_bytes, file) == output_bytes;
+        }
+        if (file) {
+            success = std::fclose(file) == 0 && success;
+        }
+        AndroidAudioLog(
+            "[EXECUTOR_AUDIO_RAW_CAPTURE] state=%s path=%s frames=%llu seconds=%.3f "
+            "sampleRate=%u channels=%u format=float32-le standard8=%u bytes=%u",
+            success ? "complete" : "write-failed", output_path.c_str(),
+            static_cast<unsigned long long>(frames_ready),
+            sample_rate == 0 ? 0.0 : static_cast<double>(frames_ready) / sample_rate,
+            sample_rate, channels, standard_8ch ? 1u : 0u, output_bytes);
+    }
+
+    const u32 sample_rate;
+    const u32 channels;
+    const bool source_is_float;
+    const bool standard_8ch;
+    const u64 target_frames;
+    const std::string output_path;
+    std::vector<float> samples;
+    u64 captured_frames{};
+    u64 frames_ready{};
+    bool accepting{true};
+    bool capture_started{};
+    std::atomic<bool> write_signaled{};
+    std::binary_semaphore writer_signal{0};
+    std::jthread writer_thread;
+};
+
+// Keep short-lived PCM diagnostics visible even when the normal live runner
+// suppresses informational logcat traffic. The probe is read-only and bounded.
+static void AndroidAudioProbeWarn(const char* format, ...) {
+    va_list args;
+    va_start(args, format);
+    __android_log_vprint(ANDROID_LOG_WARN, "LSX4AudioProbe", format, args);
+    va_end(args);
+}
+
+enum class AndroidAudioProbeMode : u8 {
+    Disabled,
+    All,
+    FirstS16Stereo48k1024,
+};
+
+static AndroidAudioProbeMode AndroidAudioProbeModeRequested() {
+    char value[PROP_VALUE_MAX]{};
+    if (__system_property_get("debug.lsx4.audio_probe", value) <= 0) {
+        return AndroidAudioProbeMode::Disabled;
+    }
+    if (value[0] == '1') {
+        return AndroidAudioProbeMode::All;
+    }
+    if (std::strcmp(value, "s16-2ch-48k-1024") == 0) {
+        return AndroidAudioProbeMode::FirstS16Stereo48k1024;
+    }
+    return AndroidAudioProbeMode::Disabled;
+}
+
+static u64 AndroidAudioProbeHash(const void* data, const size_t size) {
+    constexpr u64 Offset = UINT64_C(1469598103934665603);
+    constexpr u64 Prime = UINT64_C(1099511628211);
+    const auto* bytes = static_cast<const u8*>(data);
+    u64 hash = Offset;
+    size_t offset{};
+    for (; offset + sizeof(u64) <= size; offset += sizeof(u64)) {
+        u64 word{};
+        std::memcpy(&word, bytes + offset, sizeof(word));
+        hash ^= word;
+        hash *= Prime;
+    }
+    for (; offset < size; ++offset) {
+        hash ^= bytes[offset];
+        hash *= Prime;
+    }
+    return hash;
+}
+
+struct AudioPcmProbeLaneStats {
+    double sum{};
+    double sum_squares{};
+    float peak{};
+    u32 finite_samples{};
+    u32 non_finite_samples{};
+    u32 clipped_samples{};
+    u32 zero_samples{};
+    u32 subnormal_samples{};
+
+    void Observe(const float sample) {
+        if (!std::isfinite(sample)) {
+            ++non_finite_samples;
+            return;
+        }
+        ++finite_samples;
+        if (sample == 0.0f) {
+            ++zero_samples;
+        }
+        if (std::fpclassify(sample) == FP_SUBNORMAL) {
+            ++subnormal_samples;
+        }
+        const float magnitude = std::abs(sample);
+        peak = std::max(peak, magnitude);
+        clipped_samples += magnitude > 1.0f ? 1u : 0u;
+        sum += sample;
+        sum_squares += static_cast<double>(sample) * sample;
+    }
+
+    [[nodiscard]] double Rms() const {
+        return finite_samples == 0
+                   ? 0.0
+                   : std::sqrt(sum_squares / static_cast<double>(finite_samples));
+    }
+
+    [[nodiscard]] double Dc() const {
+        return finite_samples == 0 ? 0.0 : sum / static_cast<double>(finite_samples);
+    }
+};
 #endif
 
 enum ChannelPos : u8 {
@@ -645,11 +992,26 @@ public:
     explicit AndroidAAudioPortBackend(const PortOut& port)
         : buffer_frames(port.buffer_frames), sample_rate(port.sample_rate),
           guest_channels(port.format_info.num_channels),
+          guest_sample_size(port.format_info.sample_size),
           output_channels(port.format_info.num_channels == 1 ? 1u : 2u),
-          is_float(port.format_info.is_float), is_std(port.format_info.is_std) {
+          is_float(port.format_info.is_float), is_std(port.format_info.is_std),
+          audio_output_disabled(AndroidAudioOutputDisabledRequested()) {
         output_buffer.resize(static_cast<size_t>(buffer_frames) * output_channels);
+        channel_gains.fill(Config::getVolumeSlider() * 0.01f);
+        callback_transport = AndroidAudioCallbackTransportRequested();
+        if (callback_transport) {
+            callback_fifo_capacity_frames = buffer_frames * 8;
+            callback_prime_frames = buffer_frames * 2;
+            callback_fifo.resize(static_cast<size_t>(callback_fifo_capacity_frames) *
+                                 output_channels);
+        }
         if (!OpenStream()) {
             Cleanup();
+        } else {
+            StartRawPcmCapture();
+            if (callback_transport) {
+                StartRecoveryThread();
+            }
         }
     }
 
@@ -658,23 +1020,41 @@ public:
     }
 
     bool IsReady() const {
-        return stream != nullptr;
+        return callback_transport ? published_stream.load(std::memory_order_acquire) != nullptr
+                                  : stream != nullptr;
     }
 
     void Output(void* ptr) override {
-        if (!stream || !ptr) {
+        if (!ptr) {
             return;
         }
 
         if (AudioOutputDisabled()) {
             return;
         }
+        if (raw_pcm_capture) [[unlikely]] {
+            raw_pcm_capture->AppendGuest(ptr, buffer_frames);
+        }
+        if (!CanSubmitOutput()) {
+            return;
+        }
 
-        SubmitOutputBuffer(ConvertToOutput(ptr));
+        const u32 probe_id = ProbeRawGuestPcm(ptr);
+        const bool any_nonzero = ConvertToOutput(ptr);
+        if (probe_id != 0) {
+            ProbePostStereo(probe_id);
+        }
+        SubmitOutputBuffer(any_nonzero, probe_id);
     }
 
     void OutputFloat(const float* ptr, const u32 frames, const u32 channels) override {
-        if (!stream || !ptr || AudioOutputDisabled()) {
+        if (!ptr || AudioOutputDisabled()) {
+            return;
+        }
+        if (raw_pcm_capture) [[unlikely]] {
+            raw_pcm_capture->AppendFloat(ptr, frames, channels);
+        }
+        if (!CanSubmitOutput()) {
             return;
         }
         if (frames != buffer_frames || (channels != 1 && channels != 2 && channels != 8)) {
@@ -688,46 +1068,412 @@ public:
             .channels = static_cast<u8>(channels),
             .standard_8ch = false,
         };
-        const auto converted = ConvertAudioBufferToFloat(
-            ptr, frames, format, output_channels, gain.load(std::memory_order_acquire),
-            output_buffer, normalized_conversion_guard);
+        const auto converted = uniform_channel_gain
+                                   ? ConvertAudioBufferToFloat(
+                                         ptr, frames, format, output_channels,
+                                         gain.load(std::memory_order_acquire), output_buffer,
+                                         normalized_conversion_guard)
+                                   : ConvertAudioBufferToFloatPerChannel(
+                                          ptr, frames, format, output_channels, channel_gains,
+                                          output_buffer, normalized_per_channel_conversion_guard);
         SubmitOutputBuffer(converted.any_nonzero);
     }
 
     void SetVolume(const std::array<int, 8>& ch_volumes) override {
-        float max_channel_gain = 0.0f;
+        const float slider_gain = Config::getVolumeSlider() * 0.01f;
         const u32 channels_to_check = std::min(guest_channels, 8u);
-        for (u32 i = 0; i < channels_to_check; i++) {
-            max_channel_gain =
-                std::max(max_channel_gain, static_cast<float>(ch_volumes[i]) * INV_VOLUME_0DB);
+        for (u32 channel = 0; channel < channel_gains.size(); ++channel) {
+            channel_gains[channel] =
+                std::max(0.0f, static_cast<float>(ch_volumes[channel]) * INV_VOLUME_0DB) *
+                slider_gain;
         }
-        gain.store(max_channel_gain * Config::getVolumeSlider() * 0.01f, std::memory_order_release);
+        const float first_gain = channel_gains[0];
+        uniform_channel_gain = true;
+        for (u32 channel = 1; channel < channels_to_check; ++channel) {
+            if (channel_gains[channel] != first_gain) {
+                uniform_channel_gain = false;
+                break;
+            }
+        }
+        gain.store(first_gain, std::memory_order_release);
     }
 
 private:
-    static bool AudioOutputDisabled() {
-        static const bool disabled = [] {
-            const char* value = std::getenv("EXECUTOR_DISABLE_AUDIO_OUTPUT");
-            return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
-        }();
-        return disabled;
+    void StartRawPcmCapture() {
+        if (!AndroidRawPcmCaptureRequested()) {
+            return;
+        }
+        if (!AndroidRawPcmCapture::Supports(sample_rate, guest_channels, guest_sample_size,
+                                            is_float)) {
+            AndroidAudioLog(
+                "[EXECUTOR_AUDIO_RAW_CAPTURE] state=skipped reason=unsupported "
+                "sampleRate=%u channels=%u sampleSize=%u float=%u",
+                sample_rate, guest_channels, guest_sample_size, is_float ? 1u : 0u);
+            return;
+        }
+        if (AndroidRawPcmCaptureOwner.test_and_set(std::memory_order_acq_rel)) {
+            AndroidAudioLog(
+                "[EXECUTOR_AUDIO_RAW_CAPTURE] state=skipped reason=owner-active channels=%u",
+                guest_channels);
+            return;
+        }
+        raw_pcm_capture = std::make_unique<AndroidRawPcmCapture>(sample_rate, guest_channels,
+                                                                is_float, is_std);
     }
 
-    void SubmitOutputBuffer(const bool any_nonzero) {
+    bool CanSubmitOutput() noexcept {
+        if (!callback_transport) {
+            return stream != nullptr;
+        }
+        callback_producer_heartbeat.fetch_add(1, std::memory_order_relaxed);
+        return published_stream.load(std::memory_order_acquire) != nullptr;
+    }
+
+    bool AudioOutputDisabled() const noexcept {
+        return audio_output_disabled;
+    }
+
+    u32 ProbeRawGuestPcm(const void* ptr) {
+        const AndroidAudioProbeMode mode = AndroidAudioProbeModeRequested();
+        const bool first_s16_block = mode == AndroidAudioProbeMode::FirstS16Stereo48k1024;
+        const bool enabled = mode == AndroidAudioProbeMode::All ||
+                             (first_s16_block && !is_float && guest_sample_size == sizeof(s16) &&
+                              guest_channels == 2 && sample_rate == 48000 &&
+                              buffer_frames == 1024);
+        if (!enabled) {
+            diagnostic_probe_active = false;
+            diagnostic_probe_exhausted = false;
+            return 0;
+        }
+        if (!diagnostic_probe_active && !diagnostic_probe_exhausted) {
+            raw_probe_budget.store(first_s16_block ? 1 : 128, std::memory_order_relaxed);
+            raw_probe_sequence.store(0, std::memory_order_relaxed);
+            raw_previous_hash = 0;
+            raw_two_back_hash = 0;
+            post_previous_hash = 0;
+            post_two_back_hash = 0;
+            diagnostic_probe_active = true;
+        }
+        if (raw_probe_budget.load(std::memory_order_relaxed) <= 0) {
+            diagnostic_probe_active = false;
+            diagnostic_probe_exhausted = true;
+            return 0;
+        }
+
+        const size_t raw_size = static_cast<size_t>(buffer_frames) * guest_channels *
+                                (is_float ? sizeof(float) : sizeof(s16));
+        const u64 raw_hash = AndroidAudioProbeHash(ptr, raw_size);
+        constexpr u32 PatternFrames = 8;
+        std::array<AudioPcmProbeLaneStats, 8> lane_stats{};
+        std::array<std::array<u32, 8>, PatternFrames> frame_bits{};
+        const u32 pattern_frames = std::min(buffer_frames, PatternFrames);
+        bool any_nonzero = false;
+        for (u32 frame = 0; frame < buffer_frames; ++frame) {
+            const size_t frame_base = static_cast<size_t>(frame) * guest_channels;
+            for (u32 channel = 0; channel < guest_channels; ++channel) {
+                const size_t sample_index = frame_base + channel;
+                float sample{};
+                u32 bits{};
+                if (is_float) {
+                    sample = static_cast<const float*>(ptr)[sample_index];
+                    std::memcpy(&bits, &sample, sizeof(bits));
+                } else {
+                    const s16 raw_sample = static_cast<const s16*>(ptr)[sample_index];
+                    sample = static_cast<float>(raw_sample) * INV_VOLUME_0DB;
+                    bits = static_cast<u16>(raw_sample);
+                }
+                lane_stats[channel].Observe(sample);
+                any_nonzero |= sample != 0.0f || !std::isfinite(sample);
+                if (frame < pattern_frames) {
+                    frame_bits[frame][channel] = bits;
+                }
+            }
+        }
+        if (!any_nonzero) {
+            return 0;
+        }
+
+        int budget = raw_probe_budget.load(std::memory_order_relaxed);
+        while (budget > 0 &&
+               !raw_probe_budget.compare_exchange_weak(budget, budget - 1,
+                                                       std::memory_order_relaxed,
+                                                       std::memory_order_relaxed)) {
+        }
+        if (budget <= 0) {
+            return 0;
+        }
+
+        const u32 probe_id = raw_probe_sequence.fetch_add(1, std::memory_order_relaxed) + 1;
+        const bool same_previous = raw_previous_hash != 0 && raw_hash == raw_previous_hash;
+        const bool same_two_back = raw_two_back_hash != 0 && raw_hash == raw_two_back_hash;
+        if (probe_id <= 8 || same_previous || same_two_back) {
+            AndroidAudioProbeWarn(
+                "[EXECUTOR_AUDIO_RAW_HASH] id=%u hash=%016llx previous=%016llx "
+                "twoBack=%016llx same1=%u same2=%u frames=%u sampleRate=%u channels=%u "
+                "sample=%s",
+                probe_id, static_cast<unsigned long long>(raw_hash),
+                static_cast<unsigned long long>(raw_previous_hash),
+                static_cast<unsigned long long>(raw_two_back_hash), same_previous ? 1u : 0u,
+                same_two_back ? 1u : 0u, buffer_frames, sample_rate, guest_channels,
+                is_float ? "f32" : "s16");
+        }
+        raw_two_back_hash = raw_previous_hash;
+        raw_previous_hash = raw_hash;
+
+        if (probe_id <= 4) {
+            AndroidAudioProbeWarn(
+                "[EXECUTOR_AUDIO_RAW_PCM] id=%u frames=%u channels=%u sample=%s std=%d "
+                "patternFrames=%u remaining=%d",
+                probe_id, buffer_frames, guest_channels, is_float ? "f32" : "s16",
+                is_std ? 1 : 0, pattern_frames, budget - 1);
+            for (u32 channel = 0; channel < guest_channels; ++channel) {
+                const auto& stats = lane_stats[channel];
+                AndroidAudioProbeWarn(
+                    "[EXECUTOR_AUDIO_RAW_PCM_LANE] id=%u physical=%u peak=%.9g rms=%.9g "
+                    "dc=%.9g finite=%u nonFinite=%u clipped=%u zero=%u subnormal=%u",
+                    probe_id, channel, stats.peak, stats.Rms(), stats.Dc(), stats.finite_samples,
+                    stats.non_finite_samples, stats.clipped_samples, stats.zero_samples,
+                    stats.subnormal_samples);
+            }
+            for (u32 frame = 0; frame < pattern_frames; ++frame) {
+                const auto& bits = frame_bits[frame];
+                AndroidAudioProbeWarn(
+                    "[EXECUTOR_AUDIO_RAW_PCM_BITS] id=%u frame=%u valid=%u "
+                    "bits=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x",
+                    probe_id, frame, guest_channels, bits[0], bits[1], bits[2], bits[3], bits[4],
+                    bits[5], bits[6], bits[7]);
+            }
+        }
+        return probe_id;
+    }
+
+    void ProbePostStereo(const u32 probe_id) {
+        const u64 post_hash = AndroidAudioProbeHash(
+            output_buffer.data(), output_buffer.size() * sizeof(output_buffer.front()));
+        const bool same_previous = post_previous_hash != 0 && post_hash == post_previous_hash;
+        const bool same_two_back = post_two_back_hash != 0 && post_hash == post_two_back_hash;
+        if (probe_id <= 8 || same_previous || same_two_back) {
+            AndroidAudioProbeWarn(
+                "[EXECUTOR_AUDIO_POST_HASH] id=%u hash=%016llx previous=%016llx "
+                "twoBack=%016llx same1=%u same2=%u frames=%u channels=%u",
+                probe_id, static_cast<unsigned long long>(post_hash),
+                static_cast<unsigned long long>(post_previous_hash),
+                static_cast<unsigned long long>(post_two_back_hash), same_previous ? 1u : 0u,
+                same_two_back ? 1u : 0u, buffer_frames, output_channels);
+        }
+        post_two_back_hash = post_previous_hash;
+        post_previous_hash = post_hash;
+
+        if (probe_id > 4) {
+            return;
+        }
+        std::array<AudioPcmProbeLaneStats, 2> lane_stats{};
+        for (u32 frame = 0; frame < buffer_frames; ++frame) {
+            const size_t frame_base = static_cast<size_t>(frame) * output_channels;
+            for (u32 channel = 0; channel < output_channels; ++channel) {
+                lane_stats[channel].Observe(output_buffer[frame_base + channel]);
+            }
+        }
+        AndroidAudioProbeWarn(
+            "[EXECUTOR_AUDIO_POST_STEREO] id=%u frames=%u sampleRate=%u channels=%u "
+            "sourceChannels=%u sourceSample=%s",
+            probe_id, buffer_frames, sample_rate, output_channels, guest_channels,
+            is_float ? "f32" : "s16");
+        for (u32 channel = 0; channel < output_channels; ++channel) {
+            const auto& stats = lane_stats[channel];
+            AndroidAudioProbeWarn(
+                "[EXECUTOR_AUDIO_POST_STEREO_LANE] id=%u channel=%u peak=%.9g rms=%.9g "
+                "dc=%.9g finite=%u nonFinite=%u clipped=%u zero=%u subnormal=%u",
+                probe_id, channel, stats.peak, stats.Rms(), stats.Dc(), stats.finite_samples,
+                stats.non_finite_samples, stats.clipped_samples, stats.zero_samples,
+                stats.subnormal_samples);
+        }
+    }
+
+    bool EnqueueCallbackBuffer(const u32 probe_id) {
+        const u64 read_frame = callback_read_frame.load(std::memory_order_acquire);
+        const u64 write_frame = callback_write_frame.load(std::memory_order_relaxed);
+        const u64 queued_frames = write_frame - read_frame;
+        if (queued_frames > callback_fifo_capacity_frames - buffer_frames) {
+            callback_overflow_blocks.fetch_add(1, std::memory_order_relaxed);
+            RecordAudioBackendWrite(0, 0, buffer_frames, 0);
+            if (probe_id != 0) {
+                AndroidAudioProbeWarn(
+                    "[EXECUTOR_AUDIO_CALLBACK_ENQUEUE] id=%u enqueued=0 queued=%llu capacity=%u",
+                    probe_id, static_cast<unsigned long long>(queued_frames),
+                    callback_fifo_capacity_frames);
+            }
+            return false;
+        }
+
+        const auto copy_started = std::chrono::steady_clock::now();
+        const u32 write_offset = static_cast<u32>(write_frame % callback_fifo_capacity_frames);
+        const u32 first_frames =
+            std::min(buffer_frames, callback_fifo_capacity_frames - write_offset);
+        const size_t first_samples = static_cast<size_t>(first_frames) * output_channels;
+        std::memcpy(callback_fifo.data() + static_cast<size_t>(write_offset) * output_channels,
+                    output_buffer.data(), first_samples * sizeof(float));
+        const u32 second_frames = buffer_frames - first_frames;
+        if (second_frames != 0) {
+            std::memcpy(callback_fifo.data(), output_buffer.data() + first_samples,
+                        static_cast<size_t>(second_frames) * output_channels * sizeof(float));
+        }
+        callback_write_frame.store(write_frame + buffer_frames, std::memory_order_release);
+        RecordAudioBackendWrite(ElapsedNanoseconds(copy_started), buffer_frames, buffer_frames, 0);
+        if (probe_id != 0 && probe_id <= 8) {
+            AndroidAudioProbeWarn(
+                "[EXECUTOR_AUDIO_CALLBACK_ENQUEUE] id=%u enqueued=1 queued=%llu capacity=%u",
+                probe_id, static_cast<unsigned long long>(queued_frames + buffer_frames),
+                callback_fifo_capacity_frames);
+        }
+        return true;
+    }
+
+    static void AAudioErrorCallback(AAudioStream* failed_stream, void* user_data,
+                                    const aaudio_result_t error) noexcept {
+        static_cast<AndroidAAudioPortBackend*>(user_data)->SignalRecovery(failed_stream, error);
+    }
+
+    static aaudio_data_callback_result_t AAudioDataCallback(AAudioStream* callback_stream,
+                                                            void* user_data,
+                                                            void* audio_data,
+                                                            int32_t num_frames) noexcept {
+        return static_cast<AndroidAAudioPortBackend*>(user_data)->OnAAudioData(
+            callback_stream, static_cast<float*>(audio_data), num_frames);
+    }
+
+    aaudio_data_callback_result_t OnAAudioData(AAudioStream* callback_stream, float* destination,
+                                               const int32_t num_frames) noexcept {
+        if (destination == nullptr || num_frames <= 0) {
+            return AAUDIO_CALLBACK_RESULT_CONTINUE;
+        }
+
+        const size_t destination_samples = static_cast<size_t>(num_frames) * output_channels;
+        if (callback_stream != published_stream.load(std::memory_order_acquire)) {
+            std::memset(destination, 0, destination_samples * sizeof(float));
+            return AAUDIO_CALLBACK_RESULT_STOP;
+        }
+        callback_consumer_heartbeat.fetch_add(1, std::memory_order_relaxed);
+        const u64 read_frame = callback_read_frame.load(std::memory_order_relaxed);
+        const u64 write_frame = callback_write_frame.load(std::memory_order_acquire);
+        const u64 available_frames = write_frame - read_frame;
+        const u64 prime_target =
+            std::min<u64>(callback_fifo_capacity_frames,
+                          std::max<u64>(callback_prime_frames, static_cast<u64>(num_frames)));
+        if (!callback_primed.load(std::memory_order_relaxed) &&
+            available_frames < prime_target) {
+            std::memset(destination, 0, destination_samples * sizeof(float));
+            callback_preroll_frames.fetch_add(static_cast<u64>(num_frames),
+                                              std::memory_order_relaxed);
+            return AAUDIO_CALLBACK_RESULT_CONTINUE;
+        }
+        callback_primed.store(true, std::memory_order_relaxed);
+
+        const u32 frames_to_copy =
+            static_cast<u32>(std::min<u64>(available_frames, static_cast<u64>(num_frames)));
+        const u32 read_offset = static_cast<u32>(read_frame % callback_fifo_capacity_frames);
+        const u32 first_frames =
+            std::min(frames_to_copy, callback_fifo_capacity_frames - read_offset);
+        const size_t first_samples = static_cast<size_t>(first_frames) * output_channels;
+        std::memcpy(destination,
+                    callback_fifo.data() + static_cast<size_t>(read_offset) * output_channels,
+                    first_samples * sizeof(float));
+        const u32 second_frames = frames_to_copy - first_frames;
+        if (second_frames != 0) {
+            std::memcpy(destination + first_samples, callback_fifo.data(),
+                        static_cast<size_t>(second_frames) * output_channels * sizeof(float));
+        }
+        callback_read_frame.store(read_frame + frames_to_copy, std::memory_order_release);
+
+        if (frames_to_copy < static_cast<u32>(num_frames)) {
+            const u32 missing_frames = static_cast<u32>(num_frames) - frames_to_copy;
+            std::memset(destination + static_cast<size_t>(frames_to_copy) * output_channels, 0,
+                        static_cast<size_t>(missing_frames) * output_channels * sizeof(float));
+            callback_underflow_frames.fetch_add(missing_frames, std::memory_order_relaxed);
+            callback_primed.store(false, std::memory_order_relaxed);
+        }
+        return AAUDIO_CALLBACK_RESULT_CONTINUE;
+    }
+
+    void SubmitOutputBuffer(const bool any_nonzero, const u32 probe_id = 0) {
         if (!any_nonzero && !output_buffer.empty()) {
             silence_dither_phase = !silence_dither_phase;
             output_buffer[0] = silence_dither_phase ? 1.0e-8f : -1.0e-8f;
         }
-        const auto write_start = std::chrono::steady_clock::now();
-        const aaudio_result_t written =
-            AAudioStream_write(stream, output_buffer.data(), buffer_frames, 20'000'000);
-        const u64 write_nanoseconds = ElapsedNanoseconds(write_start);
 
-        if (written < 0) {
-            RecordAudioBackendWrite(write_nanoseconds, written, buffer_frames, 0);
+        if (callback_transport) {
+            (void)EnqueueCallbackBuffer(probe_id);
+            return;
+        }
+
+        // AAudio explicitly permits a bounded write to return fewer frames than
+        // requested.  A 1024-frame PS4 block at 48 kHz is 21.33 ms, so the old
+        // fixed 20 ms timeout could systematically discard the tail of every
+        // block on legacy synchronous AudioTrack paths.  Preserve the guest
+        // stream by advancing the source pointer and completing the block.  A
+        // zero/error return terminates the bounded loop without spinning.
+        const int64_t period_ns =
+            sample_rate == 0
+                ? INT64_C(20'000'000)
+                : static_cast<int64_t>((UINT64_C(1'000'000'000) * buffer_frames +
+                                        sample_rate - 1) /
+                                       sample_rate);
+        const int64_t write_timeout_ns =
+            std::max<int64_t>(INT64_C(20'000'000), period_ns * 2);
+        int32_t total_written = 0;
+        u32 write_chunks = 0;
+        u64 total_write_nanoseconds = 0;
+        aaudio_result_t terminal_result = AAUDIO_OK;
+        const int64_t frames_written_before =
+            probe_id == 0 ? 0 : AAudioStream_getFramesWritten(stream);
+        const int64_t frames_read_before =
+            probe_id == 0 ? 0 : AAudioStream_getFramesRead(stream);
+        while (total_written < static_cast<int32_t>(buffer_frames)) {
+            const int32_t remaining = static_cast<int32_t>(buffer_frames) - total_written;
+            const auto write_start = std::chrono::steady_clock::now();
+            const aaudio_result_t written = AAudioStream_write(
+                stream,
+                output_buffer.data() + static_cast<size_t>(total_written) * output_channels,
+                remaining, write_timeout_ns);
+            const u64 write_nanoseconds = ElapsedNanoseconds(write_start);
+            total_write_nanoseconds += write_nanoseconds;
+            ++write_chunks;
+            RecordAudioBackendWrite(write_nanoseconds, written, static_cast<u32>(remaining), 0);
+            if (written <= 0) {
+                terminal_result = written;
+                break;
+            }
+            total_written += written;
+        }
+
+        if (probe_id != 0) {
+            const int64_t frames_written_after = AAudioStream_getFramesWritten(stream);
+            const int64_t frames_read_after = AAudioStream_getFramesRead(stream);
+            const int64_t written_delta = frames_written_after - frames_written_before;
+            const int64_t read_delta = frames_read_after - frames_read_before;
+            if (probe_id <= 8 || written_delta != total_written) {
+                AndroidAudioProbeWarn(
+                    "[EXECUTOR_AUDIO_AAUDIO_FLOW] id=%u completed=%d/%u chunks=%u "
+                    "writtenBefore=%lld writtenAfter=%lld writtenDelta=%lld "
+                    "readBefore=%lld readAfter=%lld readDelta=%lld terminal=%d "
+                    "sampleRate=%u sourceChannels=%u sourceSample=%s",
+                    probe_id, total_written, buffer_frames, write_chunks,
+                    static_cast<long long>(frames_written_before),
+                    static_cast<long long>(frames_written_after),
+                    static_cast<long long>(written_delta),
+                    static_cast<long long>(frames_read_before),
+                    static_cast<long long>(frames_read_after),
+                    static_cast<long long>(read_delta), static_cast<int>(terminal_result),
+                    sample_rate, guest_channels, is_float ? "f32" : "s16");
+            }
+        }
+
+        if (terminal_result < 0) {
             if (TakeOutputLogBudget()) {
-                AndroidAudioLog("[EXECUTOR_AUDIO_AAUDIO_OUTPUT] error=%s",
-                                AAudio_convertResultToText(written));
+                AndroidAudioLog(
+                    "[EXECUTOR_AUDIO_AAUDIO_OUTPUT] error=%s completed=%d/%u chunks=%u",
+                    AAudio_convertResultToText(terminal_result), total_written, buffer_frames,
+                    write_chunks);
             }
             return;
         }
@@ -739,7 +1485,9 @@ private:
                 last_xrun_count = xruns;
             }
         }
-        RecordAudioBackendWrite(write_nanoseconds, written, buffer_frames, xrun_delta);
+        if (xrun_delta != 0) {
+            RecordAudioBackendWrite(0, 0, 0, xrun_delta);
+        }
 
         if (TakeOutputLogBudget()) {
             float peak = 0.0f;
@@ -749,11 +1497,284 @@ private:
                 peak = std::max(peak, std::abs(output_buffer[i]));
             }
             AndroidAudioLog("[EXECUTOR_AUDIO_AAUDIO_OUTPUT] frames=%d/%u outCh=%u guestCh=%u "
-                            "float=%d peak=%.4f",
-                            static_cast<int>(written), buffer_frames, output_channels,
-                            guest_channels, is_float ? 1 : 0, peak);
+                            "float=%d peak=%.4f chunks=%u writeUs=%llu timeoutUs=%lld",
+                            total_written, buffer_frames, output_channels, guest_channels,
+                            is_float ? 1 : 0, peak, write_chunks,
+                            static_cast<unsigned long long>(total_write_nanoseconds / 1000),
+                            static_cast<long long>(write_timeout_ns / 1000));
+        }
+
+        if (any_nonzero && TakeContentLogBudget()) {
+            std::array<double, 2> sum{};
+            std::array<double, 2> sum_squares{};
+            std::array<float, 2> channel_peak{};
+            u32 clipped_samples{};
+            u32 non_finite_samples{};
+            for (u32 frame = 0; frame < buffer_frames; ++frame) {
+                for (u32 channel = 0; channel < output_channels; ++channel) {
+                    const float sample = output_buffer[static_cast<size_t>(frame) *
+                                                       output_channels + channel];
+                    if (!std::isfinite(sample)) {
+                        ++non_finite_samples;
+                        continue;
+                    }
+                    sum[channel] += sample;
+                    sum_squares[channel] += static_cast<double>(sample) * sample;
+                    channel_peak[channel] = std::max(channel_peak[channel], std::abs(sample));
+                    clipped_samples += std::abs(sample) > 1.0f ? 1u : 0u;
+                }
+            }
+            const double frame_count = static_cast<double>(buffer_frames);
+            const double left_rms = std::sqrt(sum_squares[0] / frame_count);
+            const double right_rms = output_channels > 1
+                                         ? std::sqrt(sum_squares[1] / frame_count)
+                                         : left_rms;
+            const double left_dc = sum[0] / frame_count;
+            const double right_dc = output_channels > 1 ? sum[1] / frame_count : left_dc;
+            AndroidAudioLog(
+                "[EXECUTOR_AUDIO_AAUDIO_CONTENT] peak=%.5f/%.5f rms=%.5f/%.5f "
+                "dc=%.5f/%.5f clipped=%u nonFinite=%u chunks=%u completed=%d/%u",
+                channel_peak[0], output_channels > 1 ? channel_peak[1] : channel_peak[0],
+                left_rms, right_rms, left_dc, right_dc, clipped_samples,
+                non_finite_samples, write_chunks, total_written, buffer_frames);
         }
     }
+    void SignalRecovery(AAudioStream* failed_stream, const aaudio_result_t error) noexcept {
+        if (!callback_transport || error == AAUDIO_OK ||
+            recovery_shutting_down.load(std::memory_order_acquire) ||
+            failed_stream != published_stream.load(std::memory_order_acquire)) {
+            return;
+        }
+        recovery_error.store(error, std::memory_order_relaxed);
+        if (!recovery_pending.exchange(true, std::memory_order_acq_rel)) {
+            recovery_signal.release();
+        }
+    }
+
+    bool CallbackQueueHasFrames() const noexcept {
+        return callback_write_frame.load(std::memory_order_acquire) !=
+               callback_read_frame.load(std::memory_order_acquire);
+    }
+
+    void ResetCallbackQueueForRestart() noexcept {
+        const u64 write_frame = callback_write_frame.load(std::memory_order_acquire);
+        callback_read_frame.store(write_frame, std::memory_order_release);
+        callback_primed.store(false, std::memory_order_relaxed);
+    }
+
+    void CloseOwnedStream() noexcept {
+        AAudioStream* closing_stream = stream;
+        stream = nullptr;
+        if (!closing_stream) {
+            return;
+        }
+        // Stop publication first so the RT/error callbacks cannot schedule
+        // recovery for a stream whose owner is being retired. AAudio stop is
+        // asynchronous; wait for one bounded state transition before close so
+        // the callback no longer observes backend storage during destruction.
+        published_stream.store(nullptr, std::memory_order_release);
+        (void)AAudioStream_requestStop(closing_stream);
+        aaudio_stream_state_t state = AAudioStream_getState(closing_stream);
+        constexpr int64_t StopWaitSliceNs = INT64_C(125000000);
+        constexpr int StopWaitTransitions = 4;
+        for (int transition = 0; transition < StopWaitTransitions; ++transition) {
+            if (state == AAUDIO_STREAM_STATE_STOPPED ||
+                state == AAUDIO_STREAM_STATE_CLOSED ||
+                state == AAUDIO_STREAM_STATE_DISCONNECTED ||
+                state == AAUDIO_STREAM_STATE_UNINITIALIZED) {
+                break;
+            }
+            aaudio_stream_state_t next_state = state;
+            const aaudio_result_t wait_result = AAudioStream_waitForStateChange(
+                closing_stream, state, &next_state, StopWaitSliceNs);
+            if (wait_result != AAUDIO_OK && wait_result != AAUDIO_ERROR_TIMEOUT) {
+                break;
+            }
+            state = next_state;
+        }
+        (void)AAudioStream_close(closing_stream);
+    }
+
+    bool RecoverStream(const char* reason, const aaudio_result_t error) {
+        published_stream.store(nullptr, std::memory_order_release);
+        CloseOwnedStream();
+        ResetCallbackQueueForRestart();
+        ++callback_recovery_generation;
+        const bool opened = OpenStream();
+        if (opened) {
+            ++callback_recovery_count;
+        } else {
+            ++callback_recovery_failures;
+        }
+        AndroidAudioLog(
+            "[EXECUTOR_AUDIO_AAUDIO_RECOVERY] reason=%s error=%d generation=%llu result=%s",
+            reason, static_cast<int>(error),
+            static_cast<unsigned long long>(callback_recovery_generation),
+            opened ? "opened" : "failed");
+        return opened;
+    }
+
+    bool RestartStoppedStream() {
+        if (!stream) {
+            return false;
+        }
+        aaudio_stream_state_t state = AAudioStream_getState(stream);
+        (void)AAudioStream_waitForStateChange(stream, AAUDIO_STREAM_STATE_UNKNOWN, &state, 0);
+        if (state != AAUDIO_STREAM_STATE_OPEN && state != AAUDIO_STREAM_STATE_PAUSED &&
+            state != AAUDIO_STREAM_STATE_STOPPED && state != AAUDIO_STREAM_STATE_STARTING) {
+            return false;
+        }
+        if (state != AAUDIO_STREAM_STATE_STARTING) {
+            const aaudio_result_t result = AAudioStream_requestStart(stream);
+            if (result != AAUDIO_OK) {
+                return false;
+            }
+        }
+        AndroidAudioLog("[EXECUTOR_AUDIO_AAUDIO_RECOVERY] action=request-start state=%s",
+                        AAudio_convertStreamStateToText(state));
+        return true;
+    }
+
+    void RecoveryLoop(const std::stop_token stop) {
+        constexpr auto PollInterval = std::chrono::milliseconds{250};
+        constexpr auto CallbackStartTimeout = std::chrono::milliseconds{750};
+        constexpr u32 StallPollLimit = 3;
+        constexpr std::array RetryBackoff{
+            std::chrono::milliseconds{100}, std::chrono::milliseconds{250},
+            std::chrono::milliseconds{500}, std::chrono::milliseconds{1000},
+            std::chrono::milliseconds{2000}, std::chrono::milliseconds{5000}};
+
+        size_t retry_index{};
+        bool retry_scheduled{};
+        bool awaiting_callback{};
+        u64 awaited_callback_heartbeat{};
+        auto retry_at = std::chrono::steady_clock::time_point::max();
+        auto callback_deadline = std::chrono::steady_clock::time_point::max();
+        u64 observed_callback = callback_consumer_heartbeat.load(std::memory_order_relaxed);
+        u64 observed_producer = callback_producer_heartbeat.load(std::memory_order_relaxed);
+        u32 stalled_polls{};
+
+        const auto schedule_retry = [&] {
+            const auto delay = RetryBackoff[std::min(retry_index, RetryBackoff.size() - 1)];
+            if (retry_index + 1 < RetryBackoff.size()) {
+                ++retry_index;
+            }
+            retry_at = std::chrono::steady_clock::now() + delay;
+            retry_scheduled = true;
+            awaiting_callback = false;
+        };
+
+        const auto begin_callback_wait = [&](const u64 heartbeat_before) {
+            const u64 heartbeat_after =
+                callback_consumer_heartbeat.load(std::memory_order_acquire);
+            if (heartbeat_after != heartbeat_before) {
+                retry_index = 0;
+                retry_scheduled = false;
+                awaiting_callback = false;
+                return;
+            }
+            awaited_callback_heartbeat = heartbeat_after;
+            callback_deadline = std::chrono::steady_clock::now() + CallbackStartTimeout;
+            retry_scheduled = false;
+            awaiting_callback = true;
+        };
+
+        while (!stop.stop_requested()) {
+            (void)recovery_signal.try_acquire_for(PollInterval);
+            if (stop.stop_requested()) {
+                break;
+            }
+
+            const auto now = std::chrono::steady_clock::now();
+            const bool explicit_recovery =
+                recovery_pending.exchange(false, std::memory_order_acq_rel);
+            if (explicit_recovery) {
+                const u64 heartbeat_before =
+                    callback_consumer_heartbeat.load(std::memory_order_acquire);
+                const aaudio_result_t error = recovery_error.load(std::memory_order_relaxed);
+                if (RecoverStream("error-callback", error)) {
+                    begin_callback_wait(heartbeat_before);
+                } else {
+                    schedule_retry();
+                }
+                stalled_polls = 0;
+            }
+
+            const u64 callback_heartbeat =
+                callback_consumer_heartbeat.load(std::memory_order_acquire);
+            const u64 producer_heartbeat =
+                callback_producer_heartbeat.load(std::memory_order_acquire);
+
+            if (awaiting_callback) {
+                if (callback_heartbeat != awaited_callback_heartbeat) {
+                    awaiting_callback = false;
+                    retry_scheduled = false;
+                    retry_index = 0;
+                    stalled_polls = 0;
+                } else if (now >= callback_deadline) {
+                    published_stream.store(nullptr, std::memory_order_release);
+                    CloseOwnedStream();
+                    ResetCallbackQueueForRestart();
+                    ++callback_recovery_failures;
+                    AndroidAudioLog(
+                        "[EXECUTOR_AUDIO_AAUDIO_RECOVERY] reason=start-timeout generation=%llu",
+                        static_cast<unsigned long long>(callback_recovery_generation));
+                    schedule_retry();
+                }
+            } else if (published_stream.load(std::memory_order_acquire) != nullptr) {
+                if (callback_heartbeat != observed_callback) {
+                    stalled_polls = 0;
+                } else if (producer_heartbeat != observed_producer || CallbackQueueHasFrames()) {
+                    if (++stalled_polls >= StallPollLimit) {
+                        ++callback_watchdog_stalls;
+                        const u64 heartbeat_before = callback_heartbeat;
+                        if (RestartStoppedStream()) {
+                            begin_callback_wait(heartbeat_before);
+                        } else if (RecoverStream("callback-stall", AAUDIO_ERROR_DISCONNECTED)) {
+                            begin_callback_wait(heartbeat_before);
+                        } else {
+                            schedule_retry();
+                        }
+                        stalled_polls = 0;
+                    }
+                } else {
+                    stalled_polls = 0;
+                }
+            } else if (retry_scheduled && now >= retry_at) {
+                const u64 heartbeat_before = callback_heartbeat;
+                if (RecoverStream("retry", recovery_error.load(std::memory_order_relaxed))) {
+                    begin_callback_wait(heartbeat_before);
+                } else {
+                    schedule_retry();
+                }
+            }
+
+            observed_callback = callback_heartbeat;
+            observed_producer = producer_heartbeat;
+        }
+    }
+
+    void StartRecoveryThread() {
+        recovery_thread =
+            std::jthread([this](const std::stop_token stop) { RecoveryLoop(stop); });
+    }
+
+    void StopRecoveryThread() noexcept {
+        if (!callback_transport) {
+            return;
+        }
+        recovery_shutting_down.store(true, std::memory_order_release);
+        published_stream.store(nullptr, std::memory_order_release);
+        if (!recovery_thread.joinable()) {
+            return;
+        }
+        recovery_thread.request_stop();
+        if (!recovery_pending.exchange(true, std::memory_order_acq_rel)) {
+            recovery_signal.release();
+        }
+        recovery_thread.join();
+    }
+
     bool OpenStream() {
         if (AudioOutputDisabled()) {
             AndroidAudioLog(
@@ -776,33 +1797,76 @@ private:
         AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_FLOAT);
         AAudioStreamBuilder_setBufferCapacityInFrames(
             builder, static_cast<int32_t>(std::max<u32>(buffer_frames * 4, 512)));
+        if (callback_transport) {
+            AAudioStreamBuilder_setDataCallback(builder, AAudioDataCallback, this);
+            AAudioStreamBuilder_setErrorCallback(builder, AAudioErrorCallback, this);
+        }
 
-        result = AAudioStreamBuilder_openStream(builder, &stream);
+        AAudioStream* candidate = nullptr;
+        result = AAudioStreamBuilder_openStream(builder, &candidate);
         AAudioStreamBuilder_delete(builder);
-        if (result != AAUDIO_OK || !stream) {
+        if (result != AAUDIO_OK || !candidate) {
             AndroidAudioLog("[EXECUTOR_AUDIO_AAUDIO_OPEN] open error=%s",
                             AAudio_convertResultToText(result));
             return false;
         }
 
-        result = AAudioStream_requestStart(stream);
+        if (callback_transport) {
+            const int32_t effective_sample_rate = AAudioStream_getSampleRate(candidate);
+            const int32_t effective_channels = AAudioStream_getChannelCount(candidate);
+            const aaudio_format_t effective_format = AAudioStream_getFormat(candidate);
+            if (effective_sample_rate != static_cast<int32_t>(sample_rate) ||
+                effective_channels != static_cast<int32_t>(output_channels) ||
+                effective_format != AAUDIO_FORMAT_PCM_FLOAT) {
+                AndroidAudioLog(
+                    "[EXECUTOR_AUDIO_AAUDIO_OPEN] incompatible effectiveRate=%d effectiveCh=%d "
+                    "effectiveFormat=%d requestedRate=%u requestedCh=%u",
+                    effective_sample_rate, effective_channels, static_cast<int>(effective_format),
+                    sample_rate, output_channels);
+                (void)AAudioStream_close(candidate);
+                return false;
+            }
+        }
+
+        stream = candidate;
+        if (callback_transport) {
+            published_stream.store(candidate, std::memory_order_release);
+        }
+        result = AAudioStream_requestStart(candidate);
         if (result != AAUDIO_OK) {
             AndroidAudioLog("[EXECUTOR_AUDIO_AAUDIO_OPEN] start error=%s",
                             AAudio_convertResultToText(result));
+            if (callback_transport) {
+                published_stream.store(nullptr, std::memory_order_release);
+            }
+            CloseOwnedStream();
             return false;
         }
 
         AndroidAudioLog("[EXECUTOR_AUDIO_AAUDIO_OPEN] ok sampleRate=%u guestCh=%u outCh=%u "
-                        "frames=%u",
-                        sample_rate, guest_channels, output_channels, buffer_frames);
+                        "frames=%u transport=%s fifoFrames=%u primeFrames=%u",
+                        sample_rate, guest_channels, output_channels, buffer_frames,
+                        callback_transport ? "callback" : "legacy-sync",
+                        callback_fifo_capacity_frames, callback_prime_frames);
         return true;
     }
 
     void Cleanup() {
-        if (stream) {
-            AAudioStream_requestStop(stream);
-            AAudioStream_close(stream);
-            stream = nullptr;
+        StopRecoveryThread();
+        CloseOwnedStream();
+        if (callback_transport) {
+            AndroidAudioLog(
+                "[EXECUTOR_AUDIO_CALLBACK_SUMMARY] prerollFrames=%llu underflowFrames=%llu "
+                "overflowBlocks=%llu recoveries=%llu recoveryFailures=%llu watchdogStalls=%llu",
+                static_cast<unsigned long long>(
+                    callback_preroll_frames.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(
+                    callback_underflow_frames.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(
+                    callback_overflow_blocks.load(std::memory_order_relaxed)),
+                static_cast<unsigned long long>(callback_recovery_count),
+                static_cast<unsigned long long>(callback_recovery_failures),
+                static_cast<unsigned long long>(callback_watchdog_stalls));
         }
     }
 
@@ -811,6 +1875,16 @@ private:
         while (budget > 0 && !output_log_budget.compare_exchange_weak(budget, budget - 1,
                                                                       std::memory_order_relaxed,
                                                                       std::memory_order_relaxed)) {
+        }
+        return budget > 0;
+    }
+
+    bool TakeContentLogBudget() {
+        int budget = content_log_budget.load(std::memory_order_relaxed);
+        while (budget > 0 &&
+               !content_log_budget.compare_exchange_weak(budget, budget - 1,
+                                                         std::memory_order_relaxed,
+                                                         std::memory_order_relaxed)) {
         }
         return budget > 0;
     }
@@ -1147,6 +2221,12 @@ private:
             .channels = static_cast<u8>(guest_channels),
             .standard_8ch = is_std,
         };
+        if (!uniform_channel_gain) {
+            return ConvertAudioBufferToFloatPerChannel(ptr, buffer_frames, format, output_channels,
+                                                       channel_gains, output_buffer,
+                                                       per_channel_conversion_guard)
+                .any_nonzero;
+        }
         const auto result = ConvertAudioBufferToFloat(ptr, buffer_frames, format, output_channels,
                                                       gain.load(std::memory_order_acquire),
                                                       output_buffer, conversion_guard);
@@ -1156,27 +2236,74 @@ private:
     const u32 buffer_frames;
     const u32 sample_rate;
     const u32 guest_channels;
+    const u32 guest_sample_size;
     const u32 output_channels;
     const bool is_float;
     const bool is_std;
+    const bool audio_output_disabled;
     std::vector<float> output_buffer;
+    std::unique_ptr<AndroidRawPcmCapture> raw_pcm_capture;
     bool silence_dither_phase = false;
     AAudioStream* stream{nullptr};
+    std::atomic<AAudioStream*> published_stream{};
+    std::atomic<bool> recovery_shutting_down{};
+    std::atomic<bool> recovery_pending{};
+    std::atomic<aaudio_result_t> recovery_error{AAUDIO_OK};
+    std::atomic<u64> callback_producer_heartbeat{};
+    std::atomic<u64> callback_consumer_heartbeat{};
+    std::binary_semaphore recovery_signal{0};
+    std::jthread recovery_thread;
+    u64 callback_recovery_generation{};
+    u64 callback_recovery_count{};
+    u64 callback_recovery_failures{};
+    u64 callback_watchdog_stalls{};
+    bool callback_transport{};
+    u32 callback_fifo_capacity_frames{};
+    u32 callback_prime_frames{};
+    std::vector<float> callback_fifo;
+    std::atomic<u64> callback_read_frame{};
+    std::atomic<u64> callback_write_frame{};
+    std::atomic<u64> callback_preroll_frames{};
+    std::atomic<u64> callback_underflow_frames{};
+    std::atomic<u64> callback_overflow_blocks{};
+    std::atomic<bool> callback_primed{};
     std::atomic<float> gain{Config::getVolumeSlider() * 0.01f};
+    std::array<float, 8> channel_gains{};
+    bool uniform_channel_gain{true};
     std::atomic_int output_log_budget{4};
+    std::atomic_int content_log_budget{4};
+    std::atomic_int raw_probe_budget{4};
+    std::atomic<u32> raw_probe_sequence{};
+    u64 raw_previous_hash{};
+    u64 raw_two_back_hash{};
+    u64 post_previous_hash{};
+    u64 post_two_back_hash{};
+    bool diagnostic_probe_active{};
+    bool diagnostic_probe_exhausted{};
     u32 output_call_count{};
     int32_t last_xrun_count{};
     AudioConversionGuard conversion_guard{};
     AudioConversionGuard normalized_conversion_guard{};
+    AudioConversionGuard per_channel_conversion_guard{};
+    AudioConversionGuard normalized_per_channel_conversion_guard{};
 };
 #endif
 
 std::unique_ptr<PortBackend> SDLAudioOut::Open(PortOut& port) {
 #ifdef __ANDROID__
-    static const bool audio_out_disabled = [] {
-        const char* v = std::getenv("EXECUTOR_DISABLE_AUDIO_OUTPUT");
-        return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
-    }();
+    port.strict_output_credit = AndroidAudioCallbackTransportRequested() &&
+                                AndroidAudioConsumedCreditRequested();
+    if (port.strict_output_credit) {
+        AndroidAudioLog("[EXECUTOR_AUDIO_CREDIT] policy=consume-complete");
+    }
+    if (AndroidSdlAudioRequested()) {
+        static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+        if (!logged.test_and_set(std::memory_order_relaxed)) {
+            AndroidAudioLog("[EXECUTOR_AUDIO_BACKEND] requested=sdl effective=sdl");
+        }
+        return std::make_unique<SDLPortBackend>(port);
+    }
+    const bool audio_out_disabled = AndroidAudioOutputDisabledRequested();
     auto android_backend = std::make_unique<AndroidAAudioPortBackend>(port);
     if (android_backend->IsReady() || audio_out_disabled) {
         return android_backend;

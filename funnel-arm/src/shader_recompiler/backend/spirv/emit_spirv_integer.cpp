@@ -275,7 +275,7 @@ Id EmitUMedTri32(EmitContext& ctx, Id a, Id b, Id c) {
 
 Id EmitSClamp32(EmitContext& ctx, IR::Inst* inst, Id value, Id min, Id max) {
     Id result{};
-    if (ctx.profile.has_broken_spirv_clamp) {
+    if (ctx.profile.HasCodegenQuirk(CodegenQuirk::BrokenSpirvClamp)) {
         value = ctx.OpBitcast(ctx.S32[1], value);
         min = ctx.OpBitcast(ctx.S32[1], min);
         max = ctx.OpBitcast(ctx.S32[1], max);
@@ -291,7 +291,7 @@ Id EmitSClamp32(EmitContext& ctx, IR::Inst* inst, Id value, Id min, Id max) {
 
 Id EmitUClamp32(EmitContext& ctx, IR::Inst* inst, Id value, Id min, Id max) {
     Id result{};
-    if (ctx.profile.has_broken_spirv_clamp) {
+    if (ctx.profile.HasCodegenQuirk(CodegenQuirk::BrokenSpirvClamp)) {
         result = ctx.OpUMax(ctx.U32[1], ctx.OpUMin(ctx.U32[1], value, max), min);
     } else {
         result = ctx.OpUClamp(ctx.U32[1], value, min, max);

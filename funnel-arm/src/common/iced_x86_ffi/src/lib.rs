@@ -127,14 +127,18 @@ pub struct X86DecodedInstruction {
     operand_count_visible: u8,
     implicit_gpr_read_mask: u16,
     implicit_gpr_write_mask: u16,
+    implicit_vector_read_mask: u16,
+    implicit_vector_write_mask: u16,
     bytes: [u8; 15],
 }
 
 fn access_mask(access: OpAccess) -> u8 {
     match access {
         OpAccess::Read | OpAccess::CondRead => ACTION_READ,
-        OpAccess::Write | OpAccess::CondWrite => ACTION_WRITE,
-        OpAccess::ReadWrite | OpAccess::ReadCondWrite => ACTION_READ | ACTION_WRITE,
+        OpAccess::Write => ACTION_WRITE,
+        OpAccess::CondWrite | OpAccess::ReadWrite | OpAccess::ReadCondWrite => {
+            ACTION_READ | ACTION_WRITE
+        }
         _ => 0,
     }
 }
@@ -157,6 +161,28 @@ fn guest_gpr_mask(register: Register) -> u16 {
         Register::R13 => 1 << 13,
         Register::R14 => 1 << 14,
         Register::R15 => 1 << 15,
+        _ => 0,
+    }
+}
+
+fn guest_vector_mask(register: Register) -> u16 {
+    match register.full_register() {
+        Register::ZMM0 => 1 << 0,
+        Register::ZMM1 => 1 << 1,
+        Register::ZMM2 => 1 << 2,
+        Register::ZMM3 => 1 << 3,
+        Register::ZMM4 => 1 << 4,
+        Register::ZMM5 => 1 << 5,
+        Register::ZMM6 => 1 << 6,
+        Register::ZMM7 => 1 << 7,
+        Register::ZMM8 => 1 << 8,
+        Register::ZMM9 => 1 << 9,
+        Register::ZMM10 => 1 << 10,
+        Register::ZMM11 => 1 << 11,
+        Register::ZMM12 => 1 << 12,
+        Register::ZMM13 => 1 << 13,
+        Register::ZMM14 => 1 << 14,
+        Register::ZMM15 => 1 << 15,
         _ => 0,
     }
 }
@@ -461,6 +487,8 @@ pub unsafe extern "C" fn lsx_iced_decode(
     let public_count = op_count as usize;
     let mut explicit_gpr_read_mask = 0u16;
     let mut explicit_gpr_write_mask = 0u16;
+    let mut explicit_vector_read_mask = 0u16;
+    let mut explicit_vector_write_mask = 0u16;
     for (index, operand) in public_operands[..public_count].iter_mut().enumerate() {
         let source_index = index as u32 + operand_start;
         *operand = fill_operand(
@@ -487,6 +515,16 @@ pub unsafe extern "C" fn lsx_iced_decode(
                 if operand.actions & ACTION_WRITE != 0 {
                     explicit_gpr_write_mask |= mask;
                 }
+                let vector_mask = guest_vector_mask(
+                    Register::try_from(unsafe { operand.value.reg.value } as usize)
+                        .unwrap_or(Register::None),
+                );
+                if operand.actions & ACTION_READ != 0 {
+                    explicit_vector_read_mask |= vector_mask;
+                }
+                if operand.actions & ACTION_WRITE != 0 {
+                    explicit_vector_write_mask |= vector_mask;
+                }
             }
             OPERAND_MEMORY => {
                 let memory = unsafe { operand.value.mem };
@@ -502,14 +540,19 @@ pub unsafe extern "C" fn lsx_iced_decode(
     }
     let mut used_gpr_read_mask = 0u16;
     let mut used_gpr_write_mask = 0u16;
+    let mut used_vector_read_mask = 0u16;
+    let mut used_vector_write_mask = 0u16;
     for used in info.used_registers() {
-        let mask = guest_gpr_mask(used.register());
+        let gpr_mask = guest_gpr_mask(used.register());
+        let vector_mask = guest_vector_mask(used.register());
         let actions = access_mask(used.access());
         if actions & ACTION_READ != 0 {
-            used_gpr_read_mask |= mask;
+            used_gpr_read_mask |= gpr_mask;
+            used_vector_read_mask |= vector_mask;
         }
         if actions & ACTION_WRITE != 0 {
-            used_gpr_write_mask |= mask;
+            used_gpr_write_mask |= gpr_mask;
+            used_vector_write_mask |= vector_mask;
         }
     }
     ptr::write(
@@ -533,6 +576,8 @@ pub unsafe extern "C" fn lsx_iced_decode(
             operand_count_visible: op_count as u8,
             implicit_gpr_read_mask: used_gpr_read_mask & !explicit_gpr_read_mask,
             implicit_gpr_write_mask: used_gpr_write_mask & !explicit_gpr_write_mask,
+            implicit_vector_read_mask: used_vector_read_mask & !explicit_vector_read_mask,
+            implicit_vector_write_mask: used_vector_write_mask & !explicit_vector_write_mask,
             bytes: bytes_copy,
         },
     );
@@ -621,7 +666,14 @@ mod tests {
         assert_eq!(size_of::<X86MemoryOperand>(), 40);
         assert_eq!(size_of::<X86ImmediateOperand>(), 24);
         assert_eq!(size_of::<X86DecodedOperand>(), 56);
-        assert_eq!(size_of::<X86DecodedInstruction>(), 40);
+        assert_eq!(size_of::<X86DecodedInstruction>(), 48);
+        assert_eq!(guest_vector_mask(Register::XMM0), 1);
+        assert_eq!(guest_vector_mask(Register::YMM15), 1 << 15);
+    }
+
+    #[test]
+    fn conditional_write_preserves_read_modify_write_semantics() {
+        assert_eq!(access_mask(OpAccess::CondWrite), ACTION_READ | ACTION_WRITE);
     }
 
     #[test]
@@ -633,6 +685,10 @@ mod tests {
         let (div, _) = decode(&[0x48, 0xf7, 0xf1]);
         assert_eq!(div.implicit_gpr_read_mask, (1 << 0) | (1 << 2));
         assert_eq!(div.implicit_gpr_write_mask, (1 << 0) | (1 << 2));
+
+        let (mul, _) = decode(&[0x48, 0xf7, 0xe1]);
+        assert_eq!(mul.implicit_gpr_read_mask, 1 << 0);
+        assert_eq!(mul.implicit_gpr_write_mask, (1 << 0) | (1 << 2));
 
         let (plain_move, _) = decode(&[0x48, 0x8b, 0x45, 0x08]);
         assert_eq!(plain_move.implicit_gpr_read_mask, 0);

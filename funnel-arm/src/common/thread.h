@@ -22,11 +22,29 @@ enum class ThreadAffinityClass : u32 {
     LatencyPerformance = 0,
     GuestCompute = 1,
     GraphicsDriver = 2,
+    // The primary guest thread is kept distinct from other latency work. Some
+    // Android kernels make a singleton affinity request sticky for every
+    // pthread subsequently created by that thread.
+    PrimaryGuest = 3,
 };
 
 // Captures the Android process' original allowed CPU mask before any emulator
 // thread narrows its own affinity. It is a no-op on other platforms.
 void InitializeAndroidThreadAffinity();
+
+// True only when Android exposes both the SM8650 SoC identity and an allowed
+// Arm Cortex-X4 CPU (implementer 0x41, part 0xD82). Other Android hosts and all
+// non-Android builds return false.
+bool IsSnapdragon8Gen3Host();
+
+// True only when Android reports the exact SM8850 SoC identity used by the
+// Snapdragon 8 Gen 5 route. Other Android hosts and all non-Android builds
+// return false.
+bool IsSnapdragon8Gen5Host();
+
+// Process-immutable policy materialized by the Android launcher before guest
+// threads are created. Values match the public CPU-tuning profile ABI.
+void ConfigureAndroidThreadScheduler(u32 scheduler_mode, u32 preferred_heavy_threads);
 
 // Applies a topology-derived subset of the captured Android CPU mask to the
 // calling thread. Returns false when topology discovery is unavailable or the

@@ -274,6 +274,8 @@ void L::DrawAdvanced() {
 }
 
 void L::DrawSimple() {
+    TextUnformatted("LSX4 emulator");
+
     const float frameRate = DebugState.Framerate;
     if (frameRate < 10) {
         PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.0f, 0.0f, 1.0f));

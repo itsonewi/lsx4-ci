@@ -22,6 +22,15 @@ namespace Vulkan {
 static constexpr u32 MaxShaderStages = static_cast<u32>(Shader::LogicalStage::NumLogicalStages);
 static constexpr u32 MaxVertexBufferCount = 32;
 
+enum LegacyFixedStateFlagBits : u16 {
+    LegacyDepthTest = 1u << 0,
+    LegacyDepthWrite = 1u << 1,
+    LegacyDepthBoundsTest = 1u << 2,
+    LegacyDepthBias = 1u << 3,
+    LegacyStencilTest = 1u << 4,
+    LegacyPrimitiveRestart = 1u << 5,
+};
+
 class Instance;
 class Scheduler;
 class DescriptorHeap;
@@ -56,6 +65,14 @@ struct GraphicsPipelineKey {
         AmdGpu::ProvokingVtxLast provoking_vtx_last : 1;
         u32 depth_clip_enable : 1;
     };
+    u32 legacy_cull_mode;
+    u32 legacy_front_face;
+    u32 legacy_depth_compare_op;
+    std::array<u32, 4> legacy_stencil_front;
+    std::array<u32, 4> legacy_stencil_back;
+    u16 legacy_fixed_state_flags;
+    u8 legacy_viewport_count;
+    u8 legacy_reserved;
 
     GraphicsPipelineKey() {
         std::memset(this, 0, sizeof(*this));
@@ -122,6 +139,10 @@ public:
         return depth_format;
     }
 
+    vk::RenderPass GetLegacyRenderPass() const noexcept {
+        return legacy_render_pass ? *legacy_render_pass : vk::RenderPass{};
+    }
+
     template <typename Attribute, typename Binding>
     void GetVertexInputs(VertexInputs<Attribute>& attributes, VertexInputs<Binding>& bindings,
                          VertexInputs<vk::VertexInputBindingDivisorDescriptionEXT>& divisors,
@@ -136,6 +157,7 @@ private:
     u64 pipeline_hash{};
     vk::Format color_format0{vk::Format::eUndefined};
     vk::Format depth_format{vk::Format::eUndefined};
+    vk::UniqueRenderPass legacy_render_pass{};
     std::optional<const Shader::Gcn::FetchShaderData> fetch_shader{};
 };
 

@@ -6,6 +6,7 @@
 #include "shader_recompiler/ir/ir_emitter.h"
 #include "shader_recompiler/ir/program.h"
 #include "shader_recompiler/ir/reinterpret.h"
+#include "shader_recompiler/profile.h"
 #include "video_core/amdgpu/resource.h"
 
 namespace Shader::Optimization {
@@ -24,6 +25,33 @@ static bool IsBufferFormatLoad(const IR::Inst& inst) {
 
 static bool IsBufferFormatStore(const IR::Inst& inst) {
     return inst.GetOpcode() == IR::Opcode::StoreBufferFormatF32;
+}
+
+static IR::Type RawBufferType(const AmdGpu::DataFormat data_format) {
+    switch (data_format) {
+    case AmdGpu::DataFormat::FormatInvalid:
+        // Lowering emits no memory instruction for an invalid format. Keep the
+        // descriptor-layout slot but intentionally emit no SPIR-V buffer type.
+        return IR::Type::Void;
+    case AmdGpu::DataFormat::Format8:
+        return IR::Type::U8;
+    case AmdGpu::DataFormat::Format8_8:
+    case AmdGpu::DataFormat::Format16:
+        return IR::Type::U16;
+    case AmdGpu::DataFormat::Format8_8_8_8:
+    case AmdGpu::DataFormat::Format16_16:
+    case AmdGpu::DataFormat::Format10_11_11:
+    case AmdGpu::DataFormat::Format2_10_10_10:
+    case AmdGpu::DataFormat::Format16_16_16_16:
+        return IR::Type::U32;
+    case AmdGpu::DataFormat::Format32:
+    case AmdGpu::DataFormat::Format32_32:
+    case AmdGpu::DataFormat::Format32_32_32:
+    case AmdGpu::DataFormat::Format32_32_32_32:
+        return IR::Type::F32;
+    default:
+        UNREACHABLE_MSG("Unsupported buffer data format: {}", data_format);
+    }
 }
 
 static IR::Value LoadBufferFormat(IR::IREmitter& ir, const IR::Value handle, const IR::U32 address,
@@ -187,10 +215,12 @@ static void StoreBufferFormat(IR::IREmitter& ir, const IR::Value handle, const I
     }
 }
 
-static void LowerBufferFormatInst(IR::Block& block, IR::Inst& inst, Info& info) {
+static void LowerBufferFormatInst(IR::Block& block, IR::Inst& inst, Info& info,
+                                  const bool refine_used_types) {
     IR::IREmitter ir{block, IR::Block::InstructionList::s_iterator_to(inst)};
     const auto flags = inst.Flags<IR::BufferInstInfo>();
-    const auto desc{info.buffers[inst.Arg(0).U32()]};
+    const u32 binding = inst.Arg(0).U32();
+    const auto desc{info.buffers[binding]};
     const auto buffer{desc.GetSharp(info)};
 
     const auto is_inst_typed = flags.inst_data_fmt != AmdGpu::DataFormat::FormatInvalid;
@@ -210,6 +240,13 @@ static void LowerBufferFormatInst(IR::Block& block, IR::Inst& inst, Info& info) 
         .num_components = AmdGpu::NumComponents(data_format),
     };
 
+    if (refine_used_types) {
+        // Resource tracking deliberately left formatted accesses out of the
+        // type mask. Record only the raw storage element type selected by the
+        // lowering above; existing raw accesses on the descriptor remain ORed.
+        info.buffers[binding].used_types |= RawBufferType(data_format);
+    }
+
     if (IsBufferFormatLoad(inst)) {
         const auto interpreted =
             LoadBufferFormat(ir, inst.Arg(0), IR::U32{inst.Arg(1)}, flags, format_info);
@@ -220,12 +257,15 @@ static void LowerBufferFormatInst(IR::Block& block, IR::Inst& inst, Info& info) 
     }
 }
 
-void LowerBufferFormatToRaw(IR::Program& program) {
+void LowerBufferFormatToRaw(IR::Program& program, const Profile& profile) {
     auto& info = program.info;
+    const bool refine_used_types =
+        info.stage == Stage::Compute &&
+        profile.HasCodegenQuirk(CodegenQuirk::DeferFormattedBufferTypesUntilLowering);
     for (IR::Block* const block : program.blocks) {
         for (IR::Inst& inst : block->Instructions()) {
             if (IsBufferFormatLoad(inst) || IsBufferFormatStore(inst)) {
-                LowerBufferFormatInst(*block, inst, info);
+                LowerBufferFormatInst(*block, inst, info, refine_used_types);
             }
         }
     }

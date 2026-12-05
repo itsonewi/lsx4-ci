@@ -7,6 +7,8 @@
 #include "common/config.h"
 #include "video_core/host_shaders/fs_tri_vert.h"
 #include "video_core/host_shaders/post_process_frag.h"
+#include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_legacy_sync.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -16,7 +18,44 @@
 
 namespace Vulkan::HostPasses {
 
-void PostProcessingPass::Create(vk::Device device, const vk::Format surface_format) {
+static vk::UniqueRenderPass CreatePostProcessingRenderPass(vk::Device device,
+                                                            vk::Format format) {
+    const vk::AttachmentDescription color_attachment{
+        .format = format,
+        .samples = vk::SampleCountFlagBits::e1,
+        .loadOp = vk::AttachmentLoadOp::eClear,
+        .storeOp = vk::AttachmentStoreOp::eStore,
+        .stencilLoadOp = vk::AttachmentLoadOp::eDontCare,
+        .stencilStoreOp = vk::AttachmentStoreOp::eDontCare,
+        .initialLayout = vk::ImageLayout::eColorAttachmentOptimal,
+        .finalLayout = vk::ImageLayout::eColorAttachmentOptimal,
+    };
+    const vk::AttachmentReference color_reference{
+        .attachment = 0,
+        .layout = vk::ImageLayout::eColorAttachmentOptimal,
+    };
+    const vk::SubpassDescription subpass{
+        .pipelineBindPoint = vk::PipelineBindPoint::eGraphics,
+        .colorAttachmentCount = 1,
+        .pColorAttachments = &color_reference,
+    };
+    return Check<"create pp legacy render pass">(device.createRenderPassUnique({
+        .attachmentCount = 1,
+        .pAttachments = &color_attachment,
+        .subpassCount = 1,
+        .pSubpasses = &subpass,
+    }));
+}
+
+void PostProcessingPass::Create(const Instance& instance, const vk::Format surface_format,
+                                u32 num_images) {
+    device = instance.GetDevice();
+    uses_dynamic_rendering = instance.IsDynamicRenderingSupported();
+    uses_push_descriptors = instance.IsPushDescriptorSupported();
+    legacy_framebuffers.resize(num_images);
+    if (!uses_dynamic_rendering) {
+        legacy_render_pass = CreatePostProcessingRenderPass(device, surface_format);
+    }
     static const std::array pp_shaders{
         HostShaders::FS_TRI_VERT,
         HostShaders::POST_PROCESS_FRAG,
@@ -32,13 +71,34 @@ void PostProcessingPass::Create(vk::Device device, const vk::Format surface_form
     };
 
     const vk::DescriptorSetLayoutCreateInfo desc_layout_ci{
-        .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
+        .flags = uses_push_descriptors
+                     ? vk::DescriptorSetLayoutCreateFlags{
+                           vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR}
+                     : vk::DescriptorSetLayoutCreateFlags{},
         .bindingCount = static_cast<u32>(bindings.size()),
         .pBindings = bindings.data(),
     };
 
     desc_set_layout = Check<"create pp descriptor set layout">(
         device.createDescriptorSetLayoutUnique(desc_layout_ci));
+
+    if (!uses_push_descriptors) {
+        const vk::DescriptorPoolSize pool_size{
+            .type = vk::DescriptorType::eCombinedImageSampler,
+            .descriptorCount = num_images,
+        };
+        descriptor_pool = Check<"create pp descriptor pool">(device.createDescriptorPoolUnique({
+            .maxSets = num_images,
+            .poolSizeCount = 1,
+            .pPoolSizes = &pool_size,
+        }));
+        const std::vector<vk::DescriptorSetLayout> layouts(num_images, *desc_set_layout);
+        descriptor_sets = Check<"allocate pp descriptor sets">(device.allocateDescriptorSets({
+            .descriptorPool = *descriptor_pool,
+            .descriptorSetCount = num_images,
+            .pSetLayouts = layouts.data(),
+        }));
+    }
 
     const vk::PushConstantRange push_constants{
         .stageFlags = vk::ShaderStageFlagBits::eFragment,
@@ -156,7 +216,7 @@ void PostProcessingPass::Create(vk::Device device, const vk::Format surface_form
     };
 
     const vk::GraphicsPipelineCreateInfo pipeline_info{
-        .pNext = &pipeline_rendering_ci,
+        .pNext = uses_dynamic_rendering ? &pipeline_rendering_ci : nullptr,
         .stageCount = shaders_ci.size(),
         .pStages = shaders_ci.data(),
         .pVertexInputState = &vertex_input_info,
@@ -167,6 +227,7 @@ void PostProcessingPass::Create(vk::Device device, const vk::Format surface_form
         .pColorBlendState = &color_blending,
         .pDynamicState = &dynamic_info,
         .layout = *pipeline_layout,
+        .renderPass = uses_dynamic_rendering ? vk::RenderPass{} : *legacy_render_pass,
     };
 
     pipeline = Check<"create post process pipeline">(device.createGraphicsPipelineUnique(
@@ -188,6 +249,20 @@ void PostProcessingPass::Create(vk::Device device, const vk::Format surface_form
 void PostProcessingPass::Render(Scheduler& scheduler, vk::CommandBuffer cmdbuf,
                                 vk::ImageView input, vk::Extent2D input_size, Frame& frame,
                                 Settings settings) {
+#ifdef __ANDROID__
+    const bool presenter_journal =
+        scheduler.GetInstance().GetCapabilityProfile().exact_proprietary_adreno750 &&
+        ExecutorVkJournalRequested();
+    const auto journal_stage = [&](const ExecutorVkJournalPresenterStage stage,
+                                   const u32 flags = 0) {
+        if (presenter_journal) {
+            ExecutorVkJournalPresenter(
+                &scheduler, scheduler.CurrentTick(), stage, frame.id,
+                input_size.width, input_size.height, frame.width, frame.height,
+                flags);
+        }
+    };
+#endif
     if (Config::getVkHostMarkersEnabled()) {
         cmdbuf.beginDebugUtilsLabelEXT(vk::DebugUtilsLabelEXT{
             .pLabelName = "Host/Post processing",
@@ -225,7 +300,7 @@ void PostProcessingPass::Render(Scheduler& scheduler, vk::CommandBuffer cmdbuf,
         .imageLayout = vk::ImageLayout::eShaderReadOnlyOptimal,
     };
 
-    const std::array set_writes{
+    std::array set_writes{
         vk::WriteDescriptorSet{
             .dstSet = VK_NULL_HANDLE,
             .dstBinding = 0,
@@ -256,15 +331,64 @@ void PostProcessingPass::Render(Scheduler& scheduler, vk::CommandBuffer cmdbuf,
                              },
                          });
 
-    cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, *pipeline_layout, 0, set_writes);
+    if (uses_push_descriptors) {
+        cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, *pipeline_layout, 0,
+                                    set_writes);
+    } else {
+        const auto descriptor_set = descriptor_sets[frame.id];
+        set_writes[0].dstSet = descriptor_set;
+        device.updateDescriptorSets(set_writes, {});
+        cmdbuf.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, *pipeline_layout, 0,
+                                  descriptor_set, {});
+    }
     scheduler.MarkDescriptorBind(vk::PipelineBindPoint::eGraphics);
     cmdbuf.pushConstants(*pipeline_layout, vk::ShaderStageFlagBits::eFragment, 0, sizeof(Settings),
                          &settings);
     scheduler.MarkPushConstants(vk::PipelineBindPoint::eGraphics);
+    scheduler.GetDynamicState().Invalidate();
 
-    cmdbuf.beginRendering(rendering_info);
-    cmdbuf.draw(3, 1, 0, 0);
-    cmdbuf.endRendering();
+    if (uses_dynamic_rendering) {
+        cmdbuf.beginRendering(rendering_info);
+#ifdef __ANDROID__
+        journal_stage(ExecutorVkJournalPresenterStage::PostProcessDraw, 1u);
+#endif
+        cmdbuf.draw(3, 1, 0, 0);
+        cmdbuf.endRendering();
+    } else {
+        auto& legacy = legacy_framebuffers[frame.id];
+        const vk::Extent2D frame_extent{frame.width, frame.height};
+        if (legacy.image_view != frame.image_view || legacy.extent != frame_extent) {
+            legacy.framebuffer.reset();
+            legacy.framebuffer =
+                Check<"create pp legacy framebuffer">(device.createFramebufferUnique({
+                    .renderPass = *legacy_render_pass,
+                    .attachmentCount = 1,
+                    .pAttachments = &frame.image_view,
+                    .width = frame.width,
+                    .height = frame.height,
+                    .layers = 1,
+                }));
+            legacy.image_view = frame.image_view;
+            legacy.extent = frame_extent;
+        }
+        const vk::ClearValue clear_value{
+            .color = vk::ClearColorValue{std::array<float, 4>{0.0f, 0.0f, 0.0f, 0.0f}},
+        };
+        cmdbuf.beginRenderPass(
+            vk::RenderPassBeginInfo{
+                .renderPass = *legacy_render_pass,
+                .framebuffer = *legacy.framebuffer,
+                .renderArea = {.extent = frame_extent},
+                .clearValueCount = 1,
+                .pClearValues = &clear_value,
+            },
+            vk::SubpassContents::eInline);
+#ifdef __ANDROID__
+        journal_stage(ExecutorVkJournalPresenterStage::PostProcessDraw, 0u);
+#endif
+        cmdbuf.draw(3, 1, 0, 0);
+        cmdbuf.endRenderPass();
+    }
 
     const auto post_barrier = vk::ImageMemoryBarrier2{
         .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
@@ -277,14 +401,25 @@ void PostProcessingPass::Render(Scheduler& scheduler, vk::CommandBuffer cmdbuf,
         .subresourceRange = simple_subresource,
     };
 
-    cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+    PipelineBarrier(scheduler, cmdbuf, vk::DependencyInfo{
         .imageMemoryBarrierCount = 1,
         .pImageMemoryBarriers = &post_barrier,
     });
+#ifdef __ANDROID__
+    journal_stage(ExecutorVkJournalPresenterStage::PostProcessOutputBarrier,
+                  uses_dynamic_rendering ? 1u : 0u);
+#endif
 
     if (Config::getVkHostMarkersEnabled()) {
         cmdbuf.endDebugUtilsLabelEXT();
     }
+}
+
+void PostProcessingPass::ReleaseFrame(u8 image_id) {
+    if (image_id >= legacy_framebuffers.size()) {
+        return;
+    }
+    legacy_framebuffers[image_id] = {};
 }
 
 }

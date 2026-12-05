@@ -1,12 +1,18 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
-#if defined(__ANDROID__)
+#include <algorithm>
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 #include <android/log.h>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
 #endif
 
+#include "common/assert.h"
 #include "common/config.h"
 #include "common/debug.h"
 #include "common/elf_info.h"
+#include "common/scope_exit.h"
 #include "common/singleton.h"
 #include "core/debug_state.h"
 #include "core/devtools/layer.h"
@@ -14,34 +20,355 @@
 #include "imgui/renderer/imgui_core.h"
 #include "imgui/renderer/imgui_impl_vulkan.h"
 #include "sdl_window.h"
+#include "video_core/invalidation_overlap_trace.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
+#include "video_core/renderer_vulkan/vk_legacy_sync.h"
 #include "video_core/mobile_gpu_optimization.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/texture_cache/host_compatibility.h"
 #include "video_core/texture_cache/image.h"
 #include "executor/android_performance_hint.h"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <imgui.h>
 #include <mutex>
 #include <vk_mem_alloc.h>
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+#include <unistd.h>
+#endif
 
 namespace Vulkan {
 
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+namespace {
+std::atomic<std::uint64_t> g_present_imgui_ns{0};
+
+bool ExecutorAndroidRendererProbesEnabled() {
+    static const bool enabled =
+        std::getenv("EXECUTOR_ANDROID_RENDERER_PROBES") != nullptr ||
+        ::access("/data/data/app.lsx4.android/files/lsx4-home/diag-renderer-probes",
+                 F_OK) == 0;
+    return enabled;
+}
+
+bool ExecutorPresenterSwapchainGradientEnabled() {
+    static const bool enabled =
+        std::getenv("EXECUTOR_DIAGNOSTIC_PRESENTER_SWAPCHAIN_GRADIENT") != nullptr;
+    return enabled;
+}
+
+// Proof-only fault injection for the historical 40:38 present-fence stall.
+// The marker is absent in production and the cached false path performs no
+// clock read, file access or atomic operation.  When explicitly armed before
+// process start, exactly eight 250 ms timeout slices are injected once, after
+// which the real Vulkan wait resumes.  This exercises the same ownership and
+// keep-waiting path as a driver eTimeout without manufacturing a Vulkan error.
+bool ExecutorInjectPresentFenceTimeout() {
+    static const bool enabled =
+        ::access("/data/data/app.lsx4.android/files/lsx4-home/"
+                 "run-diagnostic-vk-inject-present-fence-timeouts",
+                 F_OK) == 0;
+    if (!enabled) {
+        return false;
+    }
+    static std::atomic<u32> remaining{8};
+    u32 observed = remaining.load(std::memory_order_relaxed);
+    while (observed != 0) {
+        if (remaining.compare_exchange_weak(observed, observed - 1,
+                                            std::memory_order_relaxed,
+                                            std::memory_order_relaxed)) {
+            const u32 slice = 8 - observed + 1;
+            __android_log_print(
+                ANDROID_LOG_ERROR, "LSX4Native",
+                "[EXECUTOR_VK_FENCE_STALL_INJECT] slice=%u of=8 delayMs=250 "
+                "result=eTimeout proofOnly=1",
+                slice);
+            usleep(250'000);
+            return true;
+        }
+    }
+    return false;
+}
+
+enum class PresenterCpuStage : std::size_t {
+    Acquire,
+    CommandStart,
+    Record,
+    Flush,
+    QueuePresent,
+    Count,
+};
+
+enum class PresenterCpuRoute : std::size_t {
+    Unknown,
+    HostUi,
+    DirectComposition,
+    Gradient,
+    Count,
+};
+
+constexpr std::size_t PresenterCpuStageCount =
+    static_cast<std::size_t>(PresenterCpuStage::Count);
+constexpr std::size_t PresenterCpuRouteCount =
+    static_cast<std::size_t>(PresenterCpuRoute::Count);
+
+bool ExecutorPresentStageProfileEnabled() {
+    // This is intentionally marker-only and cached for the lifetime of the process. With the
+    // marker absent, the predictable stage guards never read the clock or touch aggregate state.
+    static const bool enabled =
+        ::access("/data/data/app.lsx4.android/files/lsx4-home/"
+                 "run-diagnostic-present-stage-profile",
+                 F_OK) == 0;
+    return enabled;
+}
+
+u64 ExecutorPresentStageNowNs() {
+    return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now().time_since_epoch())
+                                .count());
+}
+
+struct PresenterCpuStageTotals {
+    std::mutex mutex;
+    std::array<u64, PresenterCpuStageCount> stage_ns{};
+    std::array<u64, PresenterCpuRouteCount> route_samples{};
+    u64 total_ns{};
+    u64 samples{};
+    u64 queue_present_calls{};
+    u64 queue_present_ok{};
+};
+
+PresenterCpuStageTotals& ExecutorPresentStageTotals() {
+    static PresenterCpuStageTotals totals;
+    return totals;
+}
+
+class PresenterCpuStageProfile {
+public:
+    explicit PresenterCpuStageProfile(const bool enabled) : enabled_{enabled} {
+        if (enabled_) {
+            frame_begin_ns_ = ExecutorPresentStageNowNs();
+        }
+    }
+
+    ~PresenterCpuStageProfile() {
+        if (!enabled_) {
+            return;
+        }
+        const u64 frame_end_ns = ExecutorPresentStageNowNs();
+        EndActiveStage(frame_end_ns);
+        Commit(frame_end_ns - frame_begin_ns_);
+    }
+
+    void SetRoute(const PresenterCpuRoute route) noexcept {
+        route_ = route;
+    }
+
+    void Begin(const PresenterCpuStage stage) {
+        if (!enabled_) {
+            return;
+        }
+        const u64 now_ns = ExecutorPresentStageNowNs();
+        EndActiveStage(now_ns);
+        active_stage_ = stage;
+        active_stage_begin_ns_ = now_ns;
+    }
+
+    void End(const PresenterCpuStage stage) {
+        if (!enabled_ || active_stage_ != stage) {
+            return;
+        }
+        EndActiveStage(ExecutorPresentStageNowNs());
+    }
+
+    void RecordQueuePresentResult(const bool ok) noexcept {
+        if (!enabled_) {
+            return;
+        }
+        queue_present_called_ = true;
+        queue_present_ok_ = ok;
+    }
+
+private:
+    void EndActiveStage(const u64 now_ns) noexcept {
+        if (active_stage_ == PresenterCpuStage::Count) {
+            return;
+        }
+        const auto index = static_cast<std::size_t>(active_stage_);
+        stage_ns_[index] += now_ns - active_stage_begin_ns_;
+        active_stage_ = PresenterCpuStage::Count;
+    }
+
+    void Commit(const u64 frame_ns) const {
+        // Calls which left before selecting a real composition route or before calling
+        // vkQueuePresent are not frames. Excluding them prevents startup/recovery activity from
+        // diluting the stage averages.
+        if (route_ == PresenterCpuRoute::Unknown || !queue_present_called_) {
+            return;
+        }
+
+        auto& totals = ExecutorPresentStageTotals();
+        std::scoped_lock lock{totals.mutex};
+        for (std::size_t index = 0; index < PresenterCpuStageCount; ++index) {
+            totals.stage_ns[index] += stage_ns_[index];
+        }
+        totals.total_ns += frame_ns;
+        ++totals.route_samples[static_cast<std::size_t>(route_)];
+        ++totals.queue_present_calls;
+        if (queue_present_ok_) {
+            ++totals.queue_present_ok;
+        }
+
+        const u64 samples = ++totals.samples;
+        constexpr u64 PublishInterval = 120;
+        if (samples < PublishInterval) {
+            return;
+        }
+
+        u64 accounted_ns{};
+        for (std::size_t index = 0; index < PresenterCpuStageCount; ++index) {
+            accounted_ns += totals.stage_ns[index];
+        }
+        const u64 total_ns = totals.total_ns;
+        const u64 other_ns = total_ns > accounted_ns ? total_ns - accounted_ns : 0;
+        const auto stage_ms = [&](const PresenterCpuStage stage) {
+            return static_cast<double>(totals.stage_ns[static_cast<std::size_t>(stage)]) /
+                   static_cast<double>(samples) / 1.0e6;
+        };
+        const double total_ms = static_cast<double>(total_ns) /
+                                static_cast<double>(samples) / 1.0e6;
+        const double other_ms = static_cast<double>(other_ns) /
+                                static_cast<double>(samples) / 1.0e6;
+        const u64 queue_present_calls = totals.queue_present_calls;
+        const u64 queue_present_ok = totals.queue_present_ok;
+        const u64 route_unknown =
+            totals.route_samples[static_cast<std::size_t>(PresenterCpuRoute::Unknown)];
+        const u64 route_host_ui =
+            totals.route_samples[static_cast<std::size_t>(PresenterCpuRoute::HostUi)];
+        const u64 route_direct =
+            totals.route_samples[static_cast<std::size_t>(PresenterCpuRoute::DirectComposition)];
+        const u64 route_gradient =
+            totals.route_samples[static_cast<std::size_t>(PresenterCpuRoute::Gradient)];
+
+        std::array<char, 768> line{};
+        std::snprintf(
+            line.data(), line.size(),
+            "frames=%llu queue_present_calls=%llu queue_present_ok=%llu "
+            "route_host_ui=%llu route_direct=%llu route_gradient=%llu route_unknown=%llu "
+            "total_avg_ms=%.3f acquire_avg_ms=%.3f command_start_avg_ms=%.3f "
+            "record_avg_ms=%.3f flush_avg_ms=%.3f queue_present_avg_ms=%.3f "
+            "other_avg_ms=%.3f",
+            static_cast<unsigned long long>(samples),
+            static_cast<unsigned long long>(queue_present_calls),
+            static_cast<unsigned long long>(queue_present_ok),
+            static_cast<unsigned long long>(route_host_ui),
+            static_cast<unsigned long long>(route_direct),
+            static_cast<unsigned long long>(route_gradient),
+            static_cast<unsigned long long>(route_unknown), total_ms,
+            stage_ms(PresenterCpuStage::Acquire),
+            stage_ms(PresenterCpuStage::CommandStart), stage_ms(PresenterCpuStage::Record),
+            stage_ms(PresenterCpuStage::Flush), stage_ms(PresenterCpuStage::QueuePresent),
+            other_ms);
+        if (FILE* out = std::fopen(
+                "/data/data/app.lsx4.android/files/runtime/present-stage-profile.txt", "w")) {
+            std::fputs(line.data(), out);
+            std::fputc('\n', out);
+            std::fclose(out);
+        }
+        __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
+                            "[EXECUTOR_PRESENT_STAGE_PROFILE] %s", line.data());
+
+        // Publish non-overlapping windows. The next valid frame starts from a completely clean
+        // aggregate, so title/menu samples cannot remain in later gameplay reports.
+        totals.stage_ns.fill(0);
+        totals.route_samples.fill(0);
+        totals.total_ns = 0;
+        totals.samples = 0;
+        totals.queue_present_calls = 0;
+        totals.queue_present_ok = 0;
+    }
+
+    bool enabled_{};
+    bool queue_present_called_{};
+    bool queue_present_ok_{};
+    PresenterCpuRoute route_{PresenterCpuRoute::Unknown};
+    PresenterCpuStage active_stage_{PresenterCpuStage::Count};
+    u64 frame_begin_ns_{};
+    u64 active_stage_begin_ns_{};
+    std::array<u64, PresenterCpuStageCount> stage_ns_{};
+};
+}
+#else
+namespace {
+enum class PresenterCpuStage : std::size_t {
+    Acquire,
+    CommandStart,
+    Record,
+    Flush,
+    QueuePresent,
+};
+
+enum class PresenterCpuRoute : std::size_t {
+    Unknown,
+    HostUi,
+    DirectComposition,
+    Gradient,
+};
+
+constexpr bool ExecutorPresentStageProfileEnabled() noexcept {
+    return false;
+}
+
+class PresenterCpuStageProfile {
+public:
+    explicit PresenterCpuStageProfile(bool) noexcept {}
+    void SetRoute(PresenterCpuRoute) noexcept {}
+    void Begin(PresenterCpuStage) noexcept {}
+    void End(PresenterCpuStage) noexcept {}
+    void RecordQueuePresentResult(bool) noexcept {}
+};
+}
+#endif
+
 namespace {
 std::atomic<u64> g_executor_live_present_count{0};
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+std::atomic<u64> g_executor_guest_flip_count{0};
+#endif
 }
 
 u64 ExecutorGetLivePresentCount() noexcept {
     return g_executor_live_present_count.load(std::memory_order_relaxed);
 }
 
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+u64 ExecutorGetGuestFlipCount() noexcept {
+    return g_executor_guest_flip_count.load(std::memory_order_relaxed);
+}
+
+void ExecutorNotifyGuestFlip() noexcept {
+    g_executor_guest_flip_count.fetch_add(1, std::memory_order_relaxed);
+}
+#endif
+
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 static void ExecutorLiveDirectPresentStats(bool present_ok, u32 src_width, u32 src_height,
                                            u32 dst_width, u32 dst_height, u32 target) {
+    // The live present counter and ADPF maintenance are runtime inputs.  The
+    // rate window below is diagnostic-only and must not add a clock read plus
+    // a contended mutex to every production present.
+    if (present_ok) {
+        g_executor_live_present_count.fetch_add(1, std::memory_order_relaxed);
+        Executor::AndroidPerformanceHint::MaintainSessionThreads();
+    }
+    if (VideoCore::IsExecutorLiveQuiet()) {
+        return;
+    }
+
     using Clock = std::chrono::steady_clock;
     static std::mutex stats_mutex;
     static auto start = Clock::now();
@@ -58,8 +385,6 @@ static void ExecutorLiveDirectPresentStats(bool present_ok, u32 src_width, u32 s
     ++total;
     if (present_ok) {
         ++ok;
-        g_executor_live_present_count.fetch_add(1, std::memory_order_relaxed);
-        Executor::AndroidPerformanceHint::ReportFramePresented();
     } else {
         ++fail;
     }
@@ -175,12 +500,26 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
     : window{window_}, liverpool{liverpool_},
       instance{window, Config::getGpuId(), Config::vkValidationEnabled(),
                Config::getVkCrashDiagnosticEnabled()},
-      draw_scheduler{instance}, present_scheduler{instance}, flip_scheduler{instance},
+      draw_scheduler{instance, GpuTimelineSchedulerKind::GuestDraw},
+      present_scheduler{instance, GpuTimelineSchedulerKind::Present},
+      flip_scheduler{instance, GpuTimelineSchedulerKind::RepeatFlip},
       swapchain{instance, window},
       rasterizer{std::make_unique<Rasterizer>(instance, draw_scheduler, liverpool)},
       texture_cache{rasterizer->GetTextureCache()} {
     const u32 num_images = swapchain.GetImageCount();
     const vk::Device device = instance.GetDevice();
+
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    // Android's fixed-size Surface is the presentation contract. Starting the
+    // frame pool at the desktop 1920x1080 default and then shrinking it from
+    // the first ImGui content-area measurement left an old-size image in the
+    // repeat/present ring. It showed up as an intermittent smaller, stale
+    // frame with an uncleared strip on the right and bottom. Keep every frame
+    // slot and every upscaler output at the swapchain extent from the first frame.
+    const vk::Extent2D initial_extent = swapchain.GetExtent();
+    expected_frame_width = initial_extent.width;
+    expected_frame_height = initial_extent.height;
+#endif
 
     present_frames.resize(num_images);
     for (u32 i = 0; i < num_images; i++) {
@@ -189,36 +528,64 @@ Presenter::Presenter(Frontend::WindowSDL& window_, AmdGpu::Liverpool* liverpool_
         auto fence = Check<"create present done fence">(
             device.createFence({.flags = vk::FenceCreateFlagBits::eSignaled}));
         frame.present_done = fence;
+        frame.in_free_queue = true;
         free_queue.push(&frame);
     }
 
     fsr_settings.enable = Config::getFsrEnabled();
+    fsr_settings.mode = Config::getUpscalerMode();
     fsr_settings.use_rcas = Config::getRcasEnabled();
     fsr_settings.rcas_attenuation = static_cast<float>(Config::getRcasAttenuation() / 1000.f);
+    fsr_settings.sharp_bilinear_strength =
+        static_cast<float>(Config::getSharpBilinearStrength() / 1000.f);
+    fsr_settings.bicubic_kernel = static_cast<u32>(Config::getBicubicKernel());
+    fsr_settings.sgsr1_edge_sharpness =
+        static_cast<float>(Config::getSgsr1EdgeSharpness() / 1000.f);
+    fsr_settings.nis_sharpness =
+        static_cast<float>(Config::getNisSharpness() / 1000.f);
 
-    fsr_pass.Create(device, instance.GetAllocator(), num_images);
-    pp_pass.Create(device, swapchain.GetSurfaceFormat().format);
+    if (instance.UseHostUiComposition()) {
+        fsr_pass.Create(instance, instance.GetAllocator(), num_images);
+        sgsr2_pass.Create(instance, instance.GetAllocator(), num_images);
+        arm_asr_pass.Create(instance, instance.GetAllocator(), num_images);
+        pp_pass.Create(instance, swapchain.GetSurfaceFormat().format, num_images);
+    }
 
-    ImGui::Layer::AddLayer(Common::Singleton<Core::Devtools::Layer>::Instance());
+    if (instance.UseHostUiComposition()) {
+        ImGui::Layer::AddLayer(Common::Singleton<Core::Devtools::Layer>::Instance());
+    }
 }
 
 Presenter::~Presenter() {
-    ImGui::Layer::RemoveLayer(Common::Singleton<Core::Devtools::Layer>::Instance());
+    if (instance.UseHostUiComposition()) {
+        ImGui::Layer::RemoveLayer(Common::Singleton<Core::Devtools::Layer>::Instance());
+    }
     draw_scheduler.Finish(Scheduler::ExecutorFinishReason::PresenterShutdown);
+    arm_asr_pass.Destroy();
     const vk::Device device = instance.GetDevice();
     for (auto& frame : present_frames) {
         vmaDestroyImage(instance.GetAllocator(), frame.image, frame.allocation);
         device.destroyImageView(frame.image_view);
         device.destroyFence(frame.present_done);
     }
-    ImGui::Core::Shutdown(device);
+    if (instance.UseHostUiComposition()) {
+        ImGui::Core::Shutdown(device);
+    }
 }
 
 VideoCore::Image& Presenter::RegisterVideoOutSurface(
     const Libraries::VideoOut::BufferAttributeGroup& attribute, VAddr cpu_address) {
     vo_buffers_addr.emplace_back(cpu_address);
     auto desc = VideoCore::TextureCache::ImageDesc{attribute, cpu_address};
-    const auto image_id = texture_cache.FindImage(desc);
+    // The proprietary A750 driver exposes a deterministic failure when the second display
+    // buffer is registered after an UNORM render-target alias already exists at the same guest
+    // address: compatible-format reuse loses the VideoOut identity and every second flip is
+    // presented from that alias. Keep the established route on other devices, while requiring
+    // the exact scanout descriptor for the affected capability profile. This changes neither
+    // submission order nor synchronization.
+    const bool exact_videoout_identity =
+        instance.GetCapabilityProfile().exact_proprietary_adreno750;
+    const auto image_id = texture_cache.FindImage(desc, exact_videoout_identity);
     auto& image = texture_cache.GetImage(image_id);
     image.usage.vo_surface = 1u;
     executor_videoout_width.store(image.info.size.width, std::memory_order_release);
@@ -257,21 +624,39 @@ void Presenter::MarkTerminal(vk::Result result, const char* where) noexcept {
 }
 
 bool Presenter::WaitForFence(vk::Fence fence, const char* where) noexcept {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     constexpr u64 WaitSlice = 250'000'000ULL;
-    constexpr u32 MaxWaits = 8;
-    for (u32 attempt = 0; attempt < MaxWaits; ++attempt) {
-        const vk::Result result = instance.GetDevice().waitForFences(fence, false, WaitSlice);
+    u32 timeout_slices = 0;
+    for (;;) {
+        const vk::Result result = ExecutorInjectPresentFenceTimeout()
+                                      ? vk::Result::eTimeout
+                                      : instance.GetDevice().waitForFences(fence, false, WaitSlice);
         if (result == vk::Result::eSuccess) {
             return true;
         }
-        if (result == vk::Result::eTimeout && attempt + 1 != MaxWaits) {
+        if (result == vk::Result::eTimeout) {
+            ++timeout_slices;
+            if (timeout_slices == 8 || (timeout_slices > 8 &&
+                                        (timeout_slices & (timeout_slices - 1)) == 0)) {
+                __android_log_print(
+                    ANDROID_LOG_ERROR, "LSX4Native",
+                    "[EXECUTOR_VK_FENCE_STALL] where=%s slices=%u elapsedMs=%llu "
+                    "action=keep-waiting",
+                    where, timeout_slices,
+                    static_cast<unsigned long long>(timeout_slices) * 250ULL);
+            }
+            // A timeout only means that the fence has not signalled yet. It is
+            // not a Vulkan device error and must not poison every scheduler via
+            // the process-wide MasterSemaphore terminal bit. In particular, a
+            // transient present stall used to make Liverpool reject the queued
+            // guest-invalidation drain, leaving stack-owned requests asleep
+            // forever. Keep ownership of the frame and wait until the fence is
+            // safe to recycle, or until a real Vulkan error is reported.
             continue;
         }
         MarkTerminal(result, where);
         return false;
     }
-    return false;
 #else
     const vk::Result result = instance.GetDevice().waitForFences(
         fence, false, std::numeric_limits<u64>::max());
@@ -285,6 +670,23 @@ bool Presenter::WaitForFence(vk::Fence fence, const char* where) noexcept {
     }
     return false;
 #endif
+}
+
+bool Presenter::WaitForFrameReady(Frame* frame, const char* where) noexcept {
+    if (frame->ready_semaphore || frame->ready_tick == 0) {
+        return true;
+    }
+    if (frame->ready_master == nullptr) {
+        LOG_ERROR(Render_Vulkan, "Legacy frame dependency has no master at {}", where);
+        MarkTerminal(vk::Result::eErrorUnknown, where);
+        return false;
+    }
+    frame->ready_master->Wait(frame->ready_tick);
+    if (frame->ready_master->IsDeviceLost()) {
+        MarkTerminal(vk::Result::eErrorDeviceLost, where);
+        return false;
+    }
+    return true;
 }
 
 bool Presenter::AcquireSwapchainImage(const char* where) {
@@ -314,6 +716,7 @@ bool Presenter::IsVideoOutSurface(const AmdGpu::ColorBuffer& color_buffer) const
 
 void Presenter::RecreateFrame(Frame* frame, u32 width, u32 height) {
     const vk::Device device = instance.GetDevice();
+    pp_pass.ReleaseFrame(frame->id);
     if (frame->imgui_texture) {
         ImGui::Vulkan::RemoveTexture(frame->imgui_texture);
     }
@@ -376,8 +779,96 @@ void Presenter::RecreateFrame(Frame* frame, u32 width, u32 height) {
     frame->width = width;
     frame->height = height;
 
-    frame->imgui_texture = ImGui::Vulkan::AddTexture(view, vk::ImageLayout::eShaderReadOnlyOptimal);
+    if (instance.UseHostUiComposition()) {
+        frame->imgui_texture =
+            ImGui::Vulkan::AddTexture(view, vk::ImageLayout::eShaderReadOnlyOptimal);
+    }
     frame->is_hdr = swapchain.GetHDR();
+}
+
+bool Presenter::HasReclaimableFrameLocked() const {
+    return !free_queue.empty() ||
+           (last_submit_frame != nullptr && last_submit_frame->repeat_readers == 0);
+}
+
+void Presenter::QueueFreeFrameLocked(Frame* frame) {
+    ASSERT_MSG(frame != nullptr, "Cannot recycle a null present frame");
+    ASSERT_MSG(frame != last_submit_frame,
+               "Present frame {} is both retained and free", frame->id);
+    ASSERT_MSG(frame->repeat_readers == 0,
+               "Present frame {} recycled with {} repeat readers", frame->id,
+               frame->repeat_readers);
+    ASSERT_MSG(!frame->recycle_after_repeat,
+               "Present frame {} queued while deferred recycle is active", frame->id);
+    ASSERT_MSG(!frame->in_free_queue,
+               "Present frame {} entered the free queue twice", frame->id);
+    frame->in_free_queue = true;
+    free_queue.push(frame);
+}
+
+void Presenter::RecycleFrame(Frame* frame) {
+    {
+        std::scoped_lock lock{free_mutex};
+        QueueFreeFrameLocked(frame);
+    }
+    free_cv.notify_one();
+}
+
+void Presenter::PublishLastFrame(Frame* frame) {
+    bool released_previous{};
+    {
+        std::scoped_lock lock{free_mutex};
+        ASSERT_MSG(frame != nullptr, "Cannot retain a null present frame");
+        ASSERT_MSG(frame != last_submit_frame,
+                   "Present frame {} was published twice", frame->id);
+        ASSERT_MSG(!frame->in_free_queue,
+                   "Present frame {} published while free", frame->id);
+        ASSERT_MSG(frame->repeat_readers == 0 && !frame->recycle_after_repeat,
+                   "Present frame {} published with stale repeat ownership", frame->id);
+
+        Frame* const previous = last_submit_frame;
+        last_submit_frame = frame;
+        if (previous != nullptr) {
+            ASSERT_MSG(!previous->in_free_queue,
+                       "Retained present frame {} was also free", previous->id);
+            if (previous->repeat_readers == 0) {
+                QueueFreeFrameLocked(previous);
+                released_previous = true;
+            } else {
+                ASSERT_MSG(!previous->recycle_after_repeat,
+                           "Present frame {} already awaits repeat release", previous->id);
+                previous->recycle_after_repeat = true;
+            }
+        }
+    }
+    if (released_previous) {
+        free_cv.notify_one();
+    }
+}
+
+void Presenter::ReleaseRepeatFrame(Frame* frame) {
+    bool frame_available{};
+    {
+        std::scoped_lock lock{free_mutex};
+        ASSERT_MSG(frame != nullptr, "Cannot release a null repeated frame");
+        ASSERT_MSG(frame->repeat_readers != 0,
+                   "Present frame {} repeat ownership underflow", frame->id);
+        --frame->repeat_readers;
+        if (frame->repeat_readers == 0) {
+            if (frame != last_submit_frame) {
+                ASSERT_MSG(frame->recycle_after_repeat,
+                           "Detached repeated frame {} has no recycle owner", frame->id);
+                frame->recycle_after_repeat = false;
+                QueueFreeFrameLocked(frame);
+            }
+            // Wake a producer even when this is still the retained frame: it may reclaim the
+            // frame under pool pressure after repeat readers reach zero.
+            frame_available = true;
+        }
+    }
+    if (frame_available) {
+        free_cv.notify_one();
+    }
 }
 
 Frame* Presenter::PrepareLastFrame() {
@@ -385,17 +876,28 @@ Frame* Presenter::PrepareLastFrame() {
         MarkDeviceLost(vk::Result::eErrorDeviceLost, "prepare_last_frame");
         return nullptr;
     }
-    if (last_submit_frame == nullptr) {
-        return nullptr;
+
+    Frame* frame{};
+    {
+        std::scoped_lock lock{free_mutex};
+        frame = last_submit_frame;
+        if (frame == nullptr) {
+            return nullptr;
+        }
+        ASSERT_MSG(!frame->in_free_queue && !frame->recycle_after_repeat,
+                   "Retained present frame {} has conflicting ownership", frame->id);
+        ++frame->repeat_readers;
     }
 
-    Frame* frame = last_submit_frame;
-
     if (!WaitForFence(frame->present_done, "prepare_last_frame_fence")) {
+        ReleaseRepeatFrame(frame);
         return nullptr;
     }
 
     auto& scheduler = flip_scheduler;
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    scheduler.SetGpuTimelineFrameEpoch(frame->gpu_timeline_epoch);
+#endif
     scheduler.EndRendering(Scheduler::EndRenderingReason::Presenter);
     const auto cmdbuf = scheduler.CommandBuffer();
 
@@ -423,11 +925,13 @@ Frame* Presenter::PrepareLastFrame() {
     });
 
     frame->ready_semaphore = scheduler.GetMasterSemaphore()->Handle();
+    frame->ready_master = scheduler.GetMasterSemaphore();
     frame->ready_tick = scheduler.CurrentTick();
     SubmitInfo info{};
     scheduler.Flush(info);
     if (scheduler.IsDeviceLost()) {
         MarkDeviceLost(vk::Result::eErrorDeviceLost, "prepare_last_frame_submit");
+        ReleaseRepeatFrame(frame);
         return nullptr;
     }
     return frame;
@@ -456,7 +960,7 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         MarkDeviceLost(vk::Result::eErrorDeviceLost, "prepare_frame");
         return nullptr;
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     const u64 mobile_gpu_now_ns = static_cast<u64>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch())
@@ -470,8 +974,16 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
 #endif
 
     auto desc = VideoCore::TextureCache::ImageDesc{attribute, cpu_address};
-    auto image_id = texture_cache.FindImage(desc);
-#ifdef __ANDROID__
+    const bool exact_videoout_identity =
+        instance.GetCapabilityProfile().exact_proprietary_adreno750;
+    auto image_id = texture_cache.FindImage(desc, exact_videoout_identity);
+    if (exact_videoout_identity) {
+        // An exact VideoOut image may have been recreated after overlap resolution or GC.
+        // Restore its role from the still-live registration instead of allowing it to be
+        // classified as a transient render-target alias on the next flip.
+        texture_cache.GetImage(image_id).usage.vo_surface = 1u;
+    }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     const auto registered_image_id = image_id;
     bool using_live_drawn_target = false;
     const auto live_target = texture_cache.ExecutorTakeLiveFullResolutionTarget(
@@ -481,7 +993,8 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         using_live_drawn_target = true;
     }
 #endif
-    auto& source_image = texture_cache.GetImage(image_id);
+    auto* source_image_ptr = &texture_cache.GetImage(image_id);
+    auto& source_image = *source_image_ptr;
     const bool source_view_descriptor_mismatch =
         source_image.info.pixel_format != desc.info.pixel_format ||
         source_image.info.type != desc.info.type ||
@@ -490,10 +1003,10 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         source_image.usage.render_target && !source_image.usage.vo_surface;
     bool use_canonical_source_view =
         source_view_descriptor_mismatch || source_is_distinct_rt_alias;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     use_canonical_source_view |= using_live_drawn_target;
 #endif
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     const auto& registered_image = texture_cache.GetImage(registered_image_id);
     static std::atomic<u32> frame_source_log_count{0};
     const u32 frame_source_log =
@@ -523,25 +1036,30 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     }
 #endif
     const u32 flags_before_refresh = static_cast<u32>(source_image.flags);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (!using_live_drawn_target) {
-        texture_cache.UpdateImage(image_id);
+        if (!texture_cache.UpdateImage(image_id)) {
+            return PrepareLastFrame();
+        }
     }
 #else
-    texture_cache.UpdateImage(image_id);
+    if (!texture_cache.UpdateImage(image_id)) {
+        return PrepareLastFrame();
+    }
+#endif
+    source_image_ptr = &texture_cache.GetImage(image_id);
+    auto& refreshed_source_image = *source_image_ptr;
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    const auto& refreshed_registered_image = texture_cache.GetImage(registered_image_id);
 #endif
 
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     static const bool trace_videoout_source =
         std::getenv("EXECUTOR_TRACE_VIDEOOUT_SOURCE") != nullptr ||
         std::getenv("EXECUTOR_TRACE_LIVE_WIDE") != nullptr;
-    static std::atomic<u64> videoout_sequence{0};
-    static std::atomic<bool> live_target_source_proved{false};
-    const u64 sequence = videoout_sequence.fetch_add(1, std::memory_order_relaxed);
-    const bool prove_first_live_target =
-        using_live_drawn_target &&
-        !live_target_source_proved.exchange(true, std::memory_order_relaxed);
     if (trace_videoout_source) {
+        static std::atomic<u64> videoout_sequence{0};
+        const u64 sequence = videoout_sequence.fetch_add(1, std::memory_order_relaxed);
         __android_log_print(
             ANDROID_LOG_INFO, "LSX4Native",
             "[EXECUTOR_VIDEOOUT_FRAME_SOURCE] seq=%llu image=%u registered=%u "
@@ -549,16 +1067,16 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
             "usageVo=%u usageRt=%u canonicalView=%u rtAlias=%u",
             static_cast<unsigned long long>(sequence), image_id.index,
             registered_image_id.index,
-            static_cast<unsigned long long>(source_image.info.guest_address),
-            static_cast<unsigned long long>(registered_image.info.guest_address),
-            flags_before_refresh, static_cast<u32>(source_image.flags),
-            source_image.usage.vo_surface, source_image.usage.render_target,
+            static_cast<unsigned long long>(refreshed_source_image.info.guest_address),
+            static_cast<unsigned long long>(refreshed_registered_image.info.guest_address),
+            flags_before_refresh, static_cast<u32>(refreshed_source_image.flags),
+            refreshed_source_image.usage.vo_surface,
+            refreshed_source_image.usage.render_target,
             use_canonical_source_view ? 1u : 0u,
             source_is_distinct_rt_alias ? 1u : 0u);
-    }
-    if (prove_first_live_target ||
-        (trace_videoout_source && (sequence < 12 || (sequence % 60) < 3))) {
-        texture_cache.ExecutorTraceVideoOutSource(image_id, sequence, flags_before_refresh);
+        if (sequence < 12 || (sequence % 60) < 3) {
+            texture_cache.ExecutorTraceVideoOutSource(image_id, sequence, flags_before_refresh);
+        }
     }
 #endif
 
@@ -566,7 +1084,20 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     if (frame == nullptr) {
         return nullptr;
     }
-
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    static const bool presenter_journal =
+        instance.GetCapabilityProfile().exact_proprietary_adreno750 &&
+        ExecutorVkJournalRequested();
+    const auto journal_prepare = [&](const ExecutorVkJournalPresenterStage stage,
+                                     const vk::Extent2D source,
+                                     const u32 flags = 0) {
+        if (presenter_journal) {
+            ExecutorVkJournalPresenter(
+                &draw_scheduler, draw_scheduler.CurrentTick(), stage, frame->id,
+                source.width, source.height, frame->width, frame->height, flags);
+        }
+    };
+#endif
     const auto frame_subresources = vk::ImageSubresourceRange{
         .aspectMask = vk::ImageAspectFlagBits::eColor,
         .baseMipLevel = 0,
@@ -575,19 +1106,31 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         .layerCount = VK_REMAINING_ARRAY_LAYERS,
     };
 
+    const bool direct_mobile_composition = !instance.UseHostUiComposition();
     const auto pre_barrier = vk::ImageMemoryBarrier2{
-        .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-        .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentRead,
-        .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
-        .dstAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
+        .srcStageMask = direct_mobile_composition ? vk::PipelineStageFlagBits2::eTopOfPipe
+                                                  : vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+        .srcAccessMask = direct_mobile_composition ? vk::AccessFlags2{}
+                                                   : vk::AccessFlagBits2::eColorAttachmentRead,
+        .dstStageMask = direct_mobile_composition ? vk::PipelineStageFlagBits2::eTransfer
+                                                  : vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+        .dstAccessMask = direct_mobile_composition ? vk::AccessFlagBits2::eTransferWrite
+                                                   : vk::AccessFlagBits2::eColorAttachmentWrite,
         .oldLayout = vk::ImageLayout::eUndefined,
-        .newLayout = vk::ImageLayout::eColorAttachmentOptimal,
+        .newLayout = direct_mobile_composition ? vk::ImageLayout::eTransferDstOptimal
+                                               : vk::ImageLayout::eColorAttachmentOptimal,
         .image = frame->image,
         .subresourceRange{frame_subresources},
     };
 
     draw_scheduler.EndRendering(Scheduler::EndRenderingReason::Presenter);
-    const auto cmdbuf = draw_scheduler.CommandBuffer();
+    auto cmdbuf = draw_scheduler.CommandBuffer();
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    journal_prepare(ExecutorVkJournalPresenterStage::PrepareSourceBegin,
+                    {refreshed_source_image.info.size.width,
+                     refreshed_source_image.info.size.height},
+                    direct_mobile_composition ? 1u : 0u);
+#endif
     cmdbuf.pipelineBarrier2(vk::DependencyInfo{
         .imageMemoryBarrierCount = 1,
         .pImageMemoryBarriers = &pre_barrier,
@@ -595,13 +1138,13 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
 
     VideoCore::ImageViewInfo view_info{};
     if (use_canonical_source_view) {
-        view_info.type = source_image.info.type;
+        view_info.type = refreshed_source_image.info.type;
         const vk::Format scanout_format = GetFrameViewFormat(attribute.attrib.pixel_format);
-        view_info.format = VideoCore::IsVulkanFormatCompatible(source_image.info.pixel_format,
+        view_info.format = VideoCore::IsVulkanFormatCompatible(refreshed_source_image.info.pixel_format,
                                                                 scanout_format)
             ? scanout_format
-            : source_image.info.pixel_format;
-        view_info.range.extent = source_image.info.resources;
+            : refreshed_source_image.info.pixel_format;
+        view_info.range.extent = refreshed_source_image.info.resources;
     } else {
         view_info.format = GetFrameViewFormat(attribute.attrib.pixel_format);
     }
@@ -609,10 +1152,14 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
 
     auto& image = texture_cache.GetImage(image_id);
     auto image_view = *image.FindView(view_info).image_view;
-    image.Transit(vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderRead, {});
+    image.Transit(direct_mobile_composition ? vk::ImageLayout::eTransferSrcOptimal
+                                            : vk::ImageLayout::eShaderReadOnlyOptimal,
+                  direct_mobile_composition ? vk::AccessFlagBits2::eTransferRead
+                                            : vk::AccessFlagBits2::eShaderRead,
+                  {}, cmdbuf);
 
     vk::Extent2D image_size = {image.info.size.width, image.info.size.height};
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     // The configured 960x544 mobile baseline is already the final internal
     // resolution. Do not let adaptive DRS halve the complete VideoOut image
     // (including UI and font glyphs) a second time.
@@ -626,7 +1173,7 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     // once by a nearest blit before the real upscaler sees it.
     vk::ImageView physical_drs_view{};
     vk::Extent2D physical_drs_extent{};
-    const bool using_physical_drs_source =
+    const bool using_physical_drs_source = !direct_mobile_composition &&
         rasterizer->ExecutorAcquirePhysicalDrsPresentationSource(
             image_id, physical_drs_view, physical_drs_extent);
     if (using_physical_drs_source) {
@@ -642,23 +1189,185 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
     }
 #endif
     expected_ratio = static_cast<float>(image_size.width) / static_cast<float>(image_size.height);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    journal_prepare(ExecutorVkJournalPresenterStage::PrepareSourceReady, image_size,
+                    using_physical_drs_source ? 2u : 0u);
+#endif
 
-    auto effective_fsr_settings = fsr_settings;
-    effective_fsr_settings.enable =
-        effective_fsr_settings.enable ||
-        VideoCore::MobileGpuWantsFsr(image_size.width, image_size.height,
-                                     frame->width, frame->height);
-    image_view = fsr_pass.Render(draw_scheduler, cmdbuf, image_view, image_size,
-                                 {frame->width, frame->height}, effective_fsr_settings,
-                                 frame->is_hdr);
-    pp_pass.Render(draw_scheduler, cmdbuf, image_view, image_size, *frame, pp_settings);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    // Diagnostic only: isolate guest/source transitions from the unjournaled
+    // FSR/post-process work. Keep the source transition in the first submit,
+    // then reacquire a fresh recording command buffer for composition.
+    u64 a750_present_source_tick{};
+    const bool split_a750_present_source =
+        !direct_mobile_composition &&
+        instance.GetCapabilityProfile().diagnostic_a750_present_source_submit_split;
+    if (split_a750_present_source) {
+        a750_present_source_tick = draw_scheduler.CurrentTick();
+        SubmitInfo source_info{};
+        draw_scheduler.Flush(source_info);
+        if (draw_scheduler.IsDeviceLost()) {
+            MarkDeviceLost(vk::Result::eErrorDeviceLost,
+                           "prepare_frame_source_split");
+            return nullptr;
+        }
+        cmdbuf = draw_scheduler.CommandBuffer();
+    }
+#endif
+
+    if (direct_mobile_composition) {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        DebugState.is_using_fsr = false;
+        VideoCore::RecordMobileGpuFsrDecision(false, false, image_size.width,
+                                              image_size.height, frame->width,
+                                              frame->height);
+        VideoCore::RecordMobileGpuUpscalerDecision(
+            static_cast<u32>(fsr_settings.mode),
+            static_cast<u32>(Config::UpscalerMode::Off), false, 0, false);
+        journal_prepare(ExecutorVkJournalPresenterStage::PrepareDirectBlitBegin,
+                        image_size);
+#endif
+        const auto blit = MakeImageBlitStretch(static_cast<s32>(image_size.width),
+                                               static_cast<s32>(image_size.height),
+                                               static_cast<s32>(frame->width),
+                                               static_cast<s32>(frame->height));
+        cmdbuf.blitImage(image.GetImage(), vk::ImageLayout::eTransferSrcOptimal, frame->image,
+                         vk::ImageLayout::eTransferDstOptimal, blit, vk::Filter::eLinear);
+        const vk::ImageMemoryBarrier2 post_barrier{
+            .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+            .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eBottomOfPipe,
+            .dstAccessMask = {},
+            .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+            .newLayout = vk::ImageLayout::eGeneral,
+            .image = frame->image,
+            .subresourceRange = frame_subresources,
+        };
+        cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &post_barrier,
+        });
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        journal_prepare(ExecutorVkJournalPresenterStage::PrepareDirectBlitEnd,
+                        image_size);
+#endif
+    } else {
+        const Config::UpscalerMode requested_upscaler = fsr_settings.mode;
+        u32 upscaler_fallback_reason = 0;
+        bool temporal_native_inputs = false;
+        auto effective_fsr_settings = fsr_settings;
+        effective_fsr_settings.enable =
+            VideoCore::IsManagedMobileFsrEnabled() &&
+            (effective_fsr_settings.enable ||
+             VideoCore::MobileGpuWantsFsr(image_size.width, image_size.height,
+                                          frame->width, frame->height));
+        effective_fsr_settings.use_rcas =
+            effective_fsr_settings.enable && effective_fsr_settings.use_rcas &&
+            VideoCore::IsManagedMobileRcasEnabled();
+        if (!effective_fsr_settings.enable) {
+            effective_fsr_settings.mode = Config::UpscalerMode::Off;
+        } else if (effective_fsr_settings.mode == Config::UpscalerMode::Auto) {
+            effective_fsr_settings.mode =
+                instance.GetCapabilityProfile().preferred_spatial_upscaler ==
+                        PreferredSpatialUpscaler::Sgsr1
+                    ? Config::UpscalerMode::Sgsr1
+                    : Config::UpscalerMode::Fsr1;
+        }
+        // SGSR1 is defined for display-referred LDR input. Preserve the proven
+        // HDR EASU path until a matching SGSR HDR transfer is available.
+        if (frame->is_hdr && effective_fsr_settings.mode == Config::UpscalerMode::Sgsr1) {
+            effective_fsr_settings.mode = Config::UpscalerMode::Fsr1;
+            upscaler_fallback_reason = 4;
+        }
+        effective_fsr_settings.use_rcas =
+            effective_fsr_settings.mode == Config::UpscalerMode::Fsr1 &&
+            effective_fsr_settings.use_rcas;
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        journal_prepare(ExecutorVkJournalPresenterStage::PrepareFsrBegin, image_size,
+                        effective_fsr_settings.enable ? 1u : 0u);
+#endif
+        const bool genuine_upscale = effective_fsr_settings.enable &&
+            image_size.width < frame->width && image_size.height < frame->height;
+        if (!genuine_upscale) {
+            effective_fsr_settings.mode = Config::UpscalerMode::Off;
+        }
+        if (effective_fsr_settings.mode == Config::UpscalerMode::Sgsr2) {
+            image_view = sgsr2_pass.Render(
+                draw_scheduler, cmdbuf, image_view, image_size,
+                {frame->width, frame->height},
+                HostPasses::Sgsr2Pass::TemporalInputs{},
+                std::clamp(1.0f - Config::getSgsr2TemporalStability() / 1000.0f,
+                           0.05f, 1.0f));
+            temporal_native_inputs = sgsr2_pass.HasNativeTemporalInputs();
+        } else if (effective_fsr_settings.mode == Config::UpscalerMode::ArmAsr &&
+                   arm_asr_pass.IsSupported()) {
+            const auto temporal = sgsr2_pass.PrepareForExternalTemporal(
+                draw_scheduler, cmdbuf, image_view, image_size,
+                {frame->width, frame->height},
+                HostPasses::Sgsr2Pass::TemporalInputs{});
+            const vk::ImageView arm_output = arm_asr_pass.Render(
+                draw_scheduler, cmdbuf, image_size,
+                {frame->width, frame->height}, temporal, 0.f, 0.f,
+                frame->is_hdr, Config::getArmAsrSharpening(),
+                Config::getArmAsrSharpness() / 1000.0f);
+            if (arm_output) {
+                image_view = arm_output;
+                temporal_native_inputs = temporal.native;
+            } else {
+                effective_fsr_settings.mode = Config::UpscalerMode::Fsr1;
+                upscaler_fallback_reason = 3;
+                image_view = fsr_pass.Render(
+                    draw_scheduler, cmdbuf, image_view, image_size,
+                    {frame->width, frame->height}, effective_fsr_settings,
+                    frame->is_hdr);
+            }
+        } else {
+            if (effective_fsr_settings.mode == Config::UpscalerMode::ArmAsr) {
+                effective_fsr_settings.mode = Config::UpscalerMode::Fsr1;
+                upscaler_fallback_reason = 1;
+            }
+            image_view = fsr_pass.Render(draw_scheduler, cmdbuf, image_view, image_size,
+                                         {frame->width, frame->height},
+                                         effective_fsr_settings, frame->is_hdr);
+            if (fsr_pass.LastFallbackReason() != 0) {
+                upscaler_fallback_reason = fsr_pass.LastFallbackReason();
+                effective_fsr_settings.mode = fsr_pass.LastEffectiveMode();
+            }
+        }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        VideoCore::RecordMobileGpuUpscalerDecision(
+            static_cast<u32>(requested_upscaler),
+            static_cast<u32>(effective_fsr_settings.mode), genuine_upscale,
+            upscaler_fallback_reason, temporal_native_inputs);
+        journal_prepare(ExecutorVkJournalPresenterStage::PrepareFsrEnd, image_size,
+                        effective_fsr_settings.enable ? 1u : 0u);
+        journal_prepare(ExecutorVkJournalPresenterStage::PreparePostProcessBegin,
+                        image_size, frame->is_hdr ? 1u : 0u);
+#endif
+        pp_pass.Render(draw_scheduler, cmdbuf, image_view, image_size, *frame, pp_settings);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        journal_prepare(ExecutorVkJournalPresenterStage::PreparePostProcessEnd,
+                        image_size, frame->is_hdr ? 1u : 0u);
+#endif
+    }
 
     DebugState.game_resolution = {image_size.width, image_size.height};
     DebugState.output_resolution = {frame->width, frame->height};
 
     frame->ready_semaphore = draw_scheduler.GetMasterSemaphore()->Handle();
+    frame->ready_master = draw_scheduler.GetMasterSemaphore();
     frame->ready_tick = draw_scheduler.CurrentTick();
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    journal_prepare(ExecutorVkJournalPresenterStage::PrepareSubmit, image_size);
+#endif
     SubmitInfo info{};
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    if (a750_present_source_tick != 0) {
+        info.AddWait(draw_scheduler.GetMasterSemaphore()->Handle(),
+                     a750_present_source_tick,
+                     vk::PipelineStageFlagBits::eAllCommands);
+    }
+#endif
     draw_scheduler.Flush(info);
     if (draw_scheduler.IsDeviceLost()) {
         MarkDeviceLost(vk::Result::eErrorDeviceLost, "prepare_frame_submit");
@@ -683,6 +1392,49 @@ Frame* Presenter::PrepareBlankFrame(bool present_thread) {
         .levelCount = 1,
         .layerCount = 1,
     };
+    if (!instance.UseHostUiComposition()) {
+        const auto pre_barrier = vk::ImageMemoryBarrier2{
+            .srcStageMask = vk::PipelineStageFlagBits2::eTopOfPipe,
+            .srcAccessMask = {},
+            .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+            .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
+            .oldLayout = vk::ImageLayout::eUndefined,
+            .newLayout = vk::ImageLayout::eTransferDstOptimal,
+            .image = frame->image,
+            .subresourceRange = simple_subresource,
+        };
+        const auto post_barrier = vk::ImageMemoryBarrier2{
+            .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+            .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+            .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+            .dstAccessMask = vk::AccessFlagBits2::eMemoryRead,
+            .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+            .newLayout = vk::ImageLayout::eGeneral,
+            .image = frame->image,
+            .subresourceRange = simple_subresource,
+        };
+        cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &pre_barrier,
+        });
+        cmdbuf.clearColorImage(frame->image, vk::ImageLayout::eTransferDstOptimal,
+                               vk::ClearColorValue{}, simple_subresource);
+        cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &post_barrier,
+        });
+
+        frame->ready_semaphore = scheduler.GetMasterSemaphore()->Handle();
+        frame->ready_master = scheduler.GetMasterSemaphore();
+        frame->ready_tick = scheduler.CurrentTick();
+        SubmitInfo info{};
+        scheduler.Flush(info);
+        if (scheduler.IsDeviceLost()) {
+            MarkDeviceLost(vk::Result::eErrorDeviceLost, "prepare_blank_frame_submit");
+            return nullptr;
+        }
+        return frame;
+    }
     const auto pre_barrier = vk::ImageMemoryBarrier2{
         .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
         .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentRead,
@@ -721,20 +1473,77 @@ Frame* Presenter::PrepareBlankFrame(bool present_thread) {
         .pColorAttachments = &attachment,
     };
 
-    cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+    PipelineBarrier(scheduler, cmdbuf, vk::DependencyInfo{
         .imageMemoryBarrierCount = 1,
         .pImageMemoryBarriers = &pre_barrier,
     });
 
-    cmdbuf.beginRendering(rendering_info);
-    cmdbuf.endRendering();
+    if (instance.IsDynamicRenderingSupported()) {
+        cmdbuf.beginRendering(rendering_info);
+        cmdbuf.endRendering();
+    } else {
+        const vk::AttachmentDescription color_attachment{
+            .format = swapchain.GetSurfaceFormat().format,
+            .samples = vk::SampleCountFlagBits::e1,
+            .loadOp = vk::AttachmentLoadOp::eClear,
+            .storeOp = vk::AttachmentStoreOp::eStore,
+            .stencilLoadOp = vk::AttachmentLoadOp::eDontCare,
+            .stencilStoreOp = vk::AttachmentStoreOp::eDontCare,
+            .initialLayout = vk::ImageLayout::eColorAttachmentOptimal,
+            .finalLayout = vk::ImageLayout::eColorAttachmentOptimal,
+        };
+        const vk::AttachmentReference color_reference{
+            .attachment = 0,
+            .layout = vk::ImageLayout::eColorAttachmentOptimal,
+        };
+        const vk::SubpassDescription subpass{
+            .pipelineBindPoint = vk::PipelineBindPoint::eGraphics,
+            .colorAttachmentCount = 1,
+            .pColorAttachments = &color_reference,
+        };
+        const vk::Device device = instance.GetDevice();
+        const auto render_pass =
+            Check<"create blank frame legacy render pass">(device.createRenderPass({
+                .attachmentCount = 1,
+                .pAttachments = &color_attachment,
+                .subpassCount = 1,
+                .pSubpasses = &subpass,
+            }));
+        const auto framebuffer =
+            Check<"create blank frame legacy framebuffer">(device.createFramebuffer({
+                .renderPass = render_pass,
+                .attachmentCount = 1,
+                .pAttachments = &frame->image_view,
+                .width = frame->width,
+                .height = frame->height,
+                .layers = 1,
+            }));
+        const vk::ClearValue clear_value{
+            .color = vk::ClearColorValue{std::array<float, 4>{0.0f, 0.0f, 0.0f, 0.0f}},
+        };
+        cmdbuf.beginRenderPass(
+            vk::RenderPassBeginInfo{
+                .renderPass = render_pass,
+                .framebuffer = framebuffer,
+                .renderArea = {.extent = {frame->width, frame->height}},
+                .clearValueCount = 1,
+                .pClearValues = &clear_value,
+            },
+            vk::SubpassContents::eInline);
+        cmdbuf.endRenderPass();
+        scheduler.DeferOperation([device, framebuffer, render_pass] {
+            device.destroyFramebuffer(framebuffer);
+            device.destroyRenderPass(render_pass);
+        });
+    }
 
-    cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+    PipelineBarrier(scheduler, cmdbuf, vk::DependencyInfo{
         .imageMemoryBarrierCount = 1,
         .pImageMemoryBarriers = &post_barrier,
     });
 
     frame->ready_semaphore = scheduler.GetMasterSemaphore()->Handle();
+    frame->ready_master = scheduler.GetMasterSemaphore();
     frame->ready_tick = scheduler.CurrentTick();
     SubmitInfo info{};
     scheduler.Flush(info);
@@ -746,7 +1555,7 @@ Frame* Presenter::PrepareBlankFrame(bool present_thread) {
 }
 
 bool Presenter::ExecutorPresentReplayRT() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (IsDeviceLost()) {
         MarkDeviceLost(vk::Result::eErrorDeviceLost, "replay_present");
         return false;
@@ -852,7 +1661,12 @@ bool Presenter::ExecutorPresentReplayRT() {
         }
 
         std::scoped_lock submit_lock{Scheduler::submit_mutex};
+        u64 queue_present_begin_ns{};
+        const u64 queue_present_sequence =
+            ExecutorVkGpuTimelineQueuePresentBegin(queue_present_begin_ns);
         const bool present_ok = swapchain.Present();
+        ExecutorVkGpuTimelineQueuePresentEnd(queue_present_sequence,
+                                             queue_present_begin_ns, present_ok);
         if (swapchain.IsTerminal()) {
             MarkTerminal(swapchain.TerminalResult(), "direct_queue_present");
         } else if (!present_ok) {
@@ -918,6 +1732,7 @@ bool Presenter::ExecutorPresentReplayRT() {
     pp_pass.Render(draw_scheduler, cmdbuf, image_view, image_size, *frame, pp_settings);
 
     frame->ready_semaphore = draw_scheduler.GetMasterSemaphore()->Handle();
+    frame->ready_master = draw_scheduler.GetMasterSemaphore();
     frame->ready_tick = draw_scheduler.CurrentTick();
     SubmitInfo info{};
     draw_scheduler.Flush(info);
@@ -941,20 +1756,59 @@ void Presenter::ExecutorRecyclePreparedFrame(Frame* frame) {
     if (!frame) {
         return;
     }
-    draw_scheduler.GetMasterSemaphore()->Wait(frame->ready_tick);
-    if (draw_scheduler.IsDeviceLost()) {
-        MarkDeviceLost(vk::Result::eErrorDeviceLost, "recycle_frame_wait");
+    if (!WaitForFrameReady(frame, "recycle_frame_wait")) {
         return;
     }
-    std::scoped_lock fl{free_mutex};
-    free_queue.push(frame);
-    free_cv.notify_one();
+    RecycleFrame(frame);
 }
 
 void Presenter::Present(Frame* frame, bool is_reusing_frame) {
     if (frame == nullptr) {
         return;
     }
+    SCOPE_EXIT {
+        if (is_reusing_frame) {
+            ReleaseRepeatFrame(frame);
+        }
+    };
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    present_scheduler.SetGpuTimelineFrameEpoch(frame->gpu_timeline_epoch);
+    const bool present_probes_enabled = ExecutorAndroidRendererProbesEnabled();
+    // The presentation path was only ever estimated from a resolution delta.
+    // Time it directly so the plan works off a measured number.
+    struct PresentProbe {
+        bool enabled;
+        std::chrono::steady_clock::time_point t0{};
+        explicit PresentProbe(const bool enabled_) : enabled(enabled_) {
+            if (enabled) {
+                t0 = std::chrono::steady_clock::now();
+            }
+        }
+        ~PresentProbe() {
+            if (!enabled) {
+                return;
+            }
+            static std::atomic<std::uint64_t> total_ns{0}, imgui_ns{0}, calls{0};
+            const auto dt = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now() - t0).count();
+            const auto n = calls.fetch_add(1, std::memory_order_relaxed) + 1;
+            const auto sum = total_ns.fetch_add(dt, std::memory_order_relaxed) + dt;
+            const auto ig = imgui_ns.load(std::memory_order_relaxed)
+                          + g_present_imgui_ns.exchange(0, std::memory_order_relaxed);
+            imgui_ns.store(ig, std::memory_order_relaxed);
+            if ((n % 120) == 0) {
+                if (FILE* out = std::fopen(
+                        "/data/data/app.lsx4.android/files/runtime/present-probe.txt", "w")) {
+                    std::fprintf(out, "frames=%llu avg_ms=%.3f imgui_avg_ms=%.3f\n",
+                                 (unsigned long long)n, double(sum) / n / 1e6,
+                                 double(ig) / n / 1e6);
+                    std::fclose(out);
+                }
+            }
+        }
+    } present_probe{present_probes_enabled};
+#endif
+    PresenterCpuStageProfile present_stage_profile{ExecutorPresentStageProfileEnabled()};
     if (IsDeviceLost()) {
         MarkDeviceLost(vk::Result::eErrorDeviceLost, "present");
         return;
@@ -970,10 +1824,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame) {
 
     const auto free_frame = [&] {
         if (!is_reusing_frame) {
-            last_submit_frame = frame;
-            std::scoped_lock fl{free_mutex};
-            free_queue.push(frame);
-            free_cv.notify_one();
+            PublishLastFrame(frame);
         }
     };
 
@@ -981,12 +1832,16 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame) {
         swapchain.Recreate(window.GetWidth(), window.GetHeight());
     }
 
-    if (!AcquireSwapchainImage("videoout_acquire")) {
+    present_stage_profile.Begin(PresenterCpuStage::Acquire);
+    const bool acquired_swapchain_image = AcquireSwapchainImage("videoout_acquire");
+    present_stage_profile.End(PresenterCpuStage::Acquire);
+    if (!acquired_swapchain_image) {
         LOG_WARNING(Render_Vulkan, "Skipping frame!");
         free_frame();
         return;
     }
 
+    present_stage_profile.Begin(PresenterCpuStage::CommandStart);
     const auto reset_result = instance.GetDevice().resetFences(frame->present_done);
     if (reset_result != vk::Result::eSuccess) [[unlikely]] {
         if (reset_result == vk::Result::eErrorDeviceLost) {
@@ -999,13 +1854,353 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame) {
         return;
     }
 
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    if (ExecutorPresenterSwapchainGradientEnabled() &&
+        instance.IsDynamicRenderingSupported()) {
+        present_stage_profile.SetRoute(PresenterCpuRoute::Gradient);
+        auto& scheduler = present_scheduler;
+        scheduler.EndRendering(Scheduler::EndRenderingReason::Presenter);
+
+        const vk::Image swapchain_image = swapchain.Image();
+        const vk::ImageView swapchain_image_view = swapchain.ImageView();
+        const vk::Extent2D extent = swapchain.GetExtent();
+        constexpr vk::ImageSubresourceRange subresource{
+            .aspectMask = vk::ImageAspectFlagBits::eColor,
+            .levelCount = 1,
+            .layerCount = 1,
+        };
+        const vk::ImageMemoryBarrier pre_barrier{
+            .srcAccessMask = vk::AccessFlagBits::eNone,
+            .dstAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
+            .oldLayout = vk::ImageLayout::eUndefined,
+            .newLayout = vk::ImageLayout::eColorAttachmentOptimal,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = swapchain_image,
+            .subresourceRange = subresource,
+        };
+        const vk::ImageMemoryBarrier post_barrier{
+            .srcAccessMask = vk::AccessFlagBits::eColorAttachmentWrite,
+            .dstAccessMask = vk::AccessFlagBits::eNone,
+            .oldLayout = vk::ImageLayout::eColorAttachmentOptimal,
+            .newLayout = vk::ImageLayout::ePresentSrcKHR,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = swapchain_image,
+            .subresourceRange = subresource,
+        };
+
+        const vk::RenderingAttachmentInfo color_attachment{
+            .imageView = swapchain_image_view,
+            .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
+            .loadOp = vk::AttachmentLoadOp::eDontCare,
+            .storeOp = vk::AttachmentStoreOp::eStore,
+        };
+        const vk::RenderingInfo rendering_info{
+            .renderArea = {.extent = extent},
+            .layerCount = 1,
+            .colorAttachmentCount = 1,
+            .pColorAttachments = &color_attachment,
+        };
+
+        const vk::CommandBuffer cmdbuf = scheduler.CommandBuffer();
+        present_stage_profile.End(PresenterCpuStage::CommandStart);
+        present_stage_profile.Begin(PresenterCpuStage::Record);
+        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTopOfPipe,
+                               vk::PipelineStageFlagBits::eColorAttachmentOutput,
+                               vk::DependencyFlagBits::eByRegion, {}, {}, pre_barrier);
+        cmdbuf.beginRendering(rendering_info);
+
+        // Prime strip count avoids accidentally aligning this diagnostic with
+        // Adreno's tile periods.  Exercise both axes in one frame: the left
+        // half varies along Y and the right half varies along X.  A swapped or
+        // incorrectly offset UBWC data/meta layout therefore cannot hide
+        // behind identical scanlines or columns.
+        constexpr u32 NumGradientStrips = 127;
+        const u32 split_x = extent.width / 2;
+        const u32 right_width = extent.width - split_x;
+        for (u32 index = 0; index < NumGradientStrips; ++index) {
+            const u32 y0 = static_cast<u32>(
+                (static_cast<u64>(index) * extent.height) / NumGradientStrips);
+            const u32 y1 = static_cast<u32>(
+                (static_cast<u64>(index + 1) * extent.height) / NumGradientStrips);
+            const u32 x0 = split_x + static_cast<u32>(
+                                           (static_cast<u64>(index) * right_width) /
+                                           NumGradientStrips);
+            const u32 x1 = split_x + static_cast<u32>(
+                                           (static_cast<u64>(index + 1) * right_width) /
+                                           NumGradientStrips);
+            if (y0 == y1 || x0 == x1 || split_x == 0 || right_width == 0) {
+                continue;
+            }
+            const float value = static_cast<float>(index) /
+                                static_cast<float>(NumGradientStrips - 1);
+            const std::array clear_attachments{
+                vk::ClearAttachment{
+                    .aspectMask = vk::ImageAspectFlagBits::eColor,
+                    .colorAttachment = 0,
+                    .clearValue = vk::ClearValue{
+                        .color = vk::ClearColorValue{
+                            std::array<float, 4>{value, value, value, 1.0f}},
+                    },
+                },
+            };
+            const std::array clear_rects{
+                vk::ClearRect{
+                    .rect = {{0, static_cast<s32>(y0)}, {split_x, y1 - y0}},
+                    .baseArrayLayer = 0,
+                    .layerCount = 1,
+                },
+                vk::ClearRect{
+                    .rect = {{static_cast<s32>(x0), 0}, {x1 - x0, extent.height}},
+                    .baseArrayLayer = 0,
+                    .layerCount = 1,
+                },
+            };
+            cmdbuf.clearAttachments(clear_attachments, clear_rects);
+        }
+
+        cmdbuf.endRendering();
+        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput,
+                               vk::PipelineStageFlagBits::eBottomOfPipe,
+                               vk::DependencyFlagBits::eByRegion, {}, {}, post_barrier);
+
+        present_stage_profile.End(PresenterCpuStage::Record);
+        present_stage_profile.Begin(PresenterCpuStage::Flush);
+        SubmitInfo info{};
+        info.AddWait(swapchain.GetImageAcquiredSemaphore(), 1,
+                     vk::PipelineStageFlagBits::eColorAttachmentOutput);
+        // The diagnostic never reads frame->image, but the frame cannot be retained/recycled
+        // until its producer has finished writing it.
+        if (!WaitForFrameReady(frame, "present_gradient_frame_ready")) {
+            free_frame();
+            return;
+        }
+        if (frame->ready_semaphore) {
+            info.AddWait(frame->ready_semaphore, frame->ready_tick,
+                         vk::PipelineStageFlagBits::eAllCommands);
+        }
+        info.AddSignal(swapchain.GetPresentReadySemaphore());
+        info.AddSignal(frame->present_done);
+        scheduler.Flush(info);
+        present_stage_profile.End(PresenterCpuStage::Flush);
+        if (scheduler.IsDeviceLost()) {
+            MarkDeviceLost(vk::Result::eErrorDeviceLost, "present_gradient_submit");
+            free_frame();
+            return;
+        }
+
+        bool present_ok{};
+        {
+            std::scoped_lock submit_lock{Scheduler::submit_mutex};
+            u64 queue_present_begin_ns{};
+            const u64 queue_present_sequence =
+                ExecutorVkGpuTimelineQueuePresentBegin(queue_present_begin_ns);
+            present_stage_profile.Begin(PresenterCpuStage::QueuePresent);
+            const auto overlap_present_v2 =
+                VideoCore::InvalidationOverlapTrace::BeginPresentV2(
+                    frame->gpu_timeline_epoch,
+                    frame->overlap_trace_frame_token);
+            present_ok = swapchain.Present();
+            VideoCore::InvalidationOverlapTrace::EndPresentV2(
+                overlap_present_v2, present_ok);
+            present_stage_profile.End(PresenterCpuStage::QueuePresent);
+            present_stage_profile.RecordQueuePresentResult(present_ok);
+            ExecutorVkGpuTimelineQueuePresentEnd(queue_present_sequence,
+                                                 queue_present_begin_ns, present_ok);
+            if (!present_ok && !swapchain.IsTerminal()) {
+                swapchain.Recreate(window.GetWidth(), window.GetHeight());
+            }
+        }
+        if (!present_ok) {
+            if (swapchain.IsTerminal()) {
+                MarkTerminal(swapchain.TerminalResult(), "present_gradient_queue_present");
+            }
+        } else {
+            g_executor_live_present_count.fetch_add(1, std::memory_order_relaxed);
+            Executor::AndroidPerformanceHint::MaintainSessionThreads();
+        }
+
+        static bool logged{};
+        if (!logged) {
+            logged = true;
+            __android_log_print(
+                ANDROID_LOG_INFO, "LSX4Native",
+                "[EXECUTOR_PRESENTER_SWAPCHAIN_GRADIENT] enabled=1 route=dynamic "
+                "axis=xy layout=split-left-y-right-x strips=%u extent=%ux%u",
+                NumGradientStrips, extent.width, extent.height);
+        }
+        free_frame();
+        if (!is_reusing_frame) {
+            DebugState.IncFlipFrameNum();
+        }
+        return;
+    }
+    if (ExecutorPresenterSwapchainGradientEnabled() &&
+        !instance.IsDynamicRenderingSupported()) {
+        static bool logged_unsupported{};
+        if (!logged_unsupported) {
+            logged_unsupported = true;
+            __android_log_print(
+                ANDROID_LOG_WARN, "LSX4Native",
+                "[EXECUTOR_PRESENTER_SWAPCHAIN_GRADIENT] enabled=0 "
+                "reason=dynamic-rendering-unsupported fallback=normal-presenter");
+        }
+    }
+
+    if (!instance.UseHostUiComposition()) {
+        present_stage_profile.SetRoute(PresenterCpuRoute::DirectComposition);
+        const vk::Image swapchain_image = swapchain.Image();
+        const vk::Extent2D dst_extent = swapchain.GetExtent();
+        constexpr vk::ImageSubresourceRange subresource{
+            .aspectMask = vk::ImageAspectFlagBits::eColor,
+            .levelCount = 1,
+            .layerCount = 1,
+        };
+        const std::array pre_barriers{
+            vk::ImageMemoryBarrier{
+                .srcAccessMask = vk::AccessFlagBits::eNone,
+                .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
+                .oldLayout = vk::ImageLayout::eUndefined,
+                .newLayout = vk::ImageLayout::eTransferDstOptimal,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = swapchain_image,
+                .subresourceRange = subresource,
+            },
+            vk::ImageMemoryBarrier{
+                .srcAccessMask = vk::AccessFlagBits::eMemoryWrite,
+                .dstAccessMask = vk::AccessFlagBits::eTransferRead,
+                .oldLayout = vk::ImageLayout::eGeneral,
+                .newLayout = vk::ImageLayout::eTransferSrcOptimal,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = frame->image,
+                .subresourceRange = subresource,
+            },
+        };
+        const vk::ImageMemoryBarrier post_barrier{
+            .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+            .dstAccessMask = vk::AccessFlagBits::eNone,
+            .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+            .newLayout = vk::ImageLayout::ePresentSrcKHR,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = swapchain_image,
+            .subresourceRange = subresource,
+        };
+
+        auto& scheduler = present_scheduler;
+        const vk::CommandBuffer cmdbuf = scheduler.CommandBuffer();
+        present_stage_profile.End(PresenterCpuStage::CommandStart);
+        present_stage_profile.Begin(PresenterCpuStage::Record);
+        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+                               vk::PipelineStageFlagBits::eTransfer,
+                               vk::DependencyFlagBits::eByRegion, {}, {}, pre_barriers);
+        const auto blit = MakeImageBlitFit(static_cast<s32>(frame->width),
+                                           static_cast<s32>(frame->height),
+                                           static_cast<s32>(dst_extent.width),
+                                           static_cast<s32>(dst_extent.height));
+        cmdbuf.blitImage(frame->image, vk::ImageLayout::eTransferSrcOptimal, swapchain_image,
+                         vk::ImageLayout::eTransferDstOptimal, blit, vk::Filter::eLinear);
+        cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                               vk::PipelineStageFlagBits::eBottomOfPipe,
+                               vk::DependencyFlagBits::eByRegion, {}, {}, post_barrier);
+
+        present_stage_profile.End(PresenterCpuStage::Record);
+        present_stage_profile.Begin(PresenterCpuStage::Flush);
+        SubmitInfo info{};
+        info.AddWait(swapchain.GetImageAcquiredSemaphore(), 1,
+                     vk::PipelineStageFlagBits::eTransfer);
+        if (!WaitForFrameReady(frame, "mali_direct_present_ready")) {
+            free_frame();
+            return;
+        }
+        if (frame->ready_semaphore) {
+            info.AddWait(frame->ready_semaphore, frame->ready_tick,
+                         vk::PipelineStageFlagBits::eTransfer);
+        }
+        info.AddSignal(swapchain.GetPresentReadySemaphore());
+        info.AddSignal(frame->present_done);
+        scheduler.Flush(info);
+        present_stage_profile.End(PresenterCpuStage::Flush);
+        if (scheduler.IsDeviceLost()) {
+            MarkDeviceLost(vk::Result::eErrorDeviceLost, "mali_direct_present_submit");
+            free_frame();
+            return;
+        }
+
+        {
+            std::scoped_lock submit_lock{Scheduler::submit_mutex};
+            u64 queue_present_begin_ns{};
+            const u64 queue_present_sequence =
+                ExecutorVkGpuTimelineQueuePresentBegin(queue_present_begin_ns);
+            present_stage_profile.Begin(PresenterCpuStage::QueuePresent);
+            const auto overlap_present_v2 =
+                VideoCore::InvalidationOverlapTrace::BeginPresentV2(
+                    frame->gpu_timeline_epoch,
+                    frame->overlap_trace_frame_token);
+            const bool present_ok = swapchain.Present();
+            VideoCore::InvalidationOverlapTrace::EndPresentV2(
+                overlap_present_v2, present_ok);
+            present_stage_profile.End(PresenterCpuStage::QueuePresent);
+            present_stage_profile.RecordQueuePresentResult(present_ok);
+            ExecutorVkGpuTimelineQueuePresentEnd(queue_present_sequence,
+                                                 queue_present_begin_ns, present_ok);
+            if (!present_ok && !swapchain.IsTerminal()) {
+                swapchain.Recreate(window.GetWidth(), window.GetHeight());
+            }
+        }
+        static bool logged{};
+        if (!logged) {
+            logged = true;
+            __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
+                                "[EXECUTOR_MALI_DIRECT_COMPOSITION] enabled=1 src=%ux%u dst=%ux%u",
+                                frame->width, frame->height, dst_extent.width, dst_extent.height);
+        }
+        free_frame();
+        return;
+    }
+#endif
+
+    present_stage_profile.SetRoute(PresenterCpuRoute::HostUi);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    std::chrono::steady_clock::time_point imgui_t0{};
+    if (present_probes_enabled) {
+        imgui_t0 = std::chrono::steady_clock::now();
+    }
+#endif
     ImGuiID dockId = ImGui::Core::NewFrame(is_reusing_frame);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    if (present_probes_enabled) {
+        g_present_imgui_ns.fetch_add(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - imgui_t0).count(),
+            std::memory_order_relaxed);
+    }
+#endif
 
     const vk::Image swapchain_image = swapchain.Image();
     const vk::ImageView swapchain_image_view = swapchain.ImageView();
 
     auto& scheduler = present_scheduler;
     const auto cmdbuf = scheduler.CommandBuffer();
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    static const bool host_ui_presenter_journal =
+        instance.GetCapabilityProfile().exact_proprietary_adreno750 &&
+        ExecutorVkJournalRequested();
+    const auto journal_host_ui = [&](const ExecutorVkJournalPresenterStage stage) {
+        if (host_ui_presenter_journal) {
+            ExecutorVkJournalPresenter(
+                &scheduler, scheduler.CurrentTick(), stage, frame->id,
+                frame->width, frame->height, swapchain.GetExtent().width,
+                swapchain.GetExtent().height);
+        }
+    };
+    journal_host_ui(ExecutorVkJournalPresenterStage::HostUiBegin);
+#endif
+    present_stage_profile.End(PresenterCpuStage::CommandStart);
+    present_stage_profile.Begin(PresenterCpuStage::Record);
 
     if (Config::getVkHostMarkersEnabled()) {
         cmdbuf.beginDebugUtilsLabelEXT(vk::DebugUtilsLabelEXT{
@@ -1128,7 +2323,10 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame) {
             ImGui::PopStyleVar(3);
             ImGui::PopStyleColor();
         }
-        ImGui::Core::Render(cmdbuf, swapchain_image_view, swapchain.GetExtent());
+        ImGui::Core::Render(cmdbuf, swapchain_image_view, swapchain.GetExtent(), scheduler);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        journal_host_ui(ExecutorVkJournalPresenterStage::HostUiRenderEnd);
+#endif
 
         cmdbuf.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
                                vk::PipelineStageFlagBits::eAllCommands,
@@ -1143,12 +2341,33 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame) {
         cmdbuf.endDebugUtilsLabelEXT();
     }
 
+    present_stage_profile.End(PresenterCpuStage::Record);
+    present_stage_profile.Begin(PresenterCpuStage::Flush);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    journal_host_ui(ExecutorVkJournalPresenterStage::HostUiSubmit);
+#endif
     SubmitInfo info{};
-    info.AddWait(swapchain.GetImageAcquiredSemaphore());
-    info.AddWait(frame->ready_semaphore, frame->ready_tick);
+    // The acquired image is first touched as the ImGui colour attachment.
+    // Waiting at AllCommands stalls unrelated producer work at the queue head
+    // on Turnip; the Vulkan WSI semaphore only needs to gate that first image
+    // access.
+    info.AddWait(swapchain.GetImageAcquiredSemaphore(), 1,
+                 vk::PipelineStageFlagBits::eColorAttachmentOutput);
+    if (!WaitForFrameReady(frame, "present_frame_ready")) {
+        free_frame();
+        return;
+    }
+    if (frame->ready_semaphore) {
+        // The guest frame is consumed by ImGui as a sampled texture. Keep its
+        // timeline dependency at the first consumer stage instead of blocking
+        // the entire presentation command buffer.
+        info.AddWait(frame->ready_semaphore, frame->ready_tick,
+                     vk::PipelineStageFlagBits::eFragmentShader);
+    }
     info.AddSignal(swapchain.GetPresentReadySemaphore());
     info.AddSignal(frame->present_done);
     scheduler.Flush(info);
+    present_stage_profile.End(PresenterCpuStage::Flush);
     if (scheduler.IsDeviceLost()) {
         MarkDeviceLost(vk::Result::eErrorDeviceLost, "present_submit");
         free_frame();
@@ -1156,7 +2375,20 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame) {
     }
 
     std::scoped_lock submit_lock{Scheduler::submit_mutex};
+    u64 queue_present_begin_ns{};
+    const u64 queue_present_sequence =
+        ExecutorVkGpuTimelineQueuePresentBegin(queue_present_begin_ns);
+    present_stage_profile.Begin(PresenterCpuStage::QueuePresent);
+    const auto overlap_present_v2 =
+        VideoCore::InvalidationOverlapTrace::BeginPresentV2(
+            frame->gpu_timeline_epoch, frame->overlap_trace_frame_token);
     const bool present_ok = swapchain.Present();
+    VideoCore::InvalidationOverlapTrace::EndPresentV2(overlap_present_v2,
+                                                      present_ok);
+    present_stage_profile.End(PresenterCpuStage::QueuePresent);
+    present_stage_profile.RecordQueuePresentResult(present_ok);
+    ExecutorVkGpuTimelineQueuePresentEnd(queue_present_sequence,
+                                         queue_present_begin_ns, present_ok);
     if (!present_ok) {
         if (swapchain.IsTerminal()) {
             MarkTerminal(swapchain.TerminalResult(), "videoout_queue_present");
@@ -1165,7 +2397,7 @@ void Presenter::Present(Frame* frame, bool is_reusing_frame) {
         }
     } else {
         g_executor_live_present_count.fetch_add(1, std::memory_order_relaxed);
-        Executor::AndroidPerformanceHint::ReportFramePresented();
+        Executor::AndroidPerformanceHint::MaintainSessionThreads();
     }
 
     free_frame();
@@ -1183,29 +2415,39 @@ Frame* Presenter::GetRenderFrame() {
     Frame* frame;
     {
         std::unique_lock lock{free_mutex};
-#ifdef __ANDROID__
-        while (!IsDeviceLost() && free_queue.empty()) {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        while (!IsDeviceLost() && !HasReclaimableFrameLocked()) {
             free_cv.wait_for(lock, std::chrono::milliseconds{250});
         }
 #else
-        free_cv.wait(lock, [this] { return IsDeviceLost() || !free_queue.empty(); });
+        free_cv.wait(lock,
+                     [this] { return IsDeviceLost() || HasReclaimableFrameLocked(); });
 #endif
         if (IsDeviceLost()) {
             lock.unlock();
             MarkDeviceLost(vk::Result::eErrorDeviceLost, "get_render_frame_queue");
             return nullptr;
         }
-        LOG_DEBUG(Render_Vulkan, "Got render frame, remaining {}", free_queue.size() - 1);
-
-        frame = free_queue.front();
-        free_queue.pop();
+        if (!free_queue.empty()) {
+            frame = free_queue.front();
+            free_queue.pop();
+            ASSERT_MSG(frame->in_free_queue,
+                       "Present frame {} left a queue it did not own", frame->id);
+            frame->in_free_queue = false;
+        } else {
+            frame = last_submit_frame;
+            ASSERT_MSG(frame != nullptr && frame->repeat_readers == 0,
+                       "Attempted to reclaim an actively repeated present frame");
+            ASSERT_MSG(!frame->in_free_queue && !frame->recycle_after_repeat,
+                       "Retained present frame {} has conflicting ownership", frame->id);
+            last_submit_frame = nullptr;
+        }
+        LOG_DEBUG(Render_Vulkan, "Got render frame, remaining {}", free_queue.size());
     }
 
     if (!WaitForFence(frame->present_done, "render_frame_fence")) {
         if (!IsDeviceLost()) {
-            std::scoped_lock lock{free_mutex};
-            free_queue.push(frame);
-            free_cv.notify_one();
+            RecycleFrame(frame);
         }
         return nullptr;
     }
@@ -1219,6 +2461,17 @@ Frame* Presenter::GetRenderFrame() {
 }
 
 void Presenter::SetExpectedGameSize(s32 width, s32 height) {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    // SurfaceView already performs the requested fit/crop/stretch operation.
+    // Feeding ImGui's logical content area back into the native frame pool
+    // creates a second resolution domain and makes frame-slot reuse visible.
+    // A fixed extent also prevents FSR images from being invalidated while an
+    // older present/repeat submission can still sample them.
+    const vk::Extent2D surface_extent = swapchain.GetExtent();
+    expected_frame_width = surface_extent.width;
+    expected_frame_height = surface_extent.height;
+    return;
+#endif
     const float ratio = (float)width / (float)height;
 
     expected_frame_height = height;

@@ -29,6 +29,26 @@ enum GpuReadbacksMode : int {
     Precise,
 };
 
+// Stable values shared with the Android runtime-config bridge. Keep existing
+// values intact when adding new backends so persisted profiles remain valid.
+enum class UpscalerMode : int {
+    Off = 0,
+    Auto = 1,
+    Bilinear = 2,
+    SharpBilinear = 3,
+    Bicubic = 4,
+    Fsr1 = 5,
+    Sgsr1 = 6,
+    Nis = 7,
+    Sgsr2 = 8,
+    ArmAsr = 9,
+};
+
+constexpr bool IsValidUpscalerMode(const int value) {
+    return value >= static_cast<int>(UpscalerMode::Off) &&
+           value <= static_cast<int>(UpscalerMode::ArmAsr);
+}
+
 void load(const std::filesystem::path& path, bool is_game_specific = false);
 void save(const std::filesystem::path& path, bool is_game_specific = false);
 void resetGameSpecificValue(std::string entry);
@@ -162,10 +182,26 @@ bool getLoggingEnabled();
 void setLoggingEnabled(bool enable, bool is_game_specific = false);
 bool getFsrEnabled();
 void setFsrEnabled(bool enable, bool is_game_specific = false);
+UpscalerMode getUpscalerMode();
+void setUpscalerMode(UpscalerMode mode, bool is_game_specific = false);
 bool getRcasEnabled();
 void setRcasEnabled(bool enable, bool is_game_specific = false);
 int getRcasAttenuation();
 void setRcasAttenuation(int value, bool is_game_specific = false);
+int getSharpBilinearStrength();
+void setSharpBilinearStrength(int value, bool is_game_specific = false);
+int getBicubicKernel();
+void setBicubicKernel(int value, bool is_game_specific = false);
+int getSgsr1EdgeSharpness();
+void setSgsr1EdgeSharpness(int value, bool is_game_specific = false);
+int getNisSharpness();
+void setNisSharpness(int value, bool is_game_specific = false);
+int getSgsr2TemporalStability();
+void setSgsr2TemporalStability(int value, bool is_game_specific = false);
+bool getArmAsrSharpening();
+void setArmAsrSharpening(bool enable, bool is_game_specific = false);
+int getArmAsrSharpness();
+void setArmAsrSharpness(int value, bool is_game_specific = false);
 bool getIsConnectedToNetwork();
 void setConnectedToNetwork(bool enable, bool is_game_specific = false);
 void setUserName(const std::string& name, bool is_game_specific = false);

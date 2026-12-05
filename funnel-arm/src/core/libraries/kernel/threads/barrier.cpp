@@ -21,7 +21,7 @@ constexpr int PthreadProcessPrivate = 0;
 constexpr int PthreadProcessShared = 1;
 
 void WakeBarrierWaiter(Pthread* thread, void*) {
-    thread->wake_sema.release();
+    thread->PostWake("barrier");
 }
 
 [[nodiscard]] bool IsValidPshared(int pshared) {

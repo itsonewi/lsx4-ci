@@ -2,24 +2,38 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "common/config.h"
+#include "producer_readback_bridge.h"
+#include "natural_boundary_submit_budget.h"
+#include <cstdlib>
+#include <cstdio>
+
 #include "common/content_fingerprint.h"
 #include "common/debug.h"
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+#include "common/memory_patcher.h"
+#endif
+#include "common/scope_exit.h"
 #include "core/memory.h"
 #include "core/libraries/videoout/video_out.h"
 #include "shader_recompiler/runtime_info.h"
 #include "video_core/amdgpu/liverpool.h"
 #include "video_core/amdgpu/render_wave_trace.h"
 #include "core/libraries/gnmdriver/gnmdriver.h"
-#ifdef __ANDROID__
+#include "video_core/invalidation_overlap_trace.h"
+#include "video_core/readback_optimization.h"
+#include "video_core/runtime_proof_counters.h"
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 #include <cstdlib>
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 #include <unistd.h>
 #endif
 #include <android/log.h>
 #endif
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_presenter.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
+#include "video_core/renderer_vulkan/vk_render_area.h"
 #include "video_core/mobile_gpu_optimization.h"
 #include "video_core/vulkan_driver_optimization.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -29,16 +43,888 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <memory>
+#include <cstdio>
+#include <cstdlib>
+#include <ctime>
+#include <ctime>
+#include <mutex>
+#include <optional>
 #include <span>
+#include <utility>
+#include <vector>
+#include <vk_mem_alloc.h>
 
 #ifdef MemoryBarrier
 #undef MemoryBarrier
 #endif
 
+
+#if defined(LSX4_APPLE_RUNTIME)
+#include "apple_compute_timing211.h"
+#endif
+
+
+#if defined(LSX4_APPLE_RUNTIME)
+#include "apple_compute_split_bridge214.h"
+#endif
+
+namespace VideoCore {
+extern thread_local bool claude_guest_readback_origin;
+extern thread_local bool claude_guest_readback_async_issued;
+extern std::atomic<u32> claude_hot_written;
+extern std::atomic<u64> claude_hot_flushes;
+} // namespace VideoCore
+
 namespace Vulkan {
+
+namespace {
+
+enum class ExecutorDrawCpuStage : std::size_t {
+    PreDraw,
+    PipelineLookup,
+    PrepareRenderState,
+    PushUserData,
+    BindBuffers,
+    BindTextures,
+    BindSamplers,
+    UploadFlush,
+    VertexIndex,
+    BeginRendering,
+    DescriptorBind,
+    CommandBind,
+    DrawEmit,
+    PostDraw,
+    Count,
+};
+
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+
+constexpr std::size_t ExecutorDrawCpuStageCount =
+    static_cast<std::size_t>(ExecutorDrawCpuStage::Count);
+constexpr u64 ExecutorDrawProfilePublishIntervalNs = 1'000'000'000ull;
+constexpr u64 ExecutorDrawProfileSlowObtainNs = 250'000ull;
+
+bool ExecutorDrawStageProfileEnabled() noexcept {
+    // Marker-only and cached for the process lifetime. With the marker absent,
+    // no clock, present counter, aggregate, file, or log operation is reached.
+    static const bool enabled =
+        ::access("/data/data/app.lsx4.android/files/lsx4-home/"
+                 "run-diagnostic-draw-stage-profile",
+                 F_OK) == 0;
+    return enabled;
+}
+
+struct ExecutorDrawCpuClockSample {
+    u64 wall_ns{};
+    u64 thread_cpu_ns{};
+};
+
+ExecutorDrawCpuClockSample ExecutorDrawCpuNow() noexcept {
+    const u64 wall_ns = static_cast<u64>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    timespec thread_cpu{};
+    const bool cpu_clock_ok =
+        ::clock_gettime(CLOCK_THREAD_CPUTIME_ID, &thread_cpu) == 0;
+    const u64 thread_cpu_ns =
+        cpu_clock_ok
+            ? static_cast<u64>(thread_cpu.tv_sec) * 1'000'000'000ull +
+                  static_cast<u64>(thread_cpu.tv_nsec)
+            : 0;
+    return {.wall_ns = wall_ns, .thread_cpu_ns = thread_cpu_ns};
+}
+
+u64 ExecutorDrawCpuDelta(const u64 end, const u64 begin) noexcept {
+    return end >= begin ? end - begin : 0;
+}
+
+struct ExecutorDrawStageProfileTotals {
+    std::array<u64, ExecutorDrawCpuStageCount> stage_calls{};
+    std::array<u64, ExecutorDrawCpuStageCount> stage_wall_ns{};
+    std::array<u64, ExecutorDrawCpuStageCount> stage_thread_cpu_ns{};
+    std::array<u64, ExecutorDrawCpuStageCount> stage_max_wall_ns{};
+    u64 window{};
+    u64 window_begin_wall_ns{};
+    u64 first_present_sequence{};
+    u64 last_present_sequence{};
+    bool has_present_sequence{};
+    u64 frames{};
+    u64 draws{};
+    u64 indexed_draws{};
+    u64 emitted_draws{};
+    u64 filtered_draws{};
+    u64 pipeline_misses{};
+    u64 bind_failures{};
+    u64 total_wall_ns{};
+    u64 total_thread_cpu_ns{};
+    u64 max_draw_wall_ns{};
+    u64 obtain_calls{};
+    u64 obtain_fast_calls{};
+    u64 obtain_slow_calls{};
+    u64 obtain_wall_ns{};
+    u64 obtain_thread_cpu_ns{};
+    u64 obtain_slow_wall_ns{};
+    u64 obtain_slow_thread_cpu_ns{};
+    u64 obtain_max_wall_ns{};
+};
+
+thread_local ExecutorDrawStageProfileTotals executor_draw_stage_profile_totals;
+
+class ExecutorDrawStageProfile;
+thread_local ExecutorDrawStageProfile* executor_active_draw_stage_profile{};
+
+class ExecutorDrawStageProfile {
+public:
+    explicit ExecutorDrawStageProfile(const bool enabled, const bool indexed) noexcept
+        : enabled_{enabled}, indexed_{indexed} {
+        if (!enabled_) {
+            return;
+        }
+        previous_ = executor_active_draw_stage_profile;
+        executor_active_draw_stage_profile = this;
+        present_sequence_ = ExecutorGetLivePresentCount();
+        draw_begin_ = ExecutorDrawCpuNow();
+    }
+
+    ~ExecutorDrawStageProfile() {
+        if (!enabled_) {
+            return;
+        }
+        const auto draw_end = ExecutorDrawCpuNow();
+        EndActiveStage(draw_end);
+        executor_active_draw_stage_profile = previous_;
+        Commit(draw_end);
+    }
+
+    ExecutorDrawStageProfile(const ExecutorDrawStageProfile&) = delete;
+    ExecutorDrawStageProfile& operator=(const ExecutorDrawStageProfile&) = delete;
+
+    void Begin(const ExecutorDrawCpuStage stage) noexcept {
+        if (!enabled_) {
+            return;
+        }
+        const auto now = ExecutorDrawCpuNow();
+        EndActiveStage(now);
+        active_stage_ = stage;
+        active_stage_begin_ = now;
+    }
+
+    void End(const ExecutorDrawCpuStage stage) noexcept {
+        if (!enabled_ || active_stage_ != stage) {
+            return;
+        }
+        EndActiveStage(ExecutorDrawCpuNow());
+    }
+
+    void MarkFiltered() noexcept {
+        filtered_ = true;
+    }
+
+    void MarkPipelineMiss() noexcept {
+        pipeline_miss_ = true;
+    }
+
+    void MarkBindFailure() noexcept {
+        bind_failure_ = true;
+    }
+
+    void MarkEmitted() noexcept {
+        emitted_ = true;
+    }
+
+    void RecordObtain(const ExecutorDrawCpuClockSample& begin,
+                      const ExecutorDrawCpuClockSample& end) noexcept {
+        const u64 wall_ns = ExecutorDrawCpuDelta(end.wall_ns, begin.wall_ns);
+        const u64 thread_cpu_ns =
+            ExecutorDrawCpuDelta(end.thread_cpu_ns, begin.thread_cpu_ns);
+        ++obtain_calls_;
+        obtain_fast_calls_ += wall_ns < ExecutorDrawProfileSlowObtainNs;
+        obtain_slow_calls_ += wall_ns >= ExecutorDrawProfileSlowObtainNs;
+        obtain_wall_ns_ += wall_ns;
+        obtain_thread_cpu_ns_ += thread_cpu_ns;
+        if (wall_ns >= ExecutorDrawProfileSlowObtainNs) {
+            obtain_slow_wall_ns_ += wall_ns;
+            obtain_slow_thread_cpu_ns_ += thread_cpu_ns;
+        }
+        obtain_max_wall_ns_ = std::max(obtain_max_wall_ns_, wall_ns);
+    }
+
+private:
+    void EndActiveStage(const ExecutorDrawCpuClockSample& now) noexcept {
+        if (active_stage_ == ExecutorDrawCpuStage::Count) {
+            return;
+        }
+        const auto index = static_cast<std::size_t>(active_stage_);
+        const u64 wall_ns =
+            ExecutorDrawCpuDelta(now.wall_ns, active_stage_begin_.wall_ns);
+        const u64 thread_cpu_ns = ExecutorDrawCpuDelta(
+            now.thread_cpu_ns, active_stage_begin_.thread_cpu_ns);
+        ++stage_calls_[index];
+        stage_wall_ns_[index] += wall_ns;
+        stage_thread_cpu_ns_[index] += thread_cpu_ns;
+        stage_max_wall_ns_[index] =
+            std::max(stage_max_wall_ns_[index], wall_ns);
+        active_stage_ = ExecutorDrawCpuStage::Count;
+    }
+
+    void Commit(const ExecutorDrawCpuClockSample& draw_end) const noexcept {
+        auto& totals = executor_draw_stage_profile_totals;
+        if (totals.window_begin_wall_ns == 0) {
+            totals.window_begin_wall_ns = draw_begin_.wall_ns;
+        }
+        if (!totals.has_present_sequence) {
+            totals.has_present_sequence = true;
+            totals.first_present_sequence = present_sequence_;
+            totals.last_present_sequence = present_sequence_;
+            totals.frames = 1;
+        } else if (present_sequence_ != totals.last_present_sequence) {
+            totals.frames +=
+                present_sequence_ > totals.last_present_sequence
+                    ? present_sequence_ - totals.last_present_sequence
+                    : 1;
+            totals.last_present_sequence = present_sequence_;
+        }
+
+        for (std::size_t index = 0; index < ExecutorDrawCpuStageCount; ++index) {
+            totals.stage_calls[index] += stage_calls_[index];
+            totals.stage_wall_ns[index] += stage_wall_ns_[index];
+            totals.stage_thread_cpu_ns[index] += stage_thread_cpu_ns_[index];
+            totals.stage_max_wall_ns[index] =
+                std::max(totals.stage_max_wall_ns[index], stage_max_wall_ns_[index]);
+        }
+        ++totals.draws;
+        totals.indexed_draws += indexed_;
+        totals.emitted_draws += emitted_;
+        totals.filtered_draws += filtered_;
+        totals.pipeline_misses += pipeline_miss_;
+        totals.bind_failures += bind_failure_;
+        const u64 draw_wall_ns =
+            ExecutorDrawCpuDelta(draw_end.wall_ns, draw_begin_.wall_ns);
+        totals.total_wall_ns += draw_wall_ns;
+        totals.total_thread_cpu_ns += ExecutorDrawCpuDelta(
+            draw_end.thread_cpu_ns, draw_begin_.thread_cpu_ns);
+        totals.max_draw_wall_ns =
+            std::max(totals.max_draw_wall_ns, draw_wall_ns);
+        totals.obtain_calls += obtain_calls_;
+        totals.obtain_fast_calls += obtain_fast_calls_;
+        totals.obtain_slow_calls += obtain_slow_calls_;
+        totals.obtain_wall_ns += obtain_wall_ns_;
+        totals.obtain_thread_cpu_ns += obtain_thread_cpu_ns_;
+        totals.obtain_slow_wall_ns += obtain_slow_wall_ns_;
+        totals.obtain_slow_thread_cpu_ns += obtain_slow_thread_cpu_ns_;
+        totals.obtain_max_wall_ns =
+            std::max(totals.obtain_max_wall_ns, obtain_max_wall_ns_);
+
+        if (draw_end.wall_ns - totals.window_begin_wall_ns <
+            ExecutorDrawProfilePublishIntervalNs) {
+            return;
+        }
+        Publish(draw_end.wall_ns);
+    }
+
+    static void Publish(const u64 publish_wall_ns) noexcept {
+        auto& totals = executor_draw_stage_profile_totals;
+        const double frames = static_cast<double>(std::max<u64>(totals.frames, 1));
+        const auto ms_per_frame = [frames](const u64 ns) {
+            return static_cast<double>(ns) / 1.0e6 / frames;
+        };
+        const auto ms = [](const u64 ns) {
+            return static_cast<double>(ns) / 1.0e6;
+        };
+        const auto off_cpu = [](const u64 wall_ns, const u64 thread_cpu_ns) {
+            return wall_ns > thread_cpu_ns ? wall_ns - thread_cpu_ns : 0;
+        };
+        u64 accounted_wall_ns{};
+        u64 accounted_thread_cpu_ns{};
+        for (std::size_t index = 0; index < ExecutorDrawCpuStageCount; ++index) {
+            accounted_wall_ns += totals.stage_wall_ns[index];
+            accounted_thread_cpu_ns += totals.stage_thread_cpu_ns[index];
+        }
+        const u64 other_wall_ns =
+            totals.total_wall_ns > accounted_wall_ns
+                ? totals.total_wall_ns - accounted_wall_ns
+                : 0;
+        const u64 other_thread_cpu_ns =
+            totals.total_thread_cpu_ns > accounted_thread_cpu_ns
+                ? totals.total_thread_cpu_ns - accounted_thread_cpu_ns
+                : 0;
+
+        std::array<char, 3584> line{};
+        std::size_t used = 0;
+        const auto append = [&]<typename... Args>(const char* format,
+                                                  Args... args) {
+            if (used >= line.size() - 1) {
+                return;
+            }
+            const int written = std::snprintf(line.data() + used,
+                                              line.size() - used, format,
+                                              args...);
+            if (written > 0) {
+                used += std::min<std::size_t>(
+                    static_cast<std::size_t>(written), line.size() - used - 1);
+            }
+        };
+
+        append("schema=1 window=%llu intervalMs=%.3f presentFirst=%llu "
+               "presentLast=%llu frames=%llu draws=%llu indexed=%llu "
+               "emitted=%llu filtered=%llu pipelineMiss=%llu bindFail=%llu "
+               "totalWallMsPerFrame=%.3f totalCpuMsPerFrame=%.3f "
+               "totalOffCpuMsPerFrame=%.3f otherWallMsPerFrame=%.3f "
+               "otherCpuMsPerFrame=%.3f otherOffCpuMsPerFrame=%.3f "
+               "maxDrawWallMs=%.3f",
+               static_cast<unsigned long long>(totals.window + 1),
+               ms(publish_wall_ns - totals.window_begin_wall_ns),
+               static_cast<unsigned long long>(totals.first_present_sequence),
+               static_cast<unsigned long long>(totals.last_present_sequence),
+               static_cast<unsigned long long>(totals.frames),
+               static_cast<unsigned long long>(totals.draws),
+               static_cast<unsigned long long>(totals.indexed_draws),
+               static_cast<unsigned long long>(totals.emitted_draws),
+               static_cast<unsigned long long>(totals.filtered_draws),
+               static_cast<unsigned long long>(totals.pipeline_misses),
+               static_cast<unsigned long long>(totals.bind_failures),
+               ms_per_frame(totals.total_wall_ns),
+               ms_per_frame(totals.total_thread_cpu_ns),
+               ms_per_frame(off_cpu(totals.total_wall_ns,
+                                    totals.total_thread_cpu_ns)),
+               ms_per_frame(other_wall_ns),
+               ms_per_frame(other_thread_cpu_ns),
+               ms_per_frame(off_cpu(other_wall_ns, other_thread_cpu_ns)),
+               ms(totals.max_draw_wall_ns));
+
+        static constexpr std::array<const char*, ExecutorDrawCpuStageCount>
+            StageNames{"preDraw", "pipeline", "prepare", "pushUserData",
+                       "buffers", "textures", "samplers", "uploadFlush",
+                       "vertexIndex", "beginRendering", "descriptorBind",
+                       "commandBind", "drawEmit", "postDraw"};
+        for (std::size_t index = 0; index < ExecutorDrawCpuStageCount; ++index) {
+            append(" %sCalls=%llu %sWallMsPerFrame=%.3f "
+                   "%sCpuMsPerFrame=%.3f %sOffCpuMsPerFrame=%.3f "
+                   "%sMaxWallMs=%.3f",
+                   StageNames[index],
+                   static_cast<unsigned long long>(totals.stage_calls[index]),
+                   StageNames[index], ms_per_frame(totals.stage_wall_ns[index]),
+                   StageNames[index],
+                   ms_per_frame(totals.stage_thread_cpu_ns[index]),
+                   StageNames[index],
+                   ms_per_frame(off_cpu(totals.stage_wall_ns[index],
+                                        totals.stage_thread_cpu_ns[index])),
+                   StageNames[index], ms(totals.stage_max_wall_ns[index]));
+        }
+        append(" obtainCalls=%llu obtainFast=%llu obtainSlow=%llu "
+               "obtainSlowThresholdUs=%llu obtainWallMsPerFrame=%.3f "
+               "obtainCpuMsPerFrame=%.3f obtainOffCpuMsPerFrame=%.3f "
+               "obtainSlowWallMsPerFrame=%.3f "
+               "obtainSlowOffCpuMsPerFrame=%.3f obtainMaxWallMs=%.3f",
+               static_cast<unsigned long long>(totals.obtain_calls),
+               static_cast<unsigned long long>(totals.obtain_fast_calls),
+               static_cast<unsigned long long>(totals.obtain_slow_calls),
+               static_cast<unsigned long long>(
+                   ExecutorDrawProfileSlowObtainNs / 1'000),
+               ms_per_frame(totals.obtain_wall_ns),
+               ms_per_frame(totals.obtain_thread_cpu_ns),
+               ms_per_frame(off_cpu(totals.obtain_wall_ns,
+                                    totals.obtain_thread_cpu_ns)),
+               ms_per_frame(totals.obtain_slow_wall_ns),
+               ms_per_frame(off_cpu(totals.obtain_slow_wall_ns,
+                                    totals.obtain_slow_thread_cpu_ns)),
+               ms(totals.obtain_max_wall_ns));
+
+        if (FILE* out = std::fopen(
+                "/data/data/app.lsx4.android/files/runtime/"
+                "draw-stage-profile.txt",
+                "w")) {
+            std::fputs(line.data(), out);
+            std::fputc('\n', out);
+            std::fclose(out);
+        }
+        __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
+                            "[EXECUTOR_DRAW_STAGE_PROFILE] %s", line.data());
+
+        const u64 next_window = totals.window + 1;
+        totals = {};
+        totals.window = next_window;
+        totals.window_begin_wall_ns = publish_wall_ns;
+    }
+
+    bool enabled_{};
+    bool indexed_{};
+    bool emitted_{};
+    bool filtered_{};
+    bool pipeline_miss_{};
+    bool bind_failure_{};
+    u64 present_sequence_{};
+    ExecutorDrawStageProfile* previous_{};
+    ExecutorDrawCpuClockSample draw_begin_{};
+    ExecutorDrawCpuStage active_stage_{ExecutorDrawCpuStage::Count};
+    ExecutorDrawCpuClockSample active_stage_begin_{};
+    std::array<u64, ExecutorDrawCpuStageCount> stage_calls_{};
+    std::array<u64, ExecutorDrawCpuStageCount> stage_wall_ns_{};
+    std::array<u64, ExecutorDrawCpuStageCount> stage_thread_cpu_ns_{};
+    std::array<u64, ExecutorDrawCpuStageCount> stage_max_wall_ns_{};
+    u64 obtain_calls_{};
+    u64 obtain_fast_calls_{};
+    u64 obtain_slow_calls_{};
+    u64 obtain_wall_ns_{};
+    u64 obtain_thread_cpu_ns_{};
+    u64 obtain_slow_wall_ns_{};
+    u64 obtain_slow_thread_cpu_ns_{};
+    u64 obtain_max_wall_ns_{};
+};
+
+class ExecutorDrawStageScope {
+public:
+    explicit ExecutorDrawStageScope(const ExecutorDrawCpuStage stage) noexcept
+        : profile_{executor_active_draw_stage_profile}, stage_{stage} {
+        if (profile_ != nullptr) {
+            profile_->Begin(stage_);
+        }
+    }
+
+    ~ExecutorDrawStageScope() {
+        End();
+    }
+
+    void End() noexcept {
+        if (profile_ == nullptr) {
+            return;
+        }
+        profile_->End(stage_);
+        profile_ = nullptr;
+    }
+
+private:
+    ExecutorDrawStageProfile* profile_{};
+    ExecutorDrawCpuStage stage_{};
+};
+
+class ExecutorDrawObtainProfileScope {
+public:
+    ExecutorDrawObtainProfileScope() noexcept
+        : profile_{executor_active_draw_stage_profile} {
+        if (profile_ != nullptr) {
+            begin_ = ExecutorDrawCpuNow();
+        }
+    }
+
+    ~ExecutorDrawObtainProfileScope() {
+        if (profile_ != nullptr) {
+            profile_->RecordObtain(begin_, ExecutorDrawCpuNow());
+        }
+    }
+
+private:
+    ExecutorDrawStageProfile* profile_{};
+    ExecutorDrawCpuClockSample begin_{};
+};
+
+#else
+
+constexpr bool ExecutorDrawStageProfileEnabled() noexcept {
+    return false;
+}
+
+class ExecutorDrawStageProfile {
+public:
+    explicit ExecutorDrawStageProfile(bool, bool) noexcept {}
+    void Begin(ExecutorDrawCpuStage) noexcept {}
+    void End(ExecutorDrawCpuStage) noexcept {}
+    void MarkFiltered() noexcept {}
+    void MarkPipelineMiss() noexcept {}
+    void MarkBindFailure() noexcept {}
+    void MarkEmitted() noexcept {}
+};
+
+class ExecutorDrawStageScope {
+public:
+    explicit ExecutorDrawStageScope(ExecutorDrawCpuStage) noexcept {}
+    void End() noexcept {}
+};
+
+class ExecutorDrawObtainProfileScope {};
+
+#endif
+
+// Avoid initializing the full per-draw profiler state in the production hot
+// path. The state is deliberately large (it contains four per-stage counter
+// arrays), and constructing a disabled direct instance makes the compiler clear
+// it on every draw. A disengaged optional initializes only tiny bookkeeping;
+// when the diagnostic marker is enabled, the contained profiler and its TLS
+// lifetime are identical to the previous direct instance.
+class ExecutorOptionalDrawStageProfile {
+public:
+    explicit ExecutorOptionalDrawStageProfile(const bool enabled,
+                                              const bool indexed) noexcept {
+        if (enabled) {
+            profile_.emplace(true, indexed);
+        }
+    }
+
+    void Begin(const ExecutorDrawCpuStage stage) noexcept {
+        if (profile_) {
+            profile_->Begin(stage);
+        }
+    }
+
+    void End(const ExecutorDrawCpuStage stage) noexcept {
+        if (profile_) {
+            profile_->End(stage);
+        }
+    }
+
+    void MarkFiltered() noexcept {
+        if (profile_) {
+            profile_->MarkFiltered();
+        }
+    }
+
+    void MarkPipelineMiss() noexcept {
+        if (profile_) {
+            profile_->MarkPipelineMiss();
+        }
+    }
+
+    void MarkBindFailure() noexcept {
+        if (profile_) {
+            profile_->MarkBindFailure();
+        }
+    }
+
+    void MarkEmitted() noexcept {
+        if (profile_) {
+            profile_->MarkEmitted();
+        }
+    }
+
+private:
+    std::optional<ExecutorDrawStageProfile> profile_;
+};
+
+template <typename Func>
+decltype(auto) ExecutorDrawProfileObtain(Func&& func) {
+    ExecutorDrawObtainProfileScope profile_scope;
+    return std::forward<Func>(func)();
+}
+
+} // namespace
+
+namespace {
+thread_local bool executor_draining_guest_invalidations = false;
+constexpr size_t ExecutorNestedGuestInvalidationCapacity = 4096;
+constexpr auto ExecutorGuestInvalidationDrainWatchdogPeriod =
+    std::chrono::milliseconds{100};
+constexpr u32 ExecutorGuestInvalidationMaxWatchdogRescues = 1;
+struct ExecutorNestedGuestInvalidationQueue {
+    std::array<std::pair<VAddr, u64>,
+               ExecutorNestedGuestInvalidationCapacity>
+        ranges{};
+    size_t count{};
+};
+thread_local ExecutorNestedGuestInvalidationQueue
+    executor_nested_guest_invalidations;
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+std::atomic<u64> executor_guest_invalidation_requests{0};
+std::atomic<u64> executor_guest_invalidation_completions{0};
+std::atomic<u64> executor_guest_invalidation_retries{0};
+std::atomic<u64> executor_guest_invalidation_nested{0};
+std::atomic<u64> executor_guest_invalidation_batches{0};
+std::atomic<u64> executor_guest_invalidation_drain_rounds{0};
+std::atomic<u64> executor_guest_invalidation_catchup_requests{0};
+std::atomic<u64> executor_guest_invalidation_wait_ns{0};
+std::atomic<u64> executor_guest_invalidation_wait_max_ns{0};
+std::atomic<u64> executor_guest_invalidation_queue_max{0};
+std::atomic<u64> executor_guest_invalidation_nested_overflows{0};
+std::atomic<u64> executor_runtime_proof_invalid_mask{0};
+std::atomic<u64> executor_runtime_proof_epoch{0};
+std::atomic<u64> executor_runtime_proof_query_sequence{0};
+std::atomic<bool> executor_runtime_proof_sequence_saturated{false};
+std::atomic<bool> executor_runtime_proof_initialized{false};
+
+constexpr u64 ExecutorRuntimeProofRequestedMask =
+    LSX4_FUNNEL_RUNTIME_PROOF_GUEST_INVALIDATION_REQUESTS |
+    LSX4_FUNNEL_RUNTIME_PROOF_GUEST_INVALIDATION_COMPLETIONS |
+    LSX4_FUNNEL_RUNTIME_PROOF_GUEST_INVALIDATION_WAIT_NS |
+    LSX4_FUNNEL_RUNTIME_PROOF_OWNED_GENERATED_WRITE_FAULTS |
+    LSX4_FUNNEL_RUNTIME_PROOF_FASTMEM_MISSES;
+constexpr u64 ExecutorRuntimeProofSupportedMask =
+    LSX4_FUNNEL_RUNTIME_PROOF_GUEST_INVALIDATION_REQUESTS |
+    LSX4_FUNNEL_RUNTIME_PROOF_GUEST_INVALIDATION_COMPLETIONS |
+    LSX4_FUNNEL_RUNTIME_PROOF_GUEST_INVALIDATION_WAIT_NS |
+    LSX4_FUNNEL_RUNTIME_PROOF_OWNED_GENERATED_WRITE_FAULTS;
+static_assert((ExecutorRuntimeProofRequestedMask &
+               LSX4_FUNNEL_RUNTIME_PROOF_FASTMEM_MISSES) != 0);
+static_assert((ExecutorRuntimeProofSupportedMask &
+               LSX4_FUNNEL_RUNTIME_PROOF_FASTMEM_MISSES) == 0);
+
+bool ExecutorGuestInvalidationProfileEnabled() noexcept {
+    static const bool enabled =
+        ::access("/data/data/app.lsx4.android/files/lsx4-home/"
+                 "run-diagnostic-guest-invalidation-profile",
+                 F_OK) == 0;
+    return enabled;
+}
+
+u64 ExecutorRuntimeProofCounterAdd(std::atomic<u64>& counter,
+                                   const u64 delta,
+                                   const u64 metric_bit) noexcept {
+    const u64 previous = counter.fetch_add(delta, std::memory_order_relaxed);
+    if (delta > ~u64{0} - previous) {
+        executor_runtime_proof_invalid_mask.fetch_or(metric_bit,
+                                                      std::memory_order_release);
+    }
+    return previous;
+}
+
+void ExecutorInitializeRuntimeProofCounters() noexcept {
+    executor_runtime_proof_initialized.store(false, std::memory_order_release);
+    const bool enabled = ExecutorGuestInvalidationProfileEnabled();
+    executor_runtime_proof_epoch.store(0, std::memory_order_relaxed);
+    executor_runtime_proof_query_sequence.store(0, std::memory_order_relaxed);
+    executor_runtime_proof_sequence_saturated.store(false,
+                                                     std::memory_order_relaxed);
+    executor_runtime_proof_invalid_mask.store(0, std::memory_order_relaxed);
+    if (!enabled) {
+        return;
+    }
+
+    executor_guest_invalidation_requests.store(0, std::memory_order_relaxed);
+    executor_guest_invalidation_completions.store(0, std::memory_order_relaxed);
+    executor_guest_invalidation_retries.store(0, std::memory_order_relaxed);
+    executor_guest_invalidation_nested.store(0, std::memory_order_relaxed);
+    executor_guest_invalidation_batches.store(0, std::memory_order_relaxed);
+    executor_guest_invalidation_drain_rounds.store(0, std::memory_order_relaxed);
+    executor_guest_invalidation_catchup_requests.store(0,
+                                                       std::memory_order_relaxed);
+    executor_guest_invalidation_wait_ns.store(0, std::memory_order_relaxed);
+    executor_guest_invalidation_wait_max_ns.store(0, std::memory_order_relaxed);
+    executor_guest_invalidation_queue_max.store(0, std::memory_order_relaxed);
+    executor_guest_invalidation_nested_overflows.store(0,
+                                                       std::memory_order_relaxed);
+    u64 epoch = static_cast<u64>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    if (epoch == 0) {
+        epoch = 1;
+    }
+    executor_runtime_proof_epoch.store(epoch, std::memory_order_release);
+    executor_runtime_proof_initialized.store(true, std::memory_order_release);
+}
+
+bool ExecutorVulkanOptimizationTelemetryEnabled() noexcept {
+    static const bool enabled =
+        ::access("/data/data/app.lsx4.android/files/lsx4-home/"
+                 "run-diagnostic-vulkan-optimization-stats",
+                 F_OK) == 0;
+    return enabled;
+}
+
+bool ExecutorBoundedGuestInvalidationDrainEnabled() noexcept {
+    static const bool enabled = [] {
+        const char* value =
+            std::getenv("EXECUTOR_BOUNDED_GUEST_INVALIDATION_DRAIN");
+        return value != nullptr && value[0] != '\0' && value[0] != '0';
+    }();
+    return enabled;
+}
+
+bool ExecutorGpuContentProbeBuffersEnabled() noexcept {
+    static const bool enabled = [] {
+        const char* value = std::getenv("EXECUTOR_GPU_CONTENT_PROBE_BUFFERS");
+        return value == nullptr || value[0] == '\0' || value[0] != '0';
+    }();
+    return enabled;
+}
+
+bool ExecutorElideTurnipCompletionSidecars(
+    const Vulkan::Instance& instance) noexcept {
+    static const bool diagnostic_requested =
+        ::access("/data/data/app.lsx4.android/files/lsx4-home/"
+                  "run-diagnostic-turnip-elide-completion-sidecar",
+                  F_OK) == 0;
+    static const bool exact_a840_disabled =
+        ::access("/data/data/app.lsx4.android/files/lsx4-home/"
+                 "run-bisect-disable-a840-turnip-completion-sidecar-elision",
+                 F_OK) == 0;
+    const auto& compatibility = instance.GetCapabilityProfile();
+    const bool exact_a840_default =
+        compatibility.completion_sidecar.elide_by_default &&
+        !exact_a840_disabled;
+    if (!compatibility.completion_sidecar.diagnostic_allowed ||
+        (!diagnostic_requested && !exact_a840_default)) {
+        return false;
+    }
+    static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+    if (!logged.test_and_set(std::memory_order_relaxed)) {
+        __android_log_print(
+            ANDROID_LOG_WARN, "LSX4Native",
+            "[EXECUTOR_TURNIP_COMPLETION_SIDECAR] enabled=1 mode=%s "
+            "device=0x%x resourceHazards=preserved",
+            exact_a840_default ? "a840-default" : "diagnostic",
+            instance.GetDeviceID());
+    }
+    return true;
+}
+
+bool ExecutorComputeDispatchPhaseDiagnosticEnabled() noexcept {
+    static const bool enabled =
+        ::access("/data/data/app.lsx4.android/files/lsx4-home/"
+                 "diag-compute-dispatch-phase",
+                 F_OK) == 0;
+    return enabled;
+}
+
+void UpdateAtomicMaximum(std::atomic<u64>& value, const u64 candidate) noexcept {
+    u64 previous = value.load(std::memory_order_relaxed);
+    while (previous < candidate &&
+           !value.compare_exchange_weak(previous, candidate,
+                                        std::memory_order_relaxed)) {
+    }
+}
+#endif
+void DeferNestedGuestInvalidation(const VAddr addr, const u64 size) noexcept {
+    if (size == 0) {
+        return;
+    }
+    const VAddr end = size > std::numeric_limits<VAddr>::max() - addr
+                          ? std::numeric_limits<VAddr>::max()
+                          : addr + size;
+    auto& queue = executor_nested_guest_invalidations;
+    VAddr merged_begin = addr;
+    VAddr merged_end = end;
+    size_t output = 0;
+    for (size_t i = 0; i < queue.count; ++i) {
+        const auto [range_begin, range_size] = queue.ranges[i];
+        const VAddr range_end =
+            range_size > std::numeric_limits<VAddr>::max() - range_begin
+                ? std::numeric_limits<VAddr>::max()
+                : range_begin + range_size;
+        if (merged_begin <= range_end && range_begin <= merged_end) {
+            merged_begin = std::min(merged_begin, range_begin);
+            merged_end = std::max(merged_end, range_end);
+        } else {
+            queue.ranges[output++] = queue.ranges[i];
+        }
+    }
+    if (output < queue.ranges.size()) {
+        queue.ranges[output++] = {merged_begin, merged_end - merged_begin};
+        queue.count = output;
+        return;
+    }
+
+    // Signal context cannot allocate. This queue is as large as the complete
+    // epoch table and is emptied after every invalidation; exceeding it means
+    // broken recursive progress. Widening disjoint pages here would violate
+    // the exact-page cache contract and recreate intermittent atlas damage.
+    queue.count = output;
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    executor_guest_invalidation_nested_overflows.fetch_add(
+        1, std::memory_order_relaxed);
+#endif
+    ASSERT_MSG(false, "Nested guest invalidation queue overflow");
+}
+
+template <typename Invalidate>
+bool DrainNestedGuestInvalidations(Invalidate&& invalidate, bool result) {
+    auto& queue = executor_nested_guest_invalidations;
+    while (queue.count != 0) {
+        const auto [address, size] = queue.ranges[--queue.count];
+        result = invalidate(address, size) && result;
+    }
+    return result;
+}
+}
+
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+namespace {
+bool ExecutorAndroidRendererProbesEnabled() {
+    static const bool enabled =
+        std::getenv("EXECUTOR_ANDROID_RENDERER_PROBES") != nullptr ||
+        ::access("/data/data/app.lsx4.android/files/lsx4-home/diag-renderer-probes",
+                 F_OK) == 0;
+    return enabled;
+}
+
+// Before scaling an oversized offscreen target we must know what it is. Record
+// format and pixel format of every bound colour attachment, keyed by extent, so
+// the 4096-class surfaces can be identified instead of guessed at.
+struct AttachClass {
+    struct Row { std::uint32_t w, h, fmt, use; std::uint64_t binds; };
+    Row rows[24]{};
+    std::mutex lock;
+    std::uint64_t n{0};
+    void note(std::uint32_t w, std::uint32_t h, std::uint32_t fmt, std::uint32_t use) {
+        std::scoped_lock lk{lock};
+        ++n;
+        for (auto& r : rows) {
+            if (r.binds && r.w == w && r.h == h && r.fmt == fmt && r.use == use) { ++r.binds; goto dump; }
+            if (!r.binds) { r = {w, h, fmt, use, 1}; goto dump; }
+        }
+    dump:
+        if ((n % 5000) != 0) return;
+        if (FILE* out = std::fopen(
+                "/data/data/app.lsx4.android/files/runtime/attach-class.txt", "w")) {
+            std::fprintf(out, "binds_total=%llu", (unsigned long long)n);
+            std::fputc(10, out);
+            for (const auto& r : rows) {
+                if (!r.binds) continue;
+                std::fprintf(out,
+                             "%ux%u fmt=%u binds=%llu texture=%u storage=%u rt=%u depth=%u vo=%u",
+                             r.w, r.h, r.fmt, (unsigned long long)r.binds,
+                             (r.use >> 0) & 1u, (r.use >> 1) & 1u, (r.use >> 2) & 1u,
+                             (r.use >> 3) & 1u, (r.use >> 4) & 1u);
+                std::fputc(10, out);
+            }
+            std::fclose(out);
+        }
+    }
+};
+AttachClass g_attach_class;
+}
+#endif
+
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+namespace {
+// Attachment size is not work: a huge shadow atlas is drawn one small viewport at
+// a time. Count the pixels a draw can actually touch, grouped by attachment, so
+// the decision about shadows rests on covered area rather than texture size.
+struct ShadeArea {
+    struct Row { std::uint32_t w, h; std::uint64_t draws; double px; };
+    Row rows[16]{};
+    std::mutex lock;
+    std::uint64_t n{0};
+    void note(std::uint32_t aw, std::uint32_t ah, double px) {
+        std::scoped_lock lk{lock};
+        ++n;
+        for (auto& r : rows) {
+            if (r.draws && r.w == aw && r.h == ah) { ++r.draws; r.px += px; goto dump; }
+            if (!r.draws) { r = {aw, ah, 1, px}; goto dump; }
+        }
+    dump:
+        if ((n % 20000) != 0) return;
+        if (FILE* out = std::fopen(
+                "/data/data/app.lsx4.android/files/runtime/shade-area.txt", "w")) {
+            std::fprintf(out, "draws_total=%llu", (unsigned long long)n);
+            std::fputc(10, out);
+            for (const auto& r : rows) {
+                if (!r.draws) continue;
+                std::fprintf(out, "attach %ux%u draws=%llu covered_Mpx=%.1f",
+                             r.w, r.h, (unsigned long long)r.draws, r.px / 1e6);
+                std::fputc(10, out);
+            }
+            std::fclose(out);
+        }
+    }
+};
+ShadeArea g_shade_area;
+}
+#endif
 
 bool Rasterizer::IsDeviceTerminal() const noexcept {
     return scheduler.IsDeviceLost();
@@ -48,45 +934,155 @@ void Rasterizer::MarkDeviceTerminal(vk::Result result, const char* where) noexce
     scheduler.MarkTerminal(result, where);
 }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 static u64 ExecutorVkPipelineHandle(vk::Pipeline pipeline) noexcept {
     return reinterpret_cast<u64>(static_cast<VkPipeline>(pipeline));
 }
 
-static bool ExecutorBisectSkipPipeline(u64 pipeline_hash) noexcept {
-    const char* cursor = std::getenv("EXECUTOR_BISECT_SKIP_PIPELINE_HASHES");
-    if (cursor == nullptr) {
-        return false;
-    }
-    while (*cursor != '\0') {
-        while (*cursor == ' ' || *cursor == ',' || *cursor == ';' || *cursor == '\t') {
-            ++cursor;
+static const std::vector<u64>& ExecutorBisectSkippedPipelineHashes() noexcept {
+    // Android's process environment is fixed before renderer construction. Parse the
+    // diagnostic list once so ordinary draws never enter getenv/strtoull.
+    static const std::vector<u64> hashes = [] {
+        std::vector<u64> parsed;
+        const char* cursor = std::getenv("EXECUTOR_BISECT_SKIP_PIPELINE_HASHES");
+        if (cursor == nullptr) {
+            return parsed;
         }
-        if (*cursor == '\0') {
-            break;
+        while (*cursor != '\0') {
+            while (*cursor == ' ' || *cursor == ',' || *cursor == ';' || *cursor == '\t') {
+                ++cursor;
+            }
+            if (*cursor == '\0') {
+                break;
+            }
+            char* end{};
+            const u64 candidate = std::strtoull(cursor, &end, 0);
+            if (end == cursor) {
+                ++cursor;
+                continue;
+            }
+            parsed.push_back(candidate);
+            cursor = end;
         }
-        char* end{};
-        const u64 candidate = std::strtoull(cursor, &end, 0);
-        if (end == cursor) {
-            ++cursor;
-            continue;
-        }
-        if (candidate == pipeline_hash) {
-            return true;
-        }
-        cursor = end;
-    }
-    return false;
+        std::sort(parsed.begin(), parsed.end());
+        parsed.erase(std::unique(parsed.begin(), parsed.end()), parsed.end());
+        return parsed;
+    }();
+    return hashes;
 }
+
+static bool ExecutorBisectSkipPipeline(u64 pipeline_hash) noexcept {
+    const auto& hashes = ExecutorBisectSkippedPipelineHashes();
+    return std::binary_search(hashes.begin(), hashes.end(), pipeline_hash);
+}
+
+static bool ExecutorUsesExactA750TurnipScopePostBindDynamicState(
+    const Instance& instance) noexcept {
+    static const bool exact_turnip_a750_d9_requested =
+        ::access("/data/data/app.lsx4.android/files/lsx4-home/"
+                 "run-sm8650-a750-turnip-post-bind-dynamic-ab",
+                 F_OK) == 0;
+    const auto& profile = instance.GetCapabilityProfile();
+    const bool exact_turnip_a750_d9 =
+        exact_turnip_a750_d9_requested &&
+        profile.exact_mesa_turnip_a750_d9_lineage;
+    return exact_turnip_a750_d9;
+}
+
+static bool ExecutorUsesExactA750TurnipLoadingTransitionDrain(
+    const Instance& instance) noexcept {
+    static const bool requested =
+        ::access("/data/data/app.lsx4.android/files/lsx4-home/"
+                 "run-sm8650-a750-turnip-loading-transition-drain-ab",
+                 F_OK) == 0;
+    const auto& profile = instance.GetCapabilityProfile();
+    return requested && profile.exact_mesa_turnip_a750_d9_lineage &&
+           profile.memory_policy.residency_retirement ==
+               ResidencyRetirementMode::CoordinatedSustainedNonBlocking;
+}
+
+enum class ExecutorDmaCleanEpochDiagnosticAxis : u8 {
+    Disabled,
+    Sm8650A750,
+    Sm8850A840,
+};
+
+static ExecutorDmaCleanEpochDiagnosticAxis
+ExecutorBloodborneDmaCleanEpochDiagnosticAxis(
+    const Instance& instance) noexcept {
+    // The marker probe is resolved once. Marker-absent production runs never
+    // touch counters or serials and retain the unconditional synchronization.
+    static const bool sm8650_requested =
+        ::access("/data/data/app.lsx4.android/files/lsx4-home/"
+                 "run-sm8650-a750-bb-dma-clean-epoch-diag",
+                 F_OK) == 0;
+    static const bool sm8850_requested =
+        ::access("/data/data/app.lsx4.android/files/lsx4-home/"
+                 "run-sm8850-a840-bb-dma-clean-epoch-diag",
+                 F_OK) == 0;
+    if (MemoryPatcher::g_game_serial != "CUSA03173") {
+        return ExecutorDmaCleanEpochDiagnosticAxis::Disabled;
+    }
+    const auto& profile = instance.GetCapabilityProfile();
+    if (sm8650_requested && profile.exact_mesa_turnip_adreno750 &&
+        profile.mobile_driver_build ==
+            MobileDriverBuild::MesaTurnipA750Da14d65e44Ib32RolloverBoStats) {
+        return ExecutorDmaCleanEpochDiagnosticAxis::Sm8650A750;
+    }
+    if (sm8850_requested && profile.exact_mesa_turnip_adreno840) {
+        return ExecutorDmaCleanEpochDiagnosticAxis::Sm8850A840;
+    }
+    return ExecutorDmaCleanEpochDiagnosticAxis::Disabled;
+}
+
+static bool ExecutorBloodborneEmptyPhysicalDrsCleanupFastNoop() noexcept {
+    static const bool preserve_empty_off_cleanup =
+        ::access("/data/data/app.lsx4.android/files/lsx4-home/"
+                 "run-preserve-empty-physical-drs-draw-cleanup",
+                 F_OK) == 0;
+    return !preserve_empty_off_cleanup &&
+           MemoryPatcher::g_game_serial == "CUSA03173";
+}
+
+constexpr bool ExecutorDmaCleanEpochWouldSkip(
+    const bool baseline_valid, const bool prior_sync_failed,
+    const bool pending_transfers, const bool fex_writer_activity,
+    const u64 cpu_publication_serial,
+    const u64 baseline_cpu_publication_serial, const u64 mapping_serial,
+    const u64 baseline_mapping_serial, const u64 topology_serial,
+    const u64 baseline_topology_serial, const u64 transfer_serial,
+    const u64 baseline_transfer_serial) noexcept {
+    return baseline_valid && !prior_sync_failed && !pending_transfers &&
+           !fex_writer_activity &&
+           cpu_publication_serial == baseline_cpu_publication_serial &&
+           mapping_serial == baseline_mapping_serial &&
+           topology_serial == baseline_topology_serial &&
+           transfer_serial == baseline_transfer_serial;
+}
+
+static_assert(ExecutorDmaCleanEpochWouldSkip(true, false, false, false, 7, 7,
+                                            11, 11, 13, 13, 17, 17));
+static_assert(!ExecutorDmaCleanEpochWouldSkip(false, false, false, false, 7, 7,
+                                             11, 11, 13, 13, 17, 17));
+static_assert(!ExecutorDmaCleanEpochWouldSkip(true, false, false, false, 8, 7,
+                                             11, 11, 13, 13, 17, 17));
+static_assert(!ExecutorDmaCleanEpochWouldSkip(true, false, true, false, 7, 7,
+                                             11, 11, 13, 13, 17, 17));
+static_assert(!ExecutorDmaCleanEpochWouldSkip(true, false, false, true, 7, 7,
+                                             11, 11, 13, 13, 17, 17));
+static_assert(!ExecutorDmaCleanEpochWouldSkip(true, false, false, false, 7, 7,
+                                             11, 11, 13, 13, 18, 17));
 
 static bool ExecutorNeedsQualcommPostBindDynamicState(const Instance& instance) noexcept {
     static const bool disabled_for_bisection =
         ::access("/data/data/app.lsx4.android/files/lsx4-home/"
                  "run-bisect-disable-qualcomm-post-bind",
                  F_OK) == 0;
+    const auto& profile = instance.GetCapabilityProfile();
     return !disabled_for_bisection &&
-           instance.GetDriverID() == vk::DriverId::eQualcommProprietary &&
-           !instance.IsExtendedDynamicState3Supported();
+           (ExecutorUsesExactA750TurnipScopePostBindDynamicState(instance) ||
+            (profile.HasQuirk(CapabilityQuirk::RequirePostBindDynamicState) &&
+             !instance.IsExtendedDynamicState3Supported()));
 }
 
 static void ExecutorLogQualcommPostBindDynamicState() noexcept {
@@ -94,7 +1090,7 @@ static void ExecutorLogQualcommPostBindDynamicState() noexcept {
     if (!logged.test_and_set(std::memory_order_relaxed)) {
         __android_log_print(
             ANDROID_LOG_INFO, "LSX4Native",
-            "[EXECUTOR_QUALCOMM_PIPELINE_ORDER] enabled=1 driver=qualcomm noEds3=1 "
+            "[EXECUTOR_POST_BIND_PIPELINE_ORDER] enabled=1 "
             "order=prepare_all_then_pipeline_vertex_index_dynamic scope_cached "
             "direct_and_indirect");
     }
@@ -103,25 +1099,47 @@ static void ExecutorLogQualcommPostBindDynamicState() noexcept {
 void Rasterizer::ExecutorBindGuestGraphicsPipeline(const GraphicsPipeline* pipeline,
                                                    const vk::CommandBuffer cmdbuf) {
     const bool needs_post_bind_dynamic = ExecutorNeedsQualcommPostBindDynamicState(instance);
+    const bool exact_turnip_scope_replay =
+        ExecutorUsesExactA750TurnipScopePostBindDynamicState(instance);
     auto& dynamic_state = scheduler.GetDynamicState();
     const auto handle = pipeline->Handle();
     const u64 recording_tick = scheduler.CurrentTick();
+    const u64 rendering_epoch = scheduler.RenderingEpoch();
     const u64 pipeline_epoch =
         scheduler.PipelineBindEpoch(vk::PipelineBindPoint::eGraphics);
     const bool dedup_enabled =
         VideoCore::IsManagedVulkanPipelineBindDeduplication();
+    const bool command_epoch_changed =
+        !executor_guest_graphics_pipeline_valid ||
+        executor_guest_graphics_cmdbuf != cmdbuf ||
+        executor_guest_graphics_recording_tick != recording_tick;
+    const bool rendering_epoch_changed =
+        !executor_guest_graphics_pipeline_valid ||
+        executor_guest_graphics_rendering_epoch != rendering_epoch;
     const bool needs_bind = !dedup_enabled ||
                             !executor_guest_graphics_pipeline_valid ||
                             executor_guest_graphics_cmdbuf != cmdbuf ||
                             executor_guest_graphics_pipeline_identity != pipeline->Identity() ||
                             executor_guest_graphics_recording_tick != recording_tick ||
+                            (needs_post_bind_dynamic &&
+                             executor_guest_graphics_rendering_epoch != rendering_epoch) ||
                             executor_guest_graphics_pipeline_epoch != pipeline_epoch;
     u64 post_pipeline_epoch = pipeline_epoch;
     if (needs_bind) {
         cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, handle);
         post_pipeline_epoch =
             scheduler.MarkPipelineBind(vk::PipelineBindPoint::eGraphics);
-        if (needs_post_bind_dynamic) {
+        // Qualcomm's proprietary no-EDS3 route requires a full replay after
+        // every pipeline bind. Turnip EDS3 preserves dynamic state across
+        // pipeline switches; on D9 it only needs replay after a new command
+        // buffer or dynamic-rendering scope. Re-invalidating on every guest
+        // pipeline switch creates millions of redundant vkCmdSet* commands
+        // and eventually doubles KGSL driver-private memory.
+        const bool replay_dynamic_state =
+            needs_post_bind_dynamic &&
+            (!exact_turnip_scope_replay || command_epoch_changed ||
+             rendering_epoch_changed);
+        if (replay_dynamic_state) {
             dynamic_state.Invalidate();
             ExecutorLogQualcommPostBindDynamicState();
         }
@@ -131,21 +1149,24 @@ void Rasterizer::ExecutorBindGuestGraphicsPipeline(const GraphicsPipeline* pipel
     executor_guest_graphics_cmdbuf = cmdbuf;
     executor_guest_graphics_pipeline_identity = pipeline->Identity();
     executor_guest_graphics_recording_tick = recording_tick;
+    executor_guest_graphics_rendering_epoch = rendering_epoch;
     executor_guest_graphics_pipeline_epoch = post_pipeline_epoch;
     executor_guest_graphics_pipeline_valid = true;
 
-    static thread_local u64 attempts{};
-    static thread_local u64 hits{};
-    ++attempts;
-    hits += static_cast<u64>(!needs_bind);
-    if ((attempts & 16383u) == 0) {
-        __android_log_print(
-            ANDROID_LOG_INFO, "LSX4Native",
-            "[EXECUTOR_VK_BIND_DEDUP] kind=graphicsPipeline attempts=%llu hits=%llu "
-            "hitPct=%.1f",
-            static_cast<unsigned long long>(attempts),
-            static_cast<unsigned long long>(hits),
-            100.0 * static_cast<double>(hits) / static_cast<double>(attempts));
+    if (ExecutorVulkanOptimizationTelemetryEnabled()) {
+        static thread_local u64 attempts{};
+        static thread_local u64 hits{};
+        ++attempts;
+        hits += static_cast<u64>(!needs_bind);
+        if ((attempts & 16383u) == 0 && !VideoCore::IsExecutorLiveQuiet()) {
+            __android_log_print(
+                ANDROID_LOG_INFO, "LSX4Native",
+                "[EXECUTOR_VK_BIND_DEDUP] kind=graphicsPipeline attempts=%llu hits=%llu "
+                "hitPct=%.1f",
+                static_cast<unsigned long long>(attempts),
+                static_cast<unsigned long long>(hits),
+                100.0 * static_cast<double>(hits) / static_cast<double>(attempts));
+        }
     }
 }
 
@@ -155,6 +1176,8 @@ void Rasterizer::ExecutorSealGuestGraphicsPipelineState(
         executor_guest_graphics_cmdbuf != cmdbuf ||
         executor_guest_graphics_pipeline_identity != pipeline->Identity() ||
         executor_guest_graphics_recording_tick != scheduler.CurrentTick() ||
+        (ExecutorNeedsQualcommPostBindDynamicState(instance) &&
+         executor_guest_graphics_rendering_epoch != scheduler.RenderingEpoch()) ||
         executor_guest_graphics_pipeline_epoch !=
             scheduler.PipelineBindEpoch(vk::PipelineBindPoint::eGraphics)) {
         executor_guest_graphics_pipeline_valid = false;
@@ -189,18 +1212,20 @@ void Rasterizer::ExecutorBindGuestComputePipeline(const ComputePipeline* pipelin
     executor_guest_compute_pipeline_epoch = post_pipeline_epoch;
     executor_guest_compute_pipeline_valid = true;
 
-    static thread_local u64 attempts{};
-    static thread_local u64 hits{};
-    ++attempts;
-    hits += static_cast<u64>(!needs_bind);
-    if ((attempts & 16383u) == 0) {
-        __android_log_print(
-            ANDROID_LOG_INFO, "LSX4Native",
-            "[EXECUTOR_VK_BIND_DEDUP] kind=computePipeline attempts=%llu hits=%llu "
-            "hitPct=%.1f",
-            static_cast<unsigned long long>(attempts),
-            static_cast<unsigned long long>(hits),
-            100.0 * static_cast<double>(hits) / static_cast<double>(attempts));
+    if (ExecutorVulkanOptimizationTelemetryEnabled()) {
+        static thread_local u64 attempts{};
+        static thread_local u64 hits{};
+        ++attempts;
+        hits += static_cast<u64>(!needs_bind);
+        if ((attempts & 16383u) == 0 && !VideoCore::IsExecutorLiveQuiet()) {
+            __android_log_print(
+                ANDROID_LOG_INFO, "LSX4Native",
+                "[EXECUTOR_VK_BIND_DEDUP] kind=computePipeline attempts=%llu hits=%llu "
+                "hitPct=%.1f",
+                static_cast<unsigned long long>(attempts),
+                static_cast<unsigned long long>(hits),
+                100.0 * static_cast<double>(hits) / static_cast<double>(attempts));
+        }
     }
 }
 
@@ -316,6 +1341,18 @@ static bool ExecutorTraceLivePresentResourcesEnabled() noexcept {
     static const bool enabled =
         std::getenv("EXECUTOR_TRACE_LIVE_PRESENT_RT") != nullptr;
     return enabled;
+}
+
+static bool ExecutorAdaptiveVrsProfileEnabled() {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    static const bool enabled =
+        ::access("/data/data/app.lsx4.android/files/lsx4-home/"
+                 "run-diagnostic-adaptive-vrs-profile",
+                 F_OK) == 0;
+    return enabled;
+#else
+    return false;
+#endif
 }
 
 struct ExecutorGuestRangeFingerprint {
@@ -450,7 +1487,7 @@ static Shader::PushData MakeUserData(const AmdGpu::Regs& regs) {
     return push_data;
 }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 struct Rasterizer::ExecutorPhysicalDrsCleanupControl {
     std::mutex mutex;
     Rasterizer* owner{};
@@ -463,12 +1500,26 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_,
       buffer_cache{instance, scheduler, liverpool_, texture_cache, page_manager},
       texture_cache{instance, scheduler, liverpool_, buffer_cache, page_manager},
       liverpool{liverpool_}, memory{Core::Memory::Instance()},
-      pipeline_cache{instance, scheduler, liverpool, buffer_cache} {
+      pipeline_cache{instance, scheduler, liverpool, buffer_cache,
+                     page_manager} {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    ExecutorInitializeRuntimeProofCounters();
+    (void)ExecutorVulkanOptimizationTelemetryEnabled();
+    VideoCore::InvalidationOverlapTrace::Initialize();
+    memory->SetRasterizer(
+        this, instance.GetCapabilityProfile().exact_proprietary_adreno750);
+    page_manager.CompleteInitialGpuMappingRegistration();
     if (!Config::nullGpu()) {
         liverpool->BindRasterizer(this);
     }
-    memory->SetRasterizer(this);
-#ifdef __ANDROID__
+#else
+    if (!Config::nullGpu()) {
+        liverpool->BindRasterizer(this);
+    }
+    memory->SetRasterizer(
+        this, instance.GetCapabilityProfile().exact_proprietary_adreno750);
+#endif
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     executor_physical_drs_cleanup_control =
         std::make_shared<ExecutorPhysicalDrsCleanupControl>();
     executor_physical_drs_cleanup_control->owner = this;
@@ -479,12 +1530,21 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_,
     // 2x2 fragment shading there: it removes 75% of fragment invocations
     // without scratch images, blits, or driver-visible attachment churn.
     VideoCore::SetMobileGpuPhysicalDrsAvailable(
-        instance.GetDriverID() != vk::DriverId::eQualcommProprietary);
+        !instance.GetCapabilityProfile().HasQuirk(
+            CapabilityQuirk::DisablePhysicalDrsResolve));
 #endif
 }
 
 Rasterizer::~Rasterizer() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    executor_runtime_proof_initialized.store(false, std::memory_order_release);
+    VideoCore::PageManager::ShutdownFexDeferredWriteEpochs();
+    // Deferred epoch batches retain this Rasterizer in queued callbacks. A
+    // FIFO barrier is required even when shutdown found no READY slots, since
+    // an older asynchronous batch can still be ahead of destruction.
+    if (liverpool != nullptr && !liverpool->IsRendererTerminal()) {
+        liverpool->SendCommand<true>([] {});
+    }
     VideoCore::SetManagedMobileGpuOptimizationTransitionCallback(nullptr,
                                                                  nullptr);
     if (executor_physical_drs_cleanup_control != nullptr) {
@@ -497,19 +1557,33 @@ Rasterizer::~Rasterizer() {
     VideoCore::SetMobileGpuPhysicalDrsAvailable(false);
 #endif
     if (scheduler.HasPendingBufferTransfers()
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         || !executor_physical_drs_surfaces.empty() ||
            !executor_physical_drs_depth_surfaces.empty()
 #endif
     ) {
         scheduler.Finish(Scheduler::ExecutorFinishReason::Rasterizer);
     }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    const u64 shutdown_tick = scheduler.CurrentTick();
+    if (shutdown_tick > 1 && !scheduler.IsDeviceLost()) {
+        scheduler.WaitRetirement(shutdown_tick - 1);
+    }
+#endif
     if (liverpool != nullptr) {
         liverpool->BindRasterizer(nullptr);
     }
+    if (memory != nullptr) {
+        memory->SetRasterizer(nullptr);
+    }
 }
 
-#ifdef __ANDROID__
+u32 Rasterizer::MaximumDeferredGuestSubmitBoundaries() const noexcept {
+    return instance.GetCapabilityProfile()
+        .command_submission.maximum_deferred_guest_submit_boundaries;
+}
+
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 void Rasterizer::ExecutorTouchPhysicalDrsSurface(
     ExecutorPhysicalDrsSurface& surface) noexcept {
     surface.last_used_generation = executor_physical_drs_generation;
@@ -894,6 +1968,11 @@ bool Rasterizer::ExecutorRunPhysicalDrsResidencyGc(
 
     const bool within_budget =
         executor_physical_drs_resident_bytes <= target_bytes;
+    if (executor_physical_drs_surfaces.empty() &&
+        executor_physical_drs_depth_surfaces.empty()) {
+        executor_physical_drs_has_residency.store(false,
+                                                  std::memory_order_release);
+    }
     if (evictions != 0 || !within_budget ||
         executor_physical_drs_gc_passes <= 8 ||
         (executor_physical_drs_gc_passes & 127u) == 0u) {
@@ -951,9 +2030,20 @@ bool Rasterizer::ExecutorPhysicalDrsPipelineCompatible(
 }
 
 void Rasterizer::ExecutorPreparePhysicalDrsDraw(const GraphicsPipeline* pipeline) {
+    const bool managed_mobile_gpu =
+        VideoCore::IsManagedMobileGpuOptimization();
+    if (!managed_mobile_gpu &&
+        ExecutorBloodborneEmptyPhysicalDrsCleanupFastNoop() &&
+        !executor_physical_drs_has_residency.load(
+            std::memory_order_acquire)) {
+        // With no scratch surface ever published (or after GC retired the
+        // last one), the legacy force-GC + cleanup scheduler is a strict
+        // no-op. Avoid three recursive-mutex transactions on every draw.
+        return;
+    }
     std::scoped_lock drs_lock{executor_physical_drs_mutex};
     executor_physical_drs_draw_active = false;
-    if (!VideoCore::IsManagedMobileGpuOptimization()) {
+    if (!managed_mobile_gpu) {
         if (executor_physical_drs_active) {
             ExecutorResolvePhysicalDrs("option_off");
         }
@@ -1095,6 +2185,7 @@ bool Rasterizer::ExecutorBeginPhysicalDrs(const GraphicsPipeline* pipeline,
         color_mask |= 1u << index;
         valid_color_descriptors &= static_cast<bool>(cb_descs[index].first);
     }
+
     const bool compatible =
         requested && ExecutorPhysicalDrsPipelineCompatible(pipeline) &&
         valid_color_descriptors && (color_mask & 1u) != 0 &&
@@ -1108,6 +2199,18 @@ bool Rasterizer::ExecutorBeginPhysicalDrs(const GraphicsPipeline* pipeline,
     }
 
     auto& canonical = texture_cache.GetImage(cb_descs[0].first);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    // Attachment 0 is the one almost every pass binds; the loop below starts at 1.
+    if (ExecutorAndroidRendererProbesEnabled()) {
+        g_attach_class.note(canonical.info.size.width, canonical.info.size.height,
+                            static_cast<std::uint32_t>(canonical.info.pixel_format),
+                            std::uint32_t(canonical.usage.texture) |
+                            (std::uint32_t(canonical.usage.storage) << 1) |
+                            (std::uint32_t(canonical.usage.render_target) << 2) |
+                            (std::uint32_t(canonical.usage.depth_target) << 3) |
+                            (std::uint32_t(canonical.usage.vo_surface) << 4));
+    }
+#endif
     const auto& info = canonical.info;
     if (info.size.depth != 1 || info.resources.levels != 1 ||
         info.resources.layers != 1 || info.num_samples != 1 ||
@@ -1129,6 +2232,19 @@ bool Rasterizer::ExecutorBeginPhysicalDrs(const GraphicsPipeline* pipeline,
         }
         auto& image = texture_cache.GetImage(cb_descs[index].first);
         const auto& color_info = image.info;
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        // usage.texture is the decisive bit: a surface that is sampled later
+        // cannot be physically scaled without breaking its UV mapping.
+        if (ExecutorAndroidRendererProbesEnabled()) {
+            g_attach_class.note(color_info.size.width, color_info.size.height,
+                                static_cast<std::uint32_t>(color_info.pixel_format),
+                                std::uint32_t(image.usage.texture) |
+                                (std::uint32_t(image.usage.storage) << 1) |
+                                (std::uint32_t(image.usage.render_target) << 2) |
+                                (std::uint32_t(image.usage.depth_target) << 3) |
+                                (std::uint32_t(image.usage.vo_surface) << 4));
+        }
+#endif
         if (color_info.size.depth != 1 ||
             color_info.resources.levels != 1 ||
             color_info.resources.layers != 1 ||
@@ -1183,11 +2299,26 @@ bool Rasterizer::ExecutorBeginPhysicalDrs(const GraphicsPipeline* pipeline,
         }
     }
 
+    // The floor used to be 50%, which collapsed every mode below 450p into one
+    // and threw away the headroom that matters under thermal throttling.
     const u32 scale = std::clamp(VideoCore::MobileGpuEffectiveScalePercent(),
-                                 50u, 100u);
+                                 25u, 100u);
+    u32 physical_width =
+        std::max(1u, (static_cast<u32>(state.width) * scale + 99u) / 100u);
+    u32 physical_height =
+        std::max(1u, (static_cast<u32>(state.height) * scale + 99u) / 100u);
+    if (VideoCore::IsManagedMobileFsrEnabled() && scale >= 60u) {
+        // The mobile FSR quality floor is generic rather than title-specific.
+        // It guarantees that the 720p performance preset reconstructs from at
+        // least 960x544, while never enlarging a smaller guest attachment.
+        physical_width = std::max(
+            physical_width, std::min(static_cast<u32>(state.width), 960u));
+        physical_height = std::max(
+            physical_height, std::min(static_cast<u32>(state.height), 544u));
+    }
     const vk::Extent2D physical_extent{
-        .width = std::max(1u, (static_cast<u32>(state.width) * scale + 99u) / 100u),
-        .height = std::max(1u, (static_cast<u32>(state.height) * scale + 99u) / 100u),
+        .width = physical_width,
+        .height = physical_height,
     };
     const vk::FormatFeatureFlags2 required_features =
         vk::FormatFeatureFlagBits2::eColorAttachment |
@@ -1373,6 +2504,8 @@ bool Rasterizer::ExecutorBeginPhysicalDrs(const GraphicsPipeline* pipeline,
             }
             surface.view = std::move(view);
             executor_physical_drs_surfaces.emplace_back(std::move(surface));
+            executor_physical_drs_has_residency.store(
+                true, std::memory_order_release);
             surface_it = std::prev(executor_physical_drs_surfaces.end());
             executor_physical_drs_resident_bytes +=
                 surface_it->allocation_bytes;
@@ -1454,6 +2587,8 @@ bool Rasterizer::ExecutorBeginPhysicalDrs(const GraphicsPipeline* pipeline,
                 surface.view = std::move(view);
                 executor_physical_drs_surfaces.emplace_back(
                     std::move(surface));
+                executor_physical_drs_has_residency.store(
+                    true, std::memory_order_release);
                 color_surface_it =
                     std::prev(executor_physical_drs_surfaces.end());
                 executor_physical_drs_resident_bytes +=
@@ -1529,6 +2664,8 @@ bool Rasterizer::ExecutorBeginPhysicalDrs(const GraphicsPipeline* pipeline,
                 surface.view = std::move(view);
                 executor_physical_drs_depth_surfaces.emplace_back(
                     std::move(surface));
+                executor_physical_drs_has_residency.store(
+                    true, std::memory_order_release);
                 depth_surface_it =
                     std::prev(executor_physical_drs_depth_surfaces.end());
                 executor_physical_drs_resident_bytes +=
@@ -1751,7 +2888,13 @@ bool Rasterizer::ExecutorBeginPhysicalDrs(const GraphicsPipeline* pipeline,
     return true;
 }
 
-void Rasterizer::ExecutorResolvePhysicalDrs(const char* reason) {
+bool Rasterizer::ExecutorResolvePhysicalDrs(const char* reason) {
+    if (!VideoCore::IsManagedMobileGpuOptimization() &&
+        ExecutorBloodborneEmptyPhysicalDrsCleanupFastNoop() &&
+        !executor_physical_drs_has_residency.load(
+            std::memory_order_acquire)) {
+        return false;
+    }
     std::scoped_lock drs_lock{executor_physical_drs_mutex};
     executor_physical_drs_draw_active = false;
     if (!executor_physical_drs_active ||
@@ -1761,7 +2904,7 @@ void Rasterizer::ExecutorResolvePhysicalDrs(const char* reason) {
             (void)ExecutorRunPhysicalDrsResidencyGc(0, true);
             ExecutorSchedulePhysicalDrsOffCleanup();
         }
-        return;
+        return false;
     }
 
     scheduler.EndRendering(Scheduler::EndRenderingReason::RasterizerCopy);
@@ -1955,6 +3098,7 @@ void Rasterizer::ExecutorResolvePhysicalDrs(const char* reason) {
         (void)ExecutorRunPhysicalDrsResidencyGc(0, true);
         ExecutorSchedulePhysicalDrsOffCleanup();
     }
+    return true;
 }
 
 bool Rasterizer::ExecutorAcquirePhysicalDrsPresentationSource(
@@ -2229,10 +3373,26 @@ void Rasterizer::ExecutorGpuLatePassFlush(u64 next_attachment_signature, u64 nex
 #endif
 
 void Rasterizer::CpSync() {
-#ifdef __ANDROID__
+    if (IsDeviceTerminal()) {
+        return;
+    }
+    scheduler.FlushPendingBufferTransfers();
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    if (VideoCore::IsManagedVulkanDriverOptimization()) {
+        // PFP_SYNC_ME predates the resource-specific barriers now emitted by
+        // DrawIndirect/DispatchIndirect. A global compute->indirect barrier is
+        // still kept after a real dispatch, but repeated sync packets with no
+        // compute producer must not terminate and reopen dynamic rendering.
+        if (!executor_compute_work_since_cp_sync) {
+            return;
+        }
+        executor_compute_work_since_cp_sync = false;
+    }
     ++executor_completion_work_serial;
 #endif
-    scheduler.FlushPendingBufferTransfers();
+    if (!scheduler.HasRecordingCommandBuffer()) {
+        return;
+    }
     scheduler.EndRendering(Scheduler::EndRenderingReason::RasterizerBarrier);
     auto cmdbuf = scheduler.CommandBuffer();
 
@@ -2250,13 +3410,13 @@ void Rasterizer::CompletionWaitBarrier(const u64 dependency_tick) {
     const bool completion_after_pending_transfers =
         scheduler.HasPendingBufferTransfers();
     scheduler.FlushPendingBufferTransfers();
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (scheduler.IsDeviceLost() || !scheduler.HasRecordingCommandBuffer()) {
         executor_completion_barrier_valid = false;
         return;
     }
 #endif
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ++executor_completion_barrier_calls;
     const u64 current_tick = scheduler.CurrentTick();
     const u64 current_epoch = scheduler.CommandRecordingEpoch();
@@ -2268,10 +3428,13 @@ void Rasterizer::CompletionWaitBarrier(const u64 dependency_tick) {
     // provide the same dependency.  Re-emitting an all-commands barrier here
     // ended dynamic rendering thousands of times per second on Adreno without
     // adding an uncovered resource hazard.
+    const bool turnip_completion_sidecar_elision =
+        ExecutorElideTurnipCompletionSidecars(instance);
     const bool sidecar_dependency_already_ordered =
         Config::managedReadbackBatching() &&
         VideoCore::IsManagedVulkanDriverOptimization() &&
-        (completion_inside_rendering || completion_after_pending_transfers);
+        (completion_inside_rendering || completion_after_pending_transfers ||
+         turnip_completion_sidecar_elision);
     if (sidecar_dependency_already_ordered) {
         VideoCore::RecordVulkanBarrierElision();
         ++executor_completion_barrier_elided;
@@ -2314,7 +3477,7 @@ void Rasterizer::CompletionWaitBarrier(const u64 dependency_tick) {
     }
 #endif
     if (scheduler.TryCompletionBarrierInsideRendering()) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         ++executor_completion_barrier_emitted;
         executor_completion_barrier_tick = current_tick;
         executor_completion_barrier_epoch = scheduler.CommandRecordingEpoch();
@@ -2332,7 +3495,7 @@ void Rasterizer::CompletionWaitBarrier(const u64 dependency_tick) {
         .dstAccessMask =
             vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
     };
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     u64 barrier_epoch{};
     scheduler.CommandBuffer(barrier_epoch).pipelineBarrier2(vk::DependencyInfo{
 #else
@@ -2341,7 +3504,7 @@ void Rasterizer::CompletionWaitBarrier(const u64 dependency_tick) {
         .memoryBarrierCount = 1,
         .pMemoryBarriers = &barrier,
     });
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ++executor_completion_barrier_emitted;
     if (scheduler.CurrentTick() == current_tick) {
         executor_completion_barrier_tick = current_tick;
@@ -2424,7 +3587,7 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
         auto& [image_id, desc] = cb_descs[cb];
         const auto& col_buf = regs.color_buffers[cb];
         const u32 target_mask = regs.color_target_mask.GetMask(cb);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         static const bool kTracePrep =
             ExecutorTracePm4Enabled() ||
             (::access("/data/data/app.lsx4.android/files/lsx4-home/run-trace-draw", F_OK) == 0);
@@ -2502,7 +3665,10 @@ void Rasterizer::EliminateFastClear() {
     }
     VideoCore::TextureCache::ImageDesc desc(col_buf, liverpool->last_cb_extent[0]);
     const auto image_id = texture_cache.FindImage(desc);
-    const auto& image_view = texture_cache.FindRenderTarget(image_id, desc);
+    const auto* image_view = texture_cache.FindRenderTarget(image_id, desc);
+    if (image_view == nullptr) {
+        return;
+    }
     if (!texture_cache.IsMetaCleared(col_buf.CmaskAddress(), col_buf.view.slice_start)) {
         return;
     }
@@ -2512,15 +3678,267 @@ void Rasterizer::EliminateFastClear() {
     auto& image = texture_cache.GetImage(image_id);
     const auto clear_value = LiverpoolToVK::ColorBufferClearValue(col_buf);
 
-    ScopeMarkerBegin(fmt::format("EliminateFastClear:MRT={:#x}:M={:#x}", col_buf.Address(),
-                                 col_buf.CmaskAddress()));
+    if (Config::getVkHostMarkersEnabled()) {
+        ScopeMarkerBegin(fmt::format("EliminateFastClear:MRT={:#x}:M={:#x}", col_buf.Address(),
+                                     col_buf.CmaskAddress()));
+    }
     image.Clear(clear_value, desc.view_info.range);
     ScopeMarkerEnd();
 }
 
+extern "C" {
+__attribute__((used)) std::atomic<std::uint64_t> lsx4_natural_publications{0};
+}
+
+// At entry, no descriptors/geometry for the next work item have been prepared.
+// Existing closed render scopes only: never create a new attachment split.
+namespace {
+struct ClaudeRasterStats {
+    bool enabled = [] {
+        const char* value = std::getenv("EXECUTOR_CLAUDE_RASTER_STATS");
+        return value && value[0] == '1';
+    }();
+    std::chrono::steady_clock::time_point window = std::chrono::steady_clock::now();
+    u64 ns[4]{};
+    u64 n[4]{};
+};
+ClaudeRasterStats g_claude_raster;
+struct ClaudeRasterTimer {
+    int kind;
+    std::chrono::steady_clock::time_point begin{};
+    explicit ClaudeRasterTimer(int kind_) : kind{kind_} {
+        if (g_claude_raster.enabled) begin = std::chrono::steady_clock::now();
+    }
+    ~ClaudeRasterTimer() {
+        if (!g_claude_raster.enabled) return;
+        const auto now = std::chrono::steady_clock::now();
+        g_claude_raster.ns[kind] += static_cast<u64>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(now - begin).count());
+        ++g_claude_raster.n[kind];
+        const auto window = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                now - g_claude_raster.window)
+                                .count();
+        if (window < 2000) return;
+        std::fprintf(stderr,
+                     "[CLAUDE_RASTER] windowMs=%lld draw=%llux%.1fms drawIndirect=%llux%.1fms "
+                     "dispatch=%llux%.1fms dispatchIndirect=%llux%.1fms\n",
+                     static_cast<long long>(window), static_cast<unsigned long long>(g_claude_raster.n[0]),
+                     g_claude_raster.ns[0] / 1e6, static_cast<unsigned long long>(g_claude_raster.n[1]),
+                     g_claude_raster.ns[1] / 1e6, static_cast<unsigned long long>(g_claude_raster.n[2]),
+                     g_claude_raster.ns[2] / 1e6, static_cast<unsigned long long>(g_claude_raster.n[3]),
+                     g_claude_raster.ns[3] / 1e6);
+        g_claude_raster.window = now;
+        for (int i = 0; i < 4; ++i) {
+            g_claude_raster.ns[i] = 0;
+            g_claude_raster.n[i] = 0;
+        }
+    }
+};
+} // namespace
+
+namespace {
+struct ClaudeDispatchEntry {
+    u64 address;
+    u64 count;
+    u64 groups;
+    u32 local;
+    u32 max_groups;
+};
+struct ClaudeDispatchCensus {
+    bool enabled = [] {
+        const char* value = std::getenv("EXECUTOR_CLAUDE_DISPATCH_CENSUS");
+        return value && value[0] == '1';
+    }();
+    std::array<ClaudeDispatchEntry, 128> entries{};
+    u64 other{};
+    std::chrono::steady_clock::time_point window = std::chrono::steady_clock::now();
+};
+ClaudeDispatchCensus g_claude_census;
+void ClaudeCensusNote(u64 address, u32 groups, u32 local) {
+    auto& c = g_claude_census;
+    bool placed = false;
+    for (auto& e : c.entries) {
+        if (e.address == address || e.address == 0) {
+            e.address = address;
+            ++e.count;
+            e.groups += groups;
+            e.local = local;
+            e.max_groups = std::max(e.max_groups, groups);
+            placed = true;
+            break;
+        }
+    }
+    if (!placed) ++c.other;
+    const auto now = std::chrono::steady_clock::now();
+    if (std::chrono::duration_cast<std::chrono::milliseconds>(now - c.window).count() < 2000) return;
+    std::array<ClaudeDispatchEntry, 128> sorted = c.entries;
+    std::sort(sorted.begin(), sorted.end(),
+              [](const auto& a, const auto& b) { return a.count > b.count; });
+    std::fprintf(stderr, "[CLAUDE_DISPATCH_CENSUS] other=%llu", static_cast<unsigned long long>(c.other));
+    for (int i = 0; i < 12 && sorted[i].count != 0; ++i) {
+        std::fprintf(stderr, " | %llx n=%llu groups=%llu max=%u local=%u",
+                     static_cast<unsigned long long>(sorted[i].address),
+                     static_cast<unsigned long long>(sorted[i].count),
+                     static_cast<unsigned long long>(sorted[i].groups), sorted[i].max_groups,
+                     sorted[i].local);
+    }
+    std::fprintf(stderr, "\n");
+    c.entries = {};
+    c.other = 0;
+    c.window = now;
+}
+} // namespace
+
+static bool ClaudeHotFlush(Rasterizer& rasterizer) {
+    static const int mode = [] {
+        const char* value = std::getenv("EXECUTOR_CLAUDE_HOT_FLUSH");
+        return value ? std::atoi(value) : 0;
+    }();
+    static const int min_items = [] {
+        const char* value = std::getenv("EXECUTOR_CLAUDE_HOT_FLUSH_MIN");
+        return value ? std::max(1, std::atoi(value)) : 4;
+    }();
+    if (mode == 0 || VideoCore::claude_hot_written.load(std::memory_order_relaxed) == 0) {
+        return false;
+    }
+    VideoCore::claude_hot_written.store(0, std::memory_order_relaxed);
+    if (mode == 2 && (static_cast<u64>(std::time(nullptr)) / 5u) % 2u != 0u) return false;
+    struct LocalCount { Scheduler* owner{}; u64 tick{}; int count{}; };
+    static thread_local LocalCount local;
+    auto& scheduler = rasterizer.GetScheduler();
+    if (local.owner != &scheduler) { local = {}; local.owner = &scheduler; }
+    const u64 tick = scheduler.CurrentTick();
+    if (tick != local.tick) { local.tick = tick; local.count = 0; }
+    if (++local.count < min_items) {
+        VideoCore::claude_hot_written.store(1, std::memory_order_relaxed);
+        return false;
+    }
+    if (rasterizer.IsDeviceTerminal() || !scheduler.HasRecordingCommandBuffer() ||
+        !scheduler.HasPendingWork()) {
+        return false;
+    }
+    rasterizer.Flush();
+    scheduler.PublishMemoryPressureBoundary();
+    VideoCore::claude_hot_flushes.fetch_add(1, std::memory_order_relaxed);
+    local.tick = scheduler.CurrentTick();
+    local.count = 0;
+    return true;
+}
+
+static bool ClaudeEagerSubmit(Rasterizer& rasterizer) {
+    ClaudeHotFlush(rasterizer);
+    static const int budget = [] {
+        const char* value = std::getenv("EXECUTOR_CLAUDE_EAGER_SUBMIT");
+        return value ? std::atoi(value) : 0;
+    }();
+    if (budget <= 0) return false;
+    static const bool ab = [] {
+        const char* value = std::getenv("EXECUTOR_CLAUDE_EAGER_AB");
+        return value && value[0] == '1';
+    }();
+    static const bool force = [] {
+        const char* value = std::getenv("EXECUTOR_CLAUDE_EAGER_FORCE");
+        return value && value[0] == '1';
+    }();
+    // Adaptive: past the minimum budget, publish only while the GPU has
+    // retired every submitted tick (it is starving); keep batching otherwise.
+    static const bool adaptive = [] {
+        const char* value = std::getenv("EXECUTOR_CLAUDE_EAGER_ADAPTIVE");
+        return value && value[0] == '1';
+    }();
+    if (rasterizer.IsDeviceTerminal()) return true;
+    struct LocalCount { Scheduler* owner{}; u64 tick{}; int count{}; };
+    static thread_local LocalCount local;
+    auto& scheduler = rasterizer.GetScheduler();
+    if (local.owner != &scheduler) { local = {}; local.owner = &scheduler; }
+    const u64 tick = scheduler.CurrentTick();
+    if (tick != local.tick) { local.tick = tick; local.count = 0; }
+    if (local.count < budget) { ++local.count; return true; }
+    if (ab && (static_cast<u64>(std::time(nullptr)) / 5u) % 2u != 0u) return true;
+    if (!scheduler.HasRecordingCommandBuffer() || !scheduler.HasPendingWork() ||
+        (!force && scheduler.IsRendering())) return true;
+    if (adaptive && tick > 1 && !scheduler.IsFree(tick - 1)) return true;
+    rasterizer.Flush();
+    scheduler.PublishMemoryPressureBoundary();
+    local.tick = scheduler.CurrentTick();
+    local.count = 1;
+    return true;
+}
+
+} // namespace Vulkan
+std::atomic<bool> lsx4_claude_cc_barrier_pending{false};
+std::atomic<bool> lsx4_claude_cc_dispatched{false};
+std::atomic<unsigned long long> lsx4_claude_cc_barriers{0};
+namespace Vulkan {
+static void ClaudeConcurrentBarrierBeforeDispatch(vk::CommandBuffer cmdbuf) {
+    if (lsx4_claude_cc_barrier_pending.exchange(false, std::memory_order_relaxed)) {
+        const vk::MemoryBarrier2 barrier{
+            .srcStageMask = vk::PipelineStageFlagBits2::eComputeShader,
+            .srcAccessMask = vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eShaderRead,
+            .dstStageMask = vk::PipelineStageFlagBits2::eComputeShader |
+                            vk::PipelineStageFlagBits2::eDrawIndirect,
+            .dstAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite |
+                             vk::AccessFlagBits2::eIndirectCommandRead,
+        };
+        cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+            .memoryBarrierCount = 1,
+            .pMemoryBarriers = &barrier,
+        });
+        lsx4_claude_cc_barriers.fetch_add(1, std::memory_order_relaxed);
+    }
+    lsx4_claude_cc_dispatched.store(true, std::memory_order_relaxed);
+}
+
+static void PortablePublishNaturalBoundary(Rasterizer& rasterizer) {
+    if (ClaudeEagerSubmit(rasterizer)) return;
+    static const bool enabled = [] {
+        const char* value = std::getenv("EXECUTOR_NATURAL_BOUNDARY_SUBMIT");
+        return value && value[0]=='1' && value[1]=='\0';
+    }();
+    if (!enabled || rasterizer.IsDeviceTerminal()) return;
+    struct LocalBudget { Scheduler* owner{}; NaturalBoundarySubmitBudget budget; };
+    static thread_local LocalBudget local;
+    auto& scheduler = rasterizer.GetScheduler();
+    if (local.owner != &scheduler) { local = {}; local.owner = &scheduler; }
+    if (!scheduler.HasRecordingCommandBuffer() ||
+        !local.budget.Observe(scheduler.CurrentTick(),scheduler.IsRendering(),
+                              scheduler.HasPendingWork())) return;
+    rasterizer.Flush();
+    // Existing complete, queue-ordered, nonblocking publication. Pop only
+    // retired callbacks; CPU readback retains its separate retirement wait.
+    scheduler.PublishMemoryPressureBoundary();
+    local.budget.Published(scheduler.CurrentTick());
+    if (lsx4_natural_publications.fetch_add(1,std::memory_order_relaxed)==0)
+        std::fprintf(stderr,"[PORTABLE_NATURAL_PUBLICATION] first=1 budget=128 activeRenderSplit=0\n");
+}
+
 void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
+    PortablePublishNaturalBoundary(*this);
+    ClaudeRasterTimer claude_raster_timer{0};
+    if (!Config::managedGpuFastPath()) PortableGpu::BeginProducerBindings(&buffer_cache,&scheduler);
+    if (IsDeviceTerminal()) {
+        return;
+    }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    scheduler.MaybePublishExactA750D9SampledRecordingPressureBoundary("draw");
+#endif
+    ExecutorOptionalDrawStageProfile draw_stage_profile{
+        ExecutorDrawStageProfileEnabled(), is_indexed};
+    draw_stage_profile.Begin(ExecutorDrawCpuStage::PreDraw);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    if (ExecutorAndroidRendererProbesEnabled()) {
+        const auto& st = scheduler.GetRenderState();
+        double px = 0.0;
+        for (const auto& vp : liverpool->regs.viewports) {
+            const double w = std::abs(vp.xscale) * 2.0, h = std::abs(vp.yscale) * 2.0;
+            if (w > 0.0 && h > 0.0) { px = w * h; break; }
+        }
+        if (px <= 0.0) px = double(st.width) * double(st.height);
+        g_shade_area.note(st.width, st.height, px);
+    }
+#endif
     RENDERER_TRACE;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ++executor_completion_work_serial;
     static const bool trace_actual_draw =
         ExecutorTraceLiveWideEnabled() ||
@@ -2544,23 +3962,13 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     scheduler.PopPendingOperations();
 
     if (!FilterDraw()) {
+        draw_stage_profile.End(ExecutorDrawCpuStage::PreDraw);
+        draw_stage_profile.MarkFiltered();
         return;
     }
+    draw_stage_profile.End(ExecutorDrawCpuStage::PreDraw);
 
-#ifdef __ANDROID__
-    u64 executor_transfer_epoch =
-        scheduler.PendingBufferTransferRequestEpoch();
-    const auto flush_draw_uploads = [&] {
-        const u64 current_epoch =
-            scheduler.PendingBufferTransferRequestEpoch();
-        if (current_epoch != executor_transfer_epoch) {
-            scheduler.FlushPendingBufferTransfers();
-            executor_transfer_epoch = current_epoch;
-        }
-    };
-#endif
-
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     static const int kBisectDrawLevel = [] {
         const char* e = std::getenv("EXECUTOR_BISECT_DRAW");
         const int lvl = e ? std::atoi(e) : 0;
@@ -2590,7 +3998,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
         rec_shader(regs.ps_program, 0u);
         rec_shader(regs.vs_program, 1u);
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     static const bool kTraceDraw =
         ExecutorTracePm4Enabled() ||
         (::access("/data/data/app.lsx4.android/files/lsx4-home/run-trace-draw", F_OK) == 0);
@@ -2603,7 +4011,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
 #define EXEC_DRAW_TRACE(stage) ((void)0)
 #endif
     EXEC_DRAW_TRACE("enter");
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     const bool executor_draw_diag = Libraries::GnmDriver::ExecutorReplayActive() ||
                                     ExecutorTraceLivePresentResourcesEnabled();
     if (Libraries::GnmDriver::ExecutorReplayActive()) {
@@ -2622,56 +4030,192 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
                             regs.num_indices);
     }
 #endif
+    // The iOS MoltenVK geometry library rejects TRIANGLE_FAN pipelines.
+    // Let the existing quad-to-triangle conversion handle these draws.
+#if defined(LSX4_APPLE_RUNTIME)
+    const bool single_quad_fan = false;
+#else
     const bool single_quad_fan =
         regs.primitive_type == AmdGpu::PrimitiveType::QuadList && regs.num_indices == 4 &&
         regs.stage_enable.raw == AmdGpu::ShaderStageEnable::VgtStages::Vs;
+#endif
+    // MoltenVK has no triangle fans: each fan draw costs an index-conversion
+    // compute pass and a Metal render pass restart. Draw the quad as two
+    // listed triangles in the fan's vertex order (provoking vertices 1 and 2).
+    static const int kQuadTriListMode = [] {
+        const char* value = std::getenv("EXECUTOR_CLAUDE_QUAD_TRILIST");
+        return value ? std::atoi(value) : 0;
+    }();
+    static constexpr u16 kQuadTriListIndices[6]{1, 2, 0, 2, 3, 0};
+    bool quad_tri_list = false;
+    vk::Buffer quad_index_buffer{};
+    u64 quad_index_offset = 0;
+    // Only non-indexed quads: an indexed quad's guest index buffer selects the
+    // vertices and must stay bound.
+    if (single_quad_fan && !is_indexed && kQuadTriListMode != 0) {
+        quad_tri_list = kQuadTriListMode == 1 ||
+                        (kQuadTriListMode == 2 &&
+                         (static_cast<u64>(std::time(nullptr)) / 5u) % 2u == 0u);
+        if (quad_tri_list) {
+            auto& stream = buffer_cache.GetUtilityBuffer(VideoCore::MemoryUsage::Stream);
+            const auto [index_data, index_offset] = stream.Map(sizeof(kQuadTriListIndices), 4);
+            if (index_data != nullptr) {
+                std::memcpy(index_data, kQuadTriListIndices, sizeof(kQuadTriListIndices));
+                stream.Commit();
+                quad_index_buffer = stream.Handle();
+                quad_index_offset = index_offset;
+            } else {
+                quad_tri_list = false;
+            }
+        }
+    }
+    draw_stage_profile.Begin(ExecutorDrawCpuStage::PipelineLookup);
     const GraphicsPipeline* pipeline =
-        pipeline_cache.GetGraphicsPipeline(single_quad_fan
-                                               ? std::optional{AmdGpu::PrimitiveType::TriangleFan}
-                                               : std::nullopt);
+        pipeline_cache.GetGraphicsPipeline(
+            single_quad_fan
+                ? std::optional{quad_tri_list ? AmdGpu::PrimitiveType::TriangleList
+                                              : AmdGpu::PrimitiveType::TriangleFan}
+                : std::nullopt);
+    draw_stage_profile.End(ExecutorDrawCpuStage::PipelineLookup);
     if (!pipeline || !pipeline->IsValid()) {
+        draw_stage_profile.MarkPipelineMiss();
         EXEC_DRAW_TRACE("no_pipeline_return");
         return;
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (ExecutorBisectSkipPipeline(pipeline->GetPipelineHash())) {
         return;
     }
 #endif
     EXEC_DRAW_TRACE("pipeline_ok");
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorPreparePhysicalDrsDraw(pipeline);
     if (kBisectDrawLevel == 2) {
         return;
     }
 #endif
 
+    draw_stage_profile.Begin(ExecutorDrawCpuStage::PrepareRenderState);
     PrepareRenderState(pipeline);
+    draw_stage_profile.End(ExecutorDrawCpuStage::PrepareRenderState);
     EXEC_DRAW_TRACE("render_state_ok");
+    auto resource_upload_batch = scheduler.BeginBufferUploadBatch();
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    buffer_cache.BeginReadOnlyDescriptorSnapshotBatch();
+    SCOPE_EXIT { buffer_cache.CancelReadOnlyDescriptorSnapshotBatch(); };
+#endif
     if (!BindResources(pipeline)) {
+        draw_stage_profile.MarkBindFailure();
+        draw_stage_profile.Begin(ExecutorDrawCpuStage::UploadFlush);
+        resource_upload_batch.Flush();
+        draw_stage_profile.End(ExecutorDrawCpuStage::UploadFlush);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        buffer_cache.RetireReadOnlyDescriptorSnapshotBatch(scheduler.CurrentTick());
+#endif
         EXEC_DRAW_TRACE("bind_resources_return");
         return;
     }
-#ifdef __ANDROID__
-    flush_draw_uploads();
-#endif
+    draw_stage_profile.Begin(ExecutorDrawCpuStage::UploadFlush);
+    resource_upload_batch.Flush();
+    draw_stage_profile.End(ExecutorDrawCpuStage::UploadFlush);
     EXEC_DRAW_TRACE("bind_resources_ok");
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (kBisectDrawLevel == 3) {
+        buffer_cache.RetireReadOnlyDescriptorSnapshotBatch(scheduler.CurrentTick());
         return;
     }
 #endif
-    auto state = BeginRendering(pipeline);
-#ifdef __ANDROID__
-    flush_draw_uploads();
+
+    const bool executor_gpu_probe_enabled = texture_cache.ExecutorGpuContentProbeEnabled();
+    const u64 executor_gpu_probe_draw =
+        executor_gpu_probe_enabled ? ++executor_gpu_probe_draw_sequence : 0;
+    const auto* executor_gpu_probe_fragment =
+        pipeline->TryGetStage(Shader::LogicalStage::Fragment);
+    const u64 executor_gpu_probe_fragment_hash =
+        executor_gpu_probe_fragment ? executor_gpu_probe_fragment->pgm_hash : 0;
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    const auto executor_gpu_probe_attachments =
+        executor_gpu_probe_enabled ? ExecutorSummarizeAttachments(cb_descs, db_desc)
+                                   : ExecutorVkAttachmentSummary{};
+    const u64 executor_gpu_probe_attachment_signature =
+        executor_gpu_probe_attachments.signature;
+    const bool executor_gpu_probe_late = AmdGpu::RenderWaveTrace::LateFrameCaptureActive();
+#else
+    const u64 executor_gpu_probe_attachment_signature = 0;
+    const bool executor_gpu_probe_late = false;
 #endif
-#ifdef __ANDROID__
+    const u64 executor_gpu_probe_extent = executor_gpu_probe_enabled
+        ? texture_cache.ExecutorGpuContentProbeExtentFilter() : 0;
+    const bool executor_gpu_probe_extent_matches = executor_gpu_probe_extent &&
+        executor_gpu_probe_fragment && std::ranges::any_of(
+            executor_gpu_probe_fragment->images, [&](const auto& descriptor) {
+                const auto sharp = descriptor.GetSharp(*executor_gpu_probe_fragment);
+                if (!descriptor.is_written) texture_cache.ExecutorGpuContentProbeObserveImage(sharp);
+                return !descriptor.is_written &&
+                    static_cast<u64>(sharp.width + 1) == (executor_gpu_probe_extent >> 32) &&
+                    static_cast<u64>(sharp.height + 1) == (executor_gpu_probe_extent & 0xffffffffu);
+            });
+    const bool executor_gpu_probe_selected =
+        executor_gpu_probe_enabled &&
+        texture_cache.ExecutorGpuContentProbeDrawSelected(executor_gpu_probe_draw,
+                                                          executor_gpu_probe_fragment_hash,
+                                                          executor_gpu_probe_attachment_signature,
+                                                          executor_gpu_probe_attachments.color_count,
+                                                          cb_descs[0].first
+                                                              ? cb_descs[0].second.info.size.width
+                                                              : 0,
+                                                          cb_descs[0].first
+                                                              ? cb_descs[0].second.info.size.height
+                                                              : 0,
+                                                          static_cast<bool>(db_desc.first),
+                                                          regs.num_indices, false,
+                                                          executor_gpu_probe_extent_matches);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    const bool executor_gpu_probe_buffers =
+        executor_gpu_probe_selected && ExecutorGpuContentProbeBuffersEnabled();
+#else
+    const bool executor_gpu_probe_buffers = false;
+#endif
+
+    // Publish geometry ranges before attachment discovery and Image::Transit so
+    // aliased buffer/image dependencies are visible to the transition path.
+    auto geometry_upload_batch = scheduler.BeginBufferUploadBatch();
+    draw_stage_profile.Begin(ExecutorDrawCpuStage::VertexIndex);
+    const auto prepared_vertex_buffers =
+        buffer_cache.PrepareVertexBuffers(*pipeline, buffer_barriers,
+                                          executor_gpu_probe_buffers, executor_gpu_probe_draw);
+    if (!prepared_vertex_buffers.valid) {
+        draw_stage_profile.End(ExecutorDrawCpuStage::VertexIndex);
+        draw_stage_profile.Begin(ExecutorDrawCpuStage::UploadFlush);
+        geometry_upload_batch.Flush();
+        draw_stage_profile.End(ExecutorDrawCpuStage::UploadFlush);
+        buffer_cache.RetireReadOnlyDescriptorSnapshotBatch(scheduler.CurrentTick());
+        draw_stage_profile.MarkBindFailure();
+        EXEC_DRAW_TRACE("invalid_vertex_range_return");
+        return;
+    }
+    EXEC_DRAW_TRACE("vertex_buffers_ok");
+    VideoCore::BufferCache::PreparedIndexBuffer prepared_index_buffer{};
+    if (is_indexed) {
+        prepared_index_buffer =
+            buffer_cache.PrepareIndexBuffer(index_offset, buffer_barriers,
+                                            executor_gpu_probe_buffers, executor_gpu_probe_draw);
+    }
+    draw_stage_profile.End(ExecutorDrawCpuStage::VertexIndex);
+    draw_stage_profile.Begin(ExecutorDrawCpuStage::UploadFlush);
+    geometry_upload_batch.Flush();
+    draw_stage_profile.End(ExecutorDrawCpuStage::UploadFlush);
+    draw_stage_profile.Begin(ExecutorDrawCpuStage::BeginRendering);
+    auto state = BeginRendering(pipeline);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     const bool executor_physical_drs_selected =
         ExecutorBeginPhysicalDrs(pipeline, state);
 #endif
+    UpdateAttachmentlessRenderArea(state);
     UpdateFragmentShadingRate(pipeline, state);
+    draw_stage_profile.End(ExecutorDrawCpuStage::BeginRendering);
     EXEC_DRAW_TRACE("begin_rendering_ok");
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (Libraries::GnmDriver::ExecutorReplayActive()) {
         bool any_color = false;
         for (u32 cb = 0; cb < state.num_color_attachments; ++cb) {
@@ -2687,44 +4231,14 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     }
 #endif
 
-    const bool executor_gpu_probe_enabled = texture_cache.ExecutorGpuContentProbeEnabled();
-    const u64 executor_gpu_probe_draw =
-        executor_gpu_probe_enabled ? ++executor_gpu_probe_draw_sequence : 0;
-    const auto* executor_gpu_probe_fragment =
-        pipeline->TryGetStage(Shader::LogicalStage::Fragment);
-    const u64 executor_gpu_probe_fragment_hash =
-        executor_gpu_probe_fragment ? executor_gpu_probe_fragment->pgm_hash : 0;
-#ifdef __ANDROID__
-    const auto executor_gpu_probe_attachments =
-        executor_gpu_probe_enabled ? ExecutorSummarizeAttachments(cb_descs, db_desc)
-                                   : ExecutorVkAttachmentSummary{};
-    const u64 executor_gpu_probe_attachment_signature =
-        executor_gpu_probe_attachments.signature;
-    const bool executor_gpu_probe_late = AmdGpu::RenderWaveTrace::LateFrameCaptureActive();
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (executor_gpu_probe_late) {
         ExecutorGpuLatePassTransition(executor_gpu_probe_attachment_signature,
                                       executor_gpu_probe_draw, "graphics_signature");
     }
-#else
-    const u64 executor_gpu_probe_attachment_signature = 0;
-    const bool executor_gpu_probe_late = false;
 #endif
-    const bool executor_gpu_probe_selected =
-        executor_gpu_probe_enabled &&
-        texture_cache.ExecutorGpuContentProbeDrawSelected(executor_gpu_probe_draw,
-                                                          executor_gpu_probe_fragment_hash,
-                                                          executor_gpu_probe_attachment_signature,
-                                                          executor_gpu_probe_attachments.color_count,
-                                                          cb_descs[0].first
-                                                              ? cb_descs[0].second.info.size.width
-                                                              : 0,
-                                                          cb_descs[0].first
-                                                              ? cb_descs[0].second.info.size.height
-                                                              : 0,
-                                                          static_cast<bool>(db_desc.first),
-                                                          regs.num_indices, false);
     if (executor_gpu_probe_selected) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         const auto& probe_key = pipeline->GetGraphicsKey();
         const auto& probe_vs_info = pipeline->GetStage(Shader::LogicalStage::Vertex);
         const auto [probe_vertex_offset, probe_instance_offset] =
@@ -2802,11 +4316,16 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
                 const auto& desc = probe_stage->buffers[stage_buffer];
                 const auto sharp = desc.GetSharp(*probe_stage);
                 const auto& host = buffer_infos[probe_global_buffer];
+                const VAddr sharp_address = static_cast<VAddr>(sharp.base_address);
+                const u64 sharp_size = desc.IsSpecial() ? 0 : sharp.GetSize();
+                const auto sharp_fingerprint =
+                    ExecutorFingerprintGuestRange(memory, sharp_address, sharp_size);
                 __android_log_print(
                     ANDROID_LOG_INFO, "LSX4Native",
                     "[EXECUTOR_GPU_BUFFER_BINDING] seq=%llu global=%u stage=%u stageHash=0x%llx "
                     "slot=%u sharpIdx=%u guest=0x%llx guestSize=%u storage=%u written=%u "
-                    "hostOffset=0x%llx hostRange=0x%llx compensation=0x%x storageAlign=%llu",
+                    "hostOffset=0x%llx hostRange=0x%llx compensation=0x%x storageAlign=%llu "
+                    "readable=%u clamped=%llu sampleDigest=0x%llx",
                     static_cast<unsigned long long>(executor_gpu_probe_draw), probe_global_buffer,
                     static_cast<unsigned>(probe_stage->l_stage),
                     static_cast<unsigned long long>(probe_stage->pgm_hash), stage_buffer,
@@ -2817,15 +4336,23 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
                     static_cast<unsigned long long>(host.offset),
                     static_cast<unsigned long long>(host.range),
                     static_cast<unsigned>(push_data.buf_offsets[probe_global_buffer]),
-                    static_cast<unsigned long long>(instance.StorageMinAlignment()));
-                if (probe_stage->l_stage == Shader::LogicalStage::Vertex &&
-                    sharp.base_address != 0 && sharp.GetSize() != 0 &&
+                    static_cast<unsigned long long>(instance.StorageMinAlignment()),
+                    sharp_fingerprint.readable ? 1u : 0u,
+                    static_cast<unsigned long long>(sharp_fingerprint.clamped_size),
+                    static_cast<unsigned long long>(sharp_fingerprint.digest));
+                if (executor_gpu_probe_buffers && sharp.base_address != 0 && sharp.GetSize() != 0 &&
                     host.buffer != VK_NULL_HANDLE) {
                     const u64 exact_bound_offset =
                         host.offset + push_data.buf_offsets[probe_global_buffer];
+                    const char* role =
+                        probe_stage->l_stage == Shader::LogicalStage::Fragment
+                            ? "fs_buffer"
+                        : probe_stage->l_stage == Shader::LogicalStage::Vertex
+                            ? "vs_buffer"
+                            : "stage_buffer";
                     buffer_cache.ExecutorProbeBoundGpuBuffer(
                         static_cast<VAddr>(sharp.base_address), sharp.GetSize(), host.buffer,
-                        exact_bound_offset, "vs_buffer", executor_gpu_probe_draw, stage_buffer);
+                        exact_bound_offset, role, executor_gpu_probe_draw, stage_buffer);
                 }
             }
         }
@@ -2966,7 +4493,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
             "writes=%zu buffers=%zu images=%zu feedback=%u/%u depthUnrestricted=%u "
             "clipSpace=%u zCtl=%u%u zRaw=%.6f,%.6f zEffective=%.6f,%.6f "
             "zBounds=%.6f,%.6f "
-            "gsMode=0x%x gsScenario=%u cut=%u onchip=%u esPass=%u",
+            "gsMode=0x%x gsScenario=%u cut=%u onchip=%u esPass=%u suVtxRaw=0x%x",
             static_cast<unsigned long long>(executor_gpu_probe_draw),
             static_cast<unsigned long long>(executor_gpu_probe_fragment_hash),
             static_cast<unsigned long long>(
@@ -3046,7 +4573,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
             probe_depth_bounds.zmin, probe_depth_bounds.zmax,
             std::bit_cast<u32>(regs.vgt_gs_mode),
             static_cast<unsigned>(regs.vgt_gs_mode.mode), regs.vgt_gs_mode.cut_mode,
-            regs.vgt_gs_mode.onchip, regs.vgt_gs_mode.es_passthru);
+            regs.vgt_gs_mode.onchip, regs.vgt_gs_mode.es_passthru, regs.reg_array[0xA2F9]);
         const auto log_probe_image = [&](const char* role, VideoCore::ImageId image_id,
                                          u64 guest_address) {
             if (!image_id) {
@@ -3104,12 +4631,12 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
             Common::ContentFingerprint64 flat_fingerprint{
                 Common::FingerprintDomain::ShaderUserData};
             u32 flat_nonzero = 0;
-            for (const u32 value : probe_stage->flattened_ud_buf) {
+            const auto flat = probe_stage->FlattenedUserData();
+            for (const u32 value : flat) {
                 flat_fingerprint.UpdateLittleEndian(value);
                 flat_nonzero += value != 0;
             }
             const u64 flat_digest = flat_fingerprint.Finish();
-            const auto& flat = probe_stage->flattened_ud_buf;
             const auto flat_at = [&](size_t index) {
                 return index < flat.size() ? flat[index] : 0u;
             };
@@ -3204,24 +4731,11 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
         }
     }
 
-    const auto prepared_vertex_buffers =
-        buffer_cache.PrepareVertexBuffers(*pipeline, buffer_barriers,
-                                          executor_gpu_probe_selected, executor_gpu_probe_draw);
-    EXEC_DRAW_TRACE("vertex_buffers_ok");
-    VideoCore::BufferCache::PreparedIndexBuffer prepared_index_buffer{};
-    if (is_indexed) {
-        prepared_index_buffer =
-            buffer_cache.PrepareIndexBuffer(index_offset, buffer_barriers,
-                                            executor_gpu_probe_selected, executor_gpu_probe_draw);
-    }
-#ifdef __ANDROID__
-    flush_draw_uploads();
-#endif
-
+    draw_stage_profile.Begin(ExecutorDrawCpuStage::DescriptorBind);
     buffer_cache.GetUtilityBuffer(VideoCore::MemoryUsage::Stream).RetainCurrentAllocation();
-
     pipeline->BindResources(set_writes, buffer_barriers, push_data);
-#ifdef __ANDROID__
+    draw_stage_profile.End(ExecutorDrawCpuStage::DescriptorBind);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     const bool executor_post_bind_dynamic =
         ExecutorNeedsQualcommPostBindDynamicState(instance);
     if (!executor_post_bind_dynamic) {
@@ -3230,7 +4744,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
 #else
     UpdateDynamicState(pipeline, is_indexed);
 #endif
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (executor_gpu_probe_selected && executor_gpu_probe_late) {
         ExecutorGpuLatePassArm(executor_gpu_probe_attachment_signature,
                                executor_gpu_probe_draw, executor_gpu_probe_fragment_hash);
@@ -3241,18 +4755,20 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     // no longer end this scope while the draw is being bound. Preserve the
     // proven Qualcomm ordering for every ordinary draw.
     const bool executor_late_render_scope =
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         executor_physical_drs_selected;
 #else
         false;
 #endif
     if (!executor_late_render_scope) {
+        draw_stage_profile.Begin(ExecutorDrawCpuStage::BeginRendering);
         scheduler.BeginRendering(state);
+        draw_stage_profile.End(ExecutorDrawCpuStage::BeginRendering);
     }
     const auto& vs_info = pipeline->GetStage(Shader::LogicalStage::Vertex);
     const auto& fetch_shader = pipeline->GetFetchShader();
     auto [vertex_offset, instance_offset] = GetDrawOffsets(regs, vs_info, fetch_shader);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     static const bool kForceRectListFirstVertexZero =
         ::access("/data/data/app.lsx4.android/files/lsx4-home/"
                  "run-force-rectlist-first-vertex-zero",
@@ -3271,22 +4787,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     }
 #endif
 
-    const auto cmdbuf = scheduler.CommandBuffer();
-#ifdef __ANDROID__
-    ExecutorBindGuestGraphicsPipeline(pipeline, cmdbuf);
-#else
-    cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline->Handle());
-    scheduler.MarkPipelineBind(vk::PipelineBindPoint::eGraphics);
-#endif
-    buffer_cache.BindPreparedVertexBuffers(prepared_vertex_buffers);
-    if (is_indexed) {
-        buffer_cache.BindPreparedIndexBuffer(prepared_index_buffer);
-    }
-#ifdef __ANDROID__
-    if (executor_post_bind_dynamic) {
-        UpdateDynamicState(pipeline, is_indexed);
-    }
-    ExecutorSealGuestGraphicsPipelineState(pipeline, cmdbuf);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (executor_physical_drs_selected) {
         std::scoped_lock drs_lock{executor_physical_drs_mutex};
         if (!executor_physical_drs_draw_active) {
@@ -3302,10 +4803,34 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     if (executor_late_render_scope) {
         // Record the render scope only after every operation that can flush
         // transfers or resolve a physical DRS target.
+        draw_stage_profile.Begin(ExecutorDrawCpuStage::BeginRendering);
         scheduler.BeginRendering(state);
+        draw_stage_profile.End(ExecutorDrawCpuStage::BeginRendering);
     }
+    if (!scheduler.HasRecordingCommandBuffer()) {
+        ResetBindings();
+        return;
+    }
+    draw_stage_profile.Begin(ExecutorDrawCpuStage::CommandBind);
+    const auto cmdbuf = scheduler.CommandBuffer();
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    ExecutorBindGuestGraphicsPipeline(pipeline, cmdbuf);
+#else
+    cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline->Handle());
+    scheduler.MarkPipelineBind(vk::PipelineBindPoint::eGraphics);
+#endif
+    buffer_cache.BindPreparedVertexBuffers(prepared_vertex_buffers);
+    if (is_indexed) {
+        buffer_cache.BindPreparedIndexBuffer(prepared_index_buffer);
+    }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    if (executor_post_bind_dynamic) {
+        UpdateDynamicState(pipeline, is_indexed);
+    }
+    ExecutorSealGuestGraphicsPipelineState(pipeline, cmdbuf);
+#endif
     EXEC_DRAW_TRACE("before_draw_cmd");
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     const bool executor_depth_write_oracle_clear =
         executor_gpu_probe_selected && executor_gpu_probe_late && db_desc.first &&
         ExecutorClaimDepthWriteOracle(executor_gpu_probe_attachment_signature);
@@ -3339,6 +4864,11 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
             cmdbuf.setDepthBoundsTestEnable(false);
         }
         cmdbuf.setDepthBiasEnable(false);
+        // The oracle deliberately overwrites guest dynamic state. Publish the
+        // invalidation before any diagnostic early return so a skipped draw
+        // cannot leave the tracker authoritative for state that is no longer
+        // in the command buffer.
+        scheduler.GetDynamicState().Invalidate();
         static std::atomic<u32> replay_logs{0};
         const u32 replay_log = replay_logs.fetch_add(1, std::memory_order_relaxed);
         if (replay_log < 4) {
@@ -3384,7 +4914,7 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     }
 #endif
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (kBisectDrawLevel == 4) {
         ResetBindings();
         return;
@@ -3393,14 +4923,14 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
         const char* value = std::getenv("EXECUTOR_BISECT_DRAW_MAX");
         return value ? std::strtoull(value, nullptr, 10) : 0ull;
     }();
-    static std::atomic<u64> bisect_draw_sequence{0};
-    const u64 bisect_draw_sequence_value =
-        bisect_draw_sequence.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (kBisectDrawMax != 0 && bisect_draw_sequence_value > kBisectDrawMax) {
-        ResetBindings();
-        return;
-    }
     if (kBisectDrawMax != 0) {
+        static std::atomic<u64> bisect_draw_sequence{0};
+        const u64 bisect_draw_sequence_value =
+            bisect_draw_sequence.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (bisect_draw_sequence_value > kBisectDrawMax) {
+            ResetBindings();
+            return;
+        }
         __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
                             "[EXECUTOR_BISECT_DRAW_MAX] execute=%llu max=%llu pipe=0x%llx "
                             "vs=0x%llx ps=0x%llx elements=%u cb0=0x%llx",
@@ -3415,17 +4945,44 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
                             static_cast<unsigned long long>(regs.color_buffers[0].Address()));
     }
 #endif
-    if (is_indexed) {
+    draw_stage_profile.End(ExecutorDrawCpuStage::CommandBind);
+    draw_stage_profile.Begin(ExecutorDrawCpuStage::DrawEmit);
+    if (Config::getVkHostMarkersEnabled()) {
+        // Keep the failing GPU command identifiable without logging guest shader
+        // source. This is disabled in ordinary runs, including performance tests.
+        const auto& marker_key = pipeline->GetGraphicsKey();
+        ScopedMarkerInsert(fmt::format(
+            "Draw:pipe={:#x}:vs={:#x}:ps={:#x}:indexed={}:count={}:instances={}:cb0={:#x}:pass={}x{}x{}:colors={}:depth={}:stencil={}",
+            pipeline->GetPipelineHash(),
+            marker_key.stage_hashes[u32(Shader::LogicalStage::Vertex)],
+            marker_key.stage_hashes[u32(Shader::LogicalStage::Fragment)], is_indexed,
+            regs.num_indices, regs.num_instances.NumInstances(), regs.color_buffers[0].Address(),
+            state.width, state.height, state.num_layers,
+            std::count_if(state.color_attachments.begin(), state.color_attachments.end(),
+                          [](const auto& attachment) { return bool(attachment.image_view); }),
+            state.depth_stencil_attachment.has_depth, state.depth_stencil_attachment.has_stencil));
+    }
+    if (quad_tri_list) {
+        buffer_cache.BindPreparedIndexBuffer(VideoCore::BufferCache::PreparedIndexBuffer{
+            .buffer = quad_index_buffer,
+            .offset = quad_index_offset,
+            .type = vk::IndexType::eUint16,
+        });
+        cmdbuf.drawIndexed(6, regs.num_instances.NumInstances(), 0, s32(vertex_offset),
+                           instance_offset);
+    } else if (is_indexed) {
         cmdbuf.drawIndexed(regs.num_indices, regs.num_instances.NumInstances(), 0,
                            s32(vertex_offset), instance_offset);
     } else {
         cmdbuf.draw(regs.num_indices, regs.num_instances.NumInstances(), vertex_offset,
                     instance_offset);
     }
-#ifdef __ANDROID__
-    if (executor_depth_write_oracle) {
-        scheduler.GetDynamicState().Invalidate();
-    }
+    PortableGpu::CommitProducerBindings(&buffer_cache,&scheduler,scheduler.CurrentTick());
+    draw_stage_profile.End(ExecutorDrawCpuStage::DrawEmit);
+    draw_stage_profile.MarkEmitted();
+    draw_stage_profile.Begin(ExecutorDrawCpuStage::PostDraw);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    buffer_cache.RetireReadOnlyDescriptorSnapshotBatch(scheduler.CurrentTick());
 #endif
     if (executor_gpu_probe_selected && !executor_gpu_probe_late) {
         for (const auto& color_desc : cb_descs) {
@@ -3450,13 +5007,39 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
             if (sampled_probe_count++ >= 8) {
                 break;
             }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+            const auto& probe_image = texture_cache.GetImage(probe.image_id);
+            const auto& mapping = probe.view_info.mapping;
+            __android_log_print(
+                ANDROID_LOG_INFO, "LSX4Native",
+                "[EXECUTOR_GPU_IMAGE_VIEW_STATE] seq=%llu stage=%u hash=0x%llx imageId=%u "
+                "imageFormat=%s requestedViewFormat=%s effectiveViewFormat=%s viewType=%u "
+                "mapping=%u,%u,%u,%u mip=%u+%u layer=%u+%u storage=%u aspect=0x%x "
+                "vkImage=0x%llx vkImageView=0x%llx layout=%u",
+                static_cast<unsigned long long>(executor_gpu_probe_draw), probe.stage,
+                static_cast<unsigned long long>(probe.stage_hash), probe.image_id.index,
+                vk::to_string(probe.image_format).c_str(),
+                vk::to_string(probe.view_info.format).c_str(),
+                vk::to_string(probe.effective_view_format).c_str(),
+                static_cast<unsigned>(probe.view_info.type),
+                static_cast<unsigned>(mapping.r), static_cast<unsigned>(mapping.g),
+                static_cast<unsigned>(mapping.b), static_cast<unsigned>(mapping.a),
+                probe.view_info.range.base.level, probe.view_info.range.extent.levels,
+                probe.view_info.range.base.layer, probe.view_info.range.extent.layers,
+                probe.view_info.is_storage ? 1u : 0u,
+                static_cast<unsigned>(static_cast<VkImageAspectFlags>(probe.image_aspect)),
+                static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(
+                    static_cast<VkImage>(probe_image.GetImage()))),
+                static_cast<unsigned long long>(probe.image_view_handle),
+                static_cast<unsigned>(probe_image.backing->state.layout));
+#endif
             texture_cache.ExecutorGpuContentProbe(
                 probe.image_id,
                 VideoCore::TextureCache::ExecutorGpuContentRole::SampledBeforeDraw,
                 probe.stage, probe.stage_hash, executor_gpu_probe_draw);
         }
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (!Config::managedGpuFastPath() || ExecutorVkJournalRequested()) {
         const auto& key = pipeline->GetGraphicsKey();
         const auto& color = cb_descs[0].second.info;
@@ -3489,6 +5072,11 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
             static_cast<u32>(pipeline->GetDepthFormat()),
             static_cast<u32>(set_writes.size()), static_cast<u32>(buffer_infos.size()),
             static_cast<u32>(image_infos.size()), executor_gpu_probe_enabled);
+        scheduler.RecordGpuFaultDrawCheckpoint(
+            journal_sequence, pipeline->GetPipelineHash(), regs.num_indices,
+            is_indexed ? ExecutorVkJournalDrawType::IndexedDirect
+                       : ExecutorVkJournalDrawType::Direct,
+            static_cast<u32>(key.prim_type));
         if (executor_gpu_probe_selected) {
             ExecutorVkJournalArmContentProbe(&scheduler, journal_sequence,
                                              executor_gpu_probe_draw,
@@ -3506,11 +5094,12 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     if (!Config::managedGpuFastPath() || ExecutorVkJournalRequested()) {
         ExecutorTraceDrawnColorTarget(cb_descs[0].first ? &cb_descs[0].second : nullptr);
     }
-    if (cb_descs[0].first) {
-        texture_cache.ExecutorTrackLiveDrawnColorTarget(cb_descs[0].first);
+    if (cb_image_uids[0] != 0) {
+        texture_cache.ExecutorTrackLiveDrawnColorTarget(cb_descs[0].first,
+                                                        cb_image_uids[0]);
     }
 #endif
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (trace_actual_draw) {
         __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
                             "[EXECUTOR_VK_ACTUAL_DRAW] phase=vk_cmd_draw indexed=%u numIdx=%u "
@@ -3520,12 +5109,22 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     }
 #endif
     ResetBindings();
+    draw_stage_profile.End(ExecutorDrawCpuStage::PostDraw);
 }
 
 void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u32 stride,
                               u32 max_count, VAddr count_address) {
+    PortablePublishNaturalBoundary(*this);
+    ClaudeRasterTimer claude_raster_timer{1};
+    if (!Config::managedGpuFastPath()) PortableGpu::BeginProducerBindings(&buffer_cache,&scheduler);
+    if (IsDeviceTerminal()) {
+        return;
+    }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    scheduler.MaybePublishExactA750D9SampledRecordingPressureBoundary("draw-indirect");
+#endif
     RENDERER_TRACE;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ++executor_completion_work_serial;
 #endif
 
@@ -3535,42 +5134,66 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
         return;
     }
 
-#ifdef __ANDROID__
-    u64 executor_transfer_epoch =
-        scheduler.PendingBufferTransferRequestEpoch();
-    const auto flush_draw_uploads = [&] {
-        const u64 current_epoch =
-            scheduler.PendingBufferTransferRequestEpoch();
-        if (current_epoch != executor_transfer_epoch) {
-            scheduler.FlushPendingBufferTransfers();
-            executor_transfer_epoch = current_epoch;
-        }
-    };
-#endif
-
     const GraphicsPipeline* pipeline = pipeline_cache.GetGraphicsPipeline();
     if (!pipeline || !pipeline->IsValid()) {
         return;
     }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (ExecutorBisectSkipPipeline(pipeline->GetPipelineHash())) {
         return;
     }
     ExecutorPreparePhysicalDrsDraw(pipeline);
 #endif
     PrepareRenderState(pipeline);
+    auto resource_upload_batch = scheduler.BeginBufferUploadBatch();
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    buffer_cache.BeginReadOnlyDescriptorSnapshotBatch();
+    SCOPE_EXIT { buffer_cache.CancelReadOnlyDescriptorSnapshotBatch(); };
+#endif
     if (!BindResources(pipeline)) {
+        resource_upload_batch.Flush();
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        buffer_cache.RetireReadOnlyDescriptorSnapshotBatch(scheduler.CurrentTick());
+#endif
         return;
     }
-#ifdef __ANDROID__
-    flush_draw_uploads();
-#endif
+    resource_upload_batch.Flush();
+
+    auto geometry_upload_batch = scheduler.BeginBufferUploadBatch();
+
+    const auto& [buffer, base] =
+        buffer_cache.ObtainReadOnlyBuffer(
+            arg_address + offset, stride * max_count,
+            VideoCore::BufferCache::ReadOnlyBufferUsage::Indirect);
+
+    VideoCore::Buffer* count_buffer{};
+    u32 count_base{};
+    if (count_address != 0) {
+        std::tie(count_buffer, count_base) =
+            buffer_cache.ObtainReadOnlyBuffer(
+                count_address, 4,
+                VideoCore::BufferCache::ReadOnlyBufferUsage::Indirect);
+    }
+
+    const auto prepared_vertex_buffers =
+        buffer_cache.PrepareVertexBuffers(*pipeline, buffer_barriers);
+    if (!prepared_vertex_buffers.valid) {
+        geometry_upload_batch.Flush();
+        buffer_cache.RetireReadOnlyDescriptorSnapshotBatch(scheduler.CurrentTick());
+        return;
+    }
+    VideoCore::BufferCache::PreparedIndexBuffer prepared_index_buffer{};
+    if (is_indexed) {
+        prepared_index_buffer = buffer_cache.PrepareIndexBuffer(0, buffer_barriers);
+    }
+    geometry_upload_batch.Flush();
     auto state = BeginRendering(pipeline);
-#ifdef __ANDROID__
-    flush_draw_uploads();
-    ExecutorBeginPhysicalDrs(pipeline, state);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    const bool executor_physical_drs_selected =
+        ExecutorBeginPhysicalDrs(pipeline, state);
 #endif
+    UpdateAttachmentlessRenderArea(state);
     UpdateFragmentShadingRate(pipeline, state);
     const auto& regs = liverpool->regs;
 
@@ -3581,7 +5204,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
         pipeline->TryGetStage(Shader::LogicalStage::Fragment);
     const u64 executor_gpu_probe_fragment_hash =
         executor_gpu_probe_fragment ? executor_gpu_probe_fragment->pgm_hash : 0;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     const auto executor_gpu_probe_attachments =
         executor_gpu_probe_enabled ? ExecutorSummarizeAttachments(cb_descs, db_desc)
                                    : ExecutorVkAttachmentSummary{};
@@ -3596,6 +5219,17 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     const u64 executor_gpu_probe_attachment_signature = 0;
     const bool executor_gpu_probe_late = false;
 #endif
+    const u64 executor_gpu_probe_extent = executor_gpu_probe_enabled
+        ? texture_cache.ExecutorGpuContentProbeExtentFilter() : 0;
+    const bool executor_gpu_probe_extent_matches = executor_gpu_probe_extent &&
+        executor_gpu_probe_fragment && std::ranges::any_of(
+            executor_gpu_probe_fragment->images, [&](const auto& descriptor) {
+                const auto sharp = descriptor.GetSharp(*executor_gpu_probe_fragment);
+                if (!descriptor.is_written) texture_cache.ExecutorGpuContentProbeObserveImage(sharp);
+                return !descriptor.is_written &&
+                    static_cast<u64>(sharp.width + 1) == (executor_gpu_probe_extent >> 32) &&
+                    static_cast<u64>(sharp.height + 1) == (executor_gpu_probe_extent & 0xffffffffu);
+            });
     const bool executor_gpu_probe_selected =
         executor_gpu_probe_enabled &&
         texture_cache.ExecutorGpuContentProbeDrawSelected(executor_gpu_probe_draw,
@@ -3608,9 +5242,10 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
                                                           cb_descs[0].first
                                                               ? cb_descs[0].second.info.size.height
                                                               : 0,
-                                                          static_cast<bool>(db_desc.first), 0, true);
+                                                          static_cast<bool>(db_desc.first), 0, true,
+                                                          executor_gpu_probe_extent_matches);
     if (executor_gpu_probe_selected) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         const auto& probe_key = pipeline->GetGraphicsKey();
         const auto probe_stage_hash = [&](Shader::LogicalStage stage) {
             return probe_key.stage_hashes[static_cast<u32>(stage)];
@@ -3642,7 +5277,8 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
             Common::ContentFingerprint64 flat_fingerprint{
                 Common::FingerprintDomain::ShaderUserData};
             u32 flat_nonzero = 0;
-            for (const u32 value : probe_stage->flattened_ud_buf) {
+            const auto flat = probe_stage->FlattenedUserData();
+            for (const u32 value : flat) {
                 flat_fingerprint.UpdateLittleEndian(value);
                 flat_nonzero += value != 0;
             }
@@ -3655,7 +5291,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
                 static_cast<unsigned>(probe_stage->stage),
                 static_cast<unsigned>(probe_stage->l_stage),
                 static_cast<unsigned long long>(probe_stage->pgm_hash),
-                probe_stage->flattened_ud_buf.size(), flat_nonzero,
+                flat.size(), flat_nonzero,
                 static_cast<unsigned long long>(flat_digest),
                 probe_stage->srt_info.portable_nodes.size(),
                 probe_stage->srt_info.portable_copies.size());
@@ -3679,30 +5315,6 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
         }
     }
 
-    const auto& [buffer, base] =
-        buffer_cache.ObtainReadOnlyBuffer(
-            arg_address + offset, stride * max_count,
-            VideoCore::BufferCache::ReadOnlyBufferUsage::Storage);
-
-    VideoCore::Buffer* count_buffer{};
-    u32 count_base{};
-    if (count_address != 0) {
-        std::tie(count_buffer, count_base) =
-            buffer_cache.ObtainReadOnlyBuffer(
-                count_address, 4,
-                VideoCore::BufferCache::ReadOnlyBufferUsage::Storage);
-    }
-
-    const auto prepared_vertex_buffers =
-        buffer_cache.PrepareVertexBuffers(*pipeline, buffer_barriers);
-    VideoCore::BufferCache::PreparedIndexBuffer prepared_index_buffer{};
-    if (is_indexed) {
-        prepared_index_buffer = buffer_cache.PrepareIndexBuffer(0, buffer_barriers);
-    }
-#ifdef __ANDROID__
-    flush_draw_uploads();
-#endif
-
     if (auto barrier = buffer->GetBarrier(vk::AccessFlagBits2::eIndirectCommandRead,
                                           vk::PipelineStageFlagBits2::eDrawIndirect)) {
         buffer_barriers.emplace_back(*barrier);
@@ -3714,8 +5326,10 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
         }
     }
 
+    buffer_cache.GetUtilityBuffer(VideoCore::MemoryUsage::Stream).RetainCurrentAllocation();
+
     pipeline->BindResources(set_writes, buffer_barriers, push_data);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     const bool executor_post_bind_dynamic =
         ExecutorNeedsQualcommPostBindDynamicState(instance);
     if (!executor_post_bind_dynamic) {
@@ -3724,17 +5338,31 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
 #else
     UpdateDynamicState(pipeline, is_indexed);
 #endif
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (executor_gpu_probe_selected && executor_gpu_probe_late) {
         ExecutorGpuLatePassArm(executor_gpu_probe_attachment_signature,
                                executor_gpu_probe_draw, executor_gpu_probe_fragment_hash);
     }
+    if (executor_physical_drs_selected) {
+        std::scoped_lock drs_lock{executor_physical_drs_mutex};
+        if (!executor_physical_drs_draw_active) {
+            // Descriptor/image synchronization may resolve the scaled target
+            // after its attachment state was built.  The direct-draw path
+            // already rejects that stale transaction; indirect draws must do
+            // the same or they can render into a scratch image whose layout
+            // and canonical ownership were just retired.
+            ResetBindings();
+            return;
+        }
+    }
 #endif
     scheduler.BeginRendering(state);
-
-
+    if (!scheduler.HasRecordingCommandBuffer()) {
+        ResetBindings();
+        return;
+    }
     const auto cmdbuf = scheduler.CommandBuffer();
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorBindGuestGraphicsPipeline(pipeline, cmdbuf);
 #else
     cmdbuf.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline->Handle());
@@ -3744,13 +5372,26 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     if (is_indexed) {
         buffer_cache.BindPreparedIndexBuffer(prepared_index_buffer);
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (executor_post_bind_dynamic) {
         UpdateDynamicState(pipeline, is_indexed);
     }
     ExecutorSealGuestGraphicsPipelineState(pipeline, cmdbuf);
 #endif
 
+    if (Config::getVkHostMarkersEnabled()) {
+        const auto& marker_key = pipeline->GetGraphicsKey();
+        ScopedMarkerInsert(fmt::format(
+            "DrawIndirect:pipe={:#x}:vs={:#x}:ps={:#x}:indexed={}:max={}:stride={}:cb0={:#x}:pass={}x{}x{}:colors={}:depth={}:stencil={}",
+            pipeline->GetPipelineHash(),
+            marker_key.stage_hashes[u32(Shader::LogicalStage::Vertex)],
+            marker_key.stage_hashes[u32(Shader::LogicalStage::Fragment)], is_indexed,
+            max_count, stride, regs.color_buffers[0].Address(),
+            state.width, state.height, state.num_layers,
+            std::count_if(state.color_attachments.begin(), state.color_attachments.end(),
+                          [](const auto& attachment) { return bool(attachment.image_view); }),
+            state.depth_stencil_attachment.has_depth, state.depth_stencil_attachment.has_stencil));
+    }
     if (is_indexed) {
         ASSERT(sizeof(VkDrawIndexedIndirectCommand) == stride);
 
@@ -3770,6 +5411,10 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
             cmdbuf.drawIndirect(buffer->Handle(), base, max_count, stride);
         }
     }
+    PortableGpu::CommitProducerBindings(&buffer_cache,&scheduler,scheduler.CurrentTick());
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    buffer_cache.RetireReadOnlyDescriptorSnapshotBatch(scheduler.CurrentTick());
+#endif
     if (executor_gpu_probe_selected && !executor_gpu_probe_late && cb_descs[0].first) {
         texture_cache.ExecutorGpuContentProbe(
             cb_descs[0].first, VideoCore::TextureCache::ExecutorGpuContentRole::ColorAfterDraw,
@@ -3796,7 +5441,7 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
         }
     }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (!Config::managedGpuFastPath() || ExecutorVkJournalRequested()) {
         const auto& key = pipeline->GetGraphicsKey();
         const auto& color = cb_descs[0].second.info;
@@ -3818,6 +5463,11 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
             static_cast<u32>(pipeline->GetDepthFormat()), static_cast<u32>(set_writes.size()),
             static_cast<u32>(buffer_infos.size()), static_cast<u32>(image_infos.size()),
             executor_gpu_probe_enabled);
+        scheduler.RecordGpuFaultDrawCheckpoint(
+            journal_sequence, pipeline->GetPipelineHash(), 0,
+            is_indexed ? ExecutorVkJournalDrawType::IndexedIndirect
+                       : ExecutorVkJournalDrawType::Indirect,
+            static_cast<u32>(key.prim_type));
         if (executor_gpu_probe_selected) {
             ExecutorVkJournalArmContentProbe(&scheduler, journal_sequence,
                                              executor_gpu_probe_draw,
@@ -3835,8 +5485,9 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     if (!Config::managedGpuFastPath() || ExecutorVkJournalRequested()) {
         ExecutorTraceDrawnColorTarget(cb_descs[0].first ? &cb_descs[0].second : nullptr);
     }
-    if (cb_descs[0].first) {
-        texture_cache.ExecutorTrackLiveDrawnColorTarget(cb_descs[0].first);
+    if (cb_image_uids[0] != 0) {
+        texture_cache.ExecutorTrackLiveDrawnColorTarget(cb_descs[0].first,
+                                                        cb_image_uids[0]);
     }
 #endif
 
@@ -3844,13 +5495,29 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
 }
 
 void Rasterizer::DispatchDirect() {
+#if defined(LSX4_APPLE_RUNTIME)
+    std::optional<AppleComputeSplit::BridgeScope> apple_split_scope;
+    if (AppleComputeSplit::BridgeSelected()) {
+        const auto& grid = liverpool->GetCsRegs();
+        apple_split_scope.emplace(grid.dim_x,grid.dim_y,grid.dim_z);
+    }
+#endif
+    PortablePublishNaturalBoundary(*this);
+    ClaudeRasterTimer claude_raster_timer{2};
+    if (!Config::managedGpuFastPath()) PortableGpu::BeginProducerBindings(&buffer_cache,&scheduler);
+    if (IsDeviceTerminal()) {
+        return;
+    }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    scheduler.MaybePublishExactA750D9SampledRecordingPressureBoundary("dispatch-direct");
+#endif
     RENDERER_TRACE;
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorResolvePhysicalDrs("compute_direct");
 #endif
     scheduler.PopPendingOperations();
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ++executor_completion_work_serial;
     if (AmdGpu::RenderWaveTrace::LateFrameCaptureActive()) {
         ExecutorGpuLatePassTransition(0, executor_gpu_probe_dispatch_sequence + 1,
@@ -3859,7 +5526,45 @@ void Rasterizer::DispatchDirect() {
 #endif
 
     const auto& cs_program = liverpool->GetCsRegs();
+    if (g_claude_census.enabled) {
+        ClaudeCensusNote(static_cast<u64>(cs_program.address) << 8,
+                         cs_program.dim_x * cs_program.dim_y * cs_program.dim_z,
+                         cs_program.num_thread_x.full * cs_program.num_thread_y.full *
+                             cs_program.num_thread_z.full);
+    }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    const bool diagnose_dispatch_phase =
+        ExecutorComputeDispatchPhaseDiagnosticEnabled();
+    static std::atomic<u32> dispatch_diagnostic_sequence{};
+    const u32 dispatch_diagnostic_id =
+        diagnose_dispatch_phase
+            ? dispatch_diagnostic_sequence.fetch_add(1, std::memory_order_relaxed) + 1
+            : 0;
+    const auto log_dispatch_phase = [&](const char* phase,
+                                        const ComputePipeline* current_pipeline = nullptr) {
+        if (!diagnose_dispatch_phase || dispatch_diagnostic_id > 256 ||
+            (std::strcmp(phase, "before-bind-resources") != 0 &&
+             std::strcmp(phase, "after-bind-resources") != 0)) {
+            return;
+        }
+        __android_log_print(
+            ANDROID_LOG_WARN, "LSX4Native",
+            "[EXECUTOR_COMPUTE_DISPATCH_PHASE] id=%u phase=%s pgmBase=0x%llx "
+            "dims=%ux%ux%u pipeline=0x%llx",
+            dispatch_diagnostic_id, phase,
+            static_cast<unsigned long long>(cs_program.address << 8),
+            cs_program.dim_x, cs_program.dim_y, cs_program.dim_z,
+            static_cast<unsigned long long>(
+                current_pipeline ? current_pipeline->GetPipelineHash() : 0));
+    };
+    log_dispatch_phase("before-pipeline-lookup");
+#else
+    constexpr u32 dispatch_diagnostic_id = 0;
+#endif
     const ComputePipeline* pipeline = pipeline_cache.GetComputePipeline();
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    log_dispatch_phase("after-pipeline-lookup", pipeline);
+#endif
     if (!pipeline || !pipeline->IsValid()) {
         return;
     }
@@ -3868,26 +5573,128 @@ void Rasterizer::DispatchDirect() {
     if (ExecuteShaderHLE(cs, liverpool->regs, cs_program, *this)) {
         return;
     }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    log_dispatch_phase("after-shader-hle", pipeline);
+#endif
 
-    scheduler.FlushPendingBufferTransfers();
-    if (!BindResources(pipeline)) {
+    auto buffer_upload_batch = scheduler.BeginBufferUploadBatch();
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    buffer_cache.BeginReadOnlyDescriptorSnapshotBatch();
+    SCOPE_EXIT { buffer_cache.CancelReadOnlyDescriptorSnapshotBatch(); };
+#endif
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    log_dispatch_phase("before-bind-resources", pipeline);
+#endif
+    if (!BindResources(pipeline, dispatch_diagnostic_id)) {
+        buffer_upload_batch.Flush();
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        buffer_cache.RetireReadOnlyDescriptorSnapshotBatch(scheduler.CurrentTick());
+#endif
         return;
     }
-    scheduler.FlushPendingBufferTransfers();
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    log_dispatch_phase("after-bind-resources", pipeline);
+#endif
+    buffer_upload_batch.Flush();
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    log_dispatch_phase("after-upload-flush", pipeline);
+#endif
+
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    if (texture_cache.ExecutorGpuContentProbeEnabled()) {
+        const u64 probe_sequence = executor_gpu_probe_dispatch_sequence + 1;
+        if (texture_cache.ExecutorGpuContentProbeDispatchSelected(probe_sequence)) {
+            __android_log_print(
+                ANDROID_LOG_INFO, "LSX4Native",
+                "[EXECUTOR_GPU_COMPUTE_DISPATCH] seq=%llu indirect=0 hash=0x%llx "
+                "pipeline=0x%llx code=0x%llx dims=%ux%ux%u writes=%u buffers=%u images=%u "
+                "storageImages=%u ud=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x",
+                static_cast<unsigned long long>(probe_sequence),
+                static_cast<unsigned long long>(cs.pgm_hash),
+                static_cast<unsigned long long>(pipeline->GetPipelineHash()),
+                static_cast<unsigned long long>(cs_program.address << 8), cs_program.dim_x,
+                cs_program.dim_y, cs_program.dim_z, static_cast<u32>(set_writes.size()),
+                static_cast<u32>(buffer_infos.size()), static_cast<u32>(image_infos.size()),
+                static_cast<u32>(executor_gpu_probe_storage_images.size()),
+                cs_program.user_data[0], cs_program.user_data[1], cs_program.user_data[2],
+                cs_program.user_data[3], cs_program.user_data[4], cs_program.user_data[5],
+                cs_program.user_data[6], cs_program.user_data[7]);
+        }
+    }
+#endif
 
     scheduler.EndRendering(Scheduler::EndRenderingReason::RasterizerDispatch);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    log_dispatch_phase("after-end-rendering", pipeline);
+#endif
+    buffer_cache.GetUtilityBuffer(VideoCore::MemoryUsage::Stream).RetainCurrentAllocation();
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    log_dispatch_phase("before-descriptor-bind", pipeline);
+#endif
     pipeline->BindResources(set_writes, buffer_barriers, push_data);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    log_dispatch_phase("after-descriptor-bind", pipeline);
+#endif
 
+    if (!scheduler.HasRecordingCommandBuffer()) {
+        ResetBindings();
+        return;
+    }
     const auto cmdbuf = scheduler.CommandBuffer();
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    log_dispatch_phase("before-pipeline-bind", pipeline);
     ExecutorBindGuestComputePipeline(pipeline, cmdbuf);
+    log_dispatch_phase("after-pipeline-bind", pipeline);
 #else
     cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline->Handle());
     scheduler.MarkPipelineBind(vk::PipelineBindPoint::eCompute);
 #endif
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    log_dispatch_phase("before-dispatch", pipeline);
+#endif
+#if defined(LSX4_APPLE_RUNTIME)
+    // Preserve resource/barrier/retirement bookkeeping around the Vulkan no-op.
+    // The common capability profile supplies the host translation policy.
+    if (instance.GetCapabilityProfile().ShouldSubmitDirectDispatch(
+            cs_program.dim_x, cs_program.dim_y, cs_program.dim_z)) {
+#endif
+#if defined(LSX4_APPLE_RUNTIME)
+    const u32 apple_compute_timing_index = AppleComputeTiming::Begin(
+        instance,&scheduler,cmdbuf,scheduler.CurrentTick(),cs.pgm_hash,
+        pipeline->GetPipelineHash(),cs_program.dim_x,cs_program.dim_y,cs_program.dim_z);
+#endif
+#if defined(LSX4_APPLE_RUNTIME)
+    const u32 apple_split_factor = AppleComputeSplit::BridgeSelected() ? AppleComputeSplit::DirectFactor() : 1;
+    if(apple_split_factor == 8) {
+        static std::atomic_flag apple_split_used_first=ATOMIC_FLAG_INIT;
+        if(!apple_split_used_first.test_and_set(std::memory_order_relaxed))
+            std::fprintf(stderr,"[APPLE_COMPUTE_SPLIT_USE] firstDispatch=1 hash=0x%llx factor=8 guestInvocationCoverage=1 indirectUnchanged=1\n",(unsigned long long)cs.pgm_hash);
+    }
+    ClaudeConcurrentBarrierBeforeDispatch(cmdbuf);
+    cmdbuf.dispatch(cs_program.dim_x * apple_split_factor, cs_program.dim_y, cs_program.dim_z);
+#else
     cmdbuf.dispatch(cs_program.dim_x, cs_program.dim_y, cs_program.dim_z);
+#endif
+#if defined(LSX4_APPLE_RUNTIME)
+    AppleComputeTiming::End(cmdbuf,apple_compute_timing_index);
+#endif
+    PortableGpu::CommitProducerBindings(&buffer_cache,&scheduler,scheduler.CurrentTick());
+#if defined(LSX4_APPLE_RUNTIME)
+    } else {
+        static std::atomic_flag reported = ATOMIC_FLAG_INIT;
+        if (!reported.test_and_set(std::memory_order_relaxed)) {
+            std::fprintf(stderr, "[APPLE_EMPTY_DISPATCH] skipped=1 dims=%ux%ux%u\n",
+                         cs_program.dim_x, cs_program.dim_y, cs_program.dim_z);
+        }
+    }
+#endif
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    log_dispatch_phase("after-dispatch", pipeline);
+    executor_compute_work_since_cp_sync = true;
+    buffer_cache.RetireReadOnlyDescriptorSnapshotBatch(scheduler.CurrentTick());
+#endif
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (!Config::managedGpuFastPath()) {
         ExecutorVkJournalComputeDispatch(
             &scheduler, scheduler.CurrentTick(), pipeline->GetPipelineHash(),
@@ -3912,17 +5719,29 @@ void Rasterizer::DispatchDirect() {
     }
 
     ResetBindings();
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    log_dispatch_phase("complete", pipeline);
+#endif
 }
 
 void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
+    PortablePublishNaturalBoundary(*this);
+    ClaudeRasterTimer claude_raster_timer{3};
+    if (!Config::managedGpuFastPath()) PortableGpu::BeginProducerBindings(&buffer_cache,&scheduler);
+    if (IsDeviceTerminal()) {
+        return;
+    }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    scheduler.MaybePublishExactA750D9SampledRecordingPressureBoundary("dispatch-indirect");
+#endif
     RENDERER_TRACE;
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorResolvePhysicalDrs("compute_indirect");
 #endif
     scheduler.FlushPendingBufferTransfers();
     scheduler.PopPendingOperations();
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ++executor_completion_work_serial;
     if (AmdGpu::RenderWaveTrace::LateFrameCaptureActive()) {
         ExecutorGpuLatePassTransition(0, executor_gpu_probe_dispatch_sequence + 1,
@@ -3935,15 +5754,49 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     if (!pipeline || !pipeline->IsValid()) {
         return;
     }
+    const auto& cs = pipeline->GetStage(Shader::LogicalStage::Compute);
 
+    auto buffer_upload_batch = scheduler.BeginBufferUploadBatch();
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    buffer_cache.BeginReadOnlyDescriptorSnapshotBatch();
+    SCOPE_EXIT { buffer_cache.CancelReadOnlyDescriptorSnapshotBatch(); };
+#endif
     if (!BindResources(pipeline)) {
+        buffer_upload_batch.Flush();
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        buffer_cache.RetireReadOnlyDescriptorSnapshotBatch(scheduler.CurrentTick());
+#endif
         return;
     }
 
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    if (texture_cache.ExecutorGpuContentProbeEnabled()) {
+        const u64 probe_sequence = executor_gpu_probe_dispatch_sequence + 1;
+        if (texture_cache.ExecutorGpuContentProbeDispatchSelected(probe_sequence)) {
+            __android_log_print(
+                ANDROID_LOG_INFO, "LSX4Native",
+                "[EXECUTOR_GPU_COMPUTE_DISPATCH] seq=%llu indirect=1 hash=0x%llx "
+                "pipeline=0x%llx code=0x%llx args=0x%llx writes=%u buffers=%u images=%u "
+                "storageImages=%u ud=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x",
+                static_cast<unsigned long long>(probe_sequence),
+                static_cast<unsigned long long>(cs.pgm_hash),
+                static_cast<unsigned long long>(pipeline->GetPipelineHash()),
+                static_cast<unsigned long long>(cs_program.address << 8),
+                static_cast<unsigned long long>(address + offset),
+                static_cast<u32>(set_writes.size()), static_cast<u32>(buffer_infos.size()),
+                static_cast<u32>(image_infos.size()),
+                static_cast<u32>(executor_gpu_probe_storage_images.size()),
+                cs_program.user_data[0], cs_program.user_data[1], cs_program.user_data[2],
+                cs_program.user_data[3], cs_program.user_data[4], cs_program.user_data[5],
+                cs_program.user_data[6], cs_program.user_data[7]);
+        }
+    }
+#endif
+
     const auto [buffer, base] = buffer_cache.ObtainReadOnlyBuffer(
         address + offset, size,
-        VideoCore::BufferCache::ReadOnlyBufferUsage::Storage);
-    scheduler.FlushPendingBufferTransfers();
+        VideoCore::BufferCache::ReadOnlyBufferUsage::Indirect);
+    buffer_upload_batch.Flush();
 
     if (auto barrier = buffer->GetBarrier(vk::AccessFlagBits2::eIndirectCommandRead,
                                           vk::PipelineStageFlagBits2::eDrawIndirect)) {
@@ -3951,18 +5804,29 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
     }
 
     scheduler.EndRendering(Scheduler::EndRenderingReason::RasterizerDispatch);
+    buffer_cache.GetUtilityBuffer(VideoCore::MemoryUsage::Stream).RetainCurrentAllocation();
     pipeline->BindResources(set_writes, buffer_barriers, push_data);
 
+    if (!scheduler.HasRecordingCommandBuffer()) {
+        ResetBindings();
+        return;
+    }
     const auto cmdbuf = scheduler.CommandBuffer();
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorBindGuestComputePipeline(pipeline, cmdbuf);
 #else
     cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline->Handle());
     scheduler.MarkPipelineBind(vk::PipelineBindPoint::eCompute);
 #endif
+    ClaudeConcurrentBarrierBeforeDispatch(cmdbuf);
     cmdbuf.dispatchIndirect(buffer->Handle(), base);
+    PortableGpu::CommitProducerBindings(&buffer_cache,&scheduler,scheduler.CurrentTick());
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    executor_compute_work_since_cp_sync = true;
+    buffer_cache.RetireReadOnlyDescriptorSnapshotBatch(scheduler.CurrentTick());
+#endif
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (!Config::managedGpuFastPath()) {
         ExecutorVkJournalComputeDispatch(
             &scheduler, scheduler.CurrentTick(), pipeline->GetPipelineHash(),
@@ -3989,7 +5853,7 @@ void Rasterizer::DispatchIndirect(VAddr address, u32 offset, u32 size) {
 }
 
 u64 Rasterizer::Flush() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorResolvePhysicalDrs("flush");
 #endif
     const u64 current_tick = scheduler.CurrentTick();
@@ -3998,22 +5862,27 @@ u64 Rasterizer::Flush() {
 }
 
 void Rasterizer::Finish() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorResolvePhysicalDrs("finish");
 #endif
     scheduler.Finish(Scheduler::ExecutorFinishReason::Rasterizer);
 }
 
 void Rasterizer::OnSubmit() {
-#ifdef __ANDROID__
-    {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    const bool skip_empty_physical_drs_submit_cleanup =
+        !VideoCore::IsManagedMobileGpuOptimization() &&
+        ExecutorBloodborneEmptyPhysicalDrsCleanupFastNoop() &&
+        !executor_physical_drs_has_residency.load(
+            std::memory_order_acquire);
+    if (!skip_empty_physical_drs_submit_cleanup) {
         std::scoped_lock drs_lock{executor_physical_drs_mutex};
         ++executor_physical_drs_generation;
         ExecutorResolvePhysicalDrs("submit");
     }
 #endif
     scheduler.FlushPendingBufferTransfers();
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (executor_unpublished_actual_draws != 0) {
         Libraries::GnmDriver::ExecutorGnmRecordActualDraw(executor_unpublished_actual_draws);
         executor_unpublished_actual_draws = 0;
@@ -4023,7 +5892,7 @@ void Rasterizer::OnSubmit() {
         fault_process_pending = false;
         buffer_cache.ProcessFaultBuffer();
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     buffer_cache.PrefetchReadbackWindows();
     if (Libraries::GnmDriver::ExecutorReplayActive() &&
         texture_cache.executor_replay_color_target) {
@@ -4031,72 +5900,772 @@ void Rasterizer::OnSubmit() {
     }
 #endif
     texture_cache.ProcessDownloadImages();
-    std::optional<size_t> sampled_device_memory;
-    if (instance.CanReportMemoryUsage()) {
-#ifdef __ANDROID__
-        constexpr u64 MemoryBudgetSampleInterval = 8;
+    const auto& memory_policy =
+        instance.GetCapabilityProfile().memory_policy;
+    const bool sustained_turnip_a750_retirement =
+        memory_policy.residency_retirement ==
+        ResidencyRetirementMode::CoordinatedSustainedNonBlocking;
+    const auto& aggregate_pressure_policy =
+        instance.GetCapabilityProfile().aggregate_memory_pressure;
+    const bool coordinated_turnip_a750_pressure =
+        aggregate_pressure_policy.coordinated_turnip_retirement;
+    // GPU residency pressure is a property of the exact A750 proprietary ICD,
+    // not of the selected CPU translator.  Coupling this route to FEX's signal
+    // owner silently disabled all VMA sampling and non-blocking retirement for
+    // JIT, allowing the same guest/Vulkan working set to reach Android LMKD.
+    // The resolved policy remains false for A840, Mali and Turnip.
+    const bool proprietary_a750_vma_pressure =
+        aggregate_pressure_policy.proprietary_vma_sampling;
+    const bool exact_a750_vma_pressure =
+        proprietary_a750_vma_pressure || coordinated_turnip_a750_pressure;
+    const bool exact_a750_combined_pressure_gc =
+        exact_a750_vma_pressure &&
+        aggregate_pressure_policy.combined_gc;
+    bool run_residency_gc = true;
+    bool force_memory_budget_sample = false;
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    // Android's callback is an event, not a per-frame query. Consume it only
+    // inside the two exact A750 pressure-managed routes so protected A840 and
+    // Mali paths do not gain a load, collector pass, or policy change. The
+    // proprietary ICD under-reports KGSL residency through VMA, so its OS
+    // pressure event is required to start wait-free retirement early enough.
+    // The aggregate policy is the single typed admission point for Android
+    // process-footprint pressure.  CoordinatedNonBlocking Turnip must consume
+    // it as well: VK_EXT_memory_budget can stay flat while driver-internal BOs
+    // grow in Android PSS/graphics/swap.  A840, Mali and marker-free Turnip
+    // never resolve exact_a750_vma_pressure and therefore remain unchanged.
+    const bool monitored_a750_memory_pressure = exact_a750_vma_pressure;
+    const u32 android_memory_pressure_level =
+        monitored_a750_memory_pressure
+            ? VideoCore::ConsumeAndroidMemoryPressure()
+            : 0;
+    constexpr u32 AndroidRunningLowMemoryLevel = 10;
+    const bool android_memory_pressure_epoch =
+        android_memory_pressure_level >= AndroidRunningLowMemoryLevel;
+    const u64 guest_flip_count = ExecutorGetGuestFlipCount();
+    const u64 now_ns = static_cast<u64>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    constexpr u64 StalledPresentGcIntervalNs = 500'000'000;
+    const bool first_gc = !executor_residency_gc_guest_flip_count_valid;
+    const bool new_guest_flip =
+        executor_residency_gc_guest_flip_count_valid &&
+        guest_flip_count != executor_residency_gc_guest_flip_count;
+    const bool stalled_guest_flip =
+        executor_residency_gc_guest_flip_count_valid &&
+        now_ns - executor_residency_gc_last_run_ns >=
+            StalledPresentGcIntervalNs;
+    run_residency_gc = first_gc || new_guest_flip || stalled_guest_flip ||
+                       android_memory_pressure_epoch;
+    force_memory_budget_sample = first_gc || stalled_guest_flip ||
+                                 android_memory_pressure_epoch;
+    if (run_residency_gc) {
+        executor_residency_gc_guest_flip_count = guest_flip_count;
+        executor_residency_gc_last_run_ns = now_ns;
+        executor_residency_gc_guest_flip_count_valid = true;
+    }
+#endif
+
+    // The proprietary A750 ICD reports no VK_EXT_memory_budget. Sampling VMA
+    // heap usage is O(heap-count), so observe it at every submit, but retain
+    // the established cache-GC cadence until aggregate pressure is real.
+    // Turnip exposes VK_EXT_memory_budget, so its bounded route samples only
+    // on the established flip/stall cadence. Proprietary A750 still needs the
+    // VMA fallback every submit because no driver budget sample exists.
+    const bool sample_residency =
+        run_residency_gc || proprietary_a750_vma_pressure;
+    if (sample_residency) {
+        std::optional<size_t> sampled_device_memory;
+        const auto sample_a750_vma_usage = [&]() {
+            std::array<VmaBudget, VK_MAX_MEMORY_HEAPS> heap_budgets{};
+            vmaGetHeapBudgets(instance.GetAllocator(), heap_budgets.data());
+            size_t usage = 0;
+            for (const auto& heap : heap_budgets) {
+                usage += static_cast<size_t>(heap.usage);
+            }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+            static std::atomic<u64> last_logged_vma_bucket{
+                std::numeric_limits<u64>::max()};
+            const u64 bucket = usage / 256_MB;
+            const u64 previous = last_logged_vma_bucket.exchange(
+                bucket, std::memory_order_relaxed);
+            if (previous != bucket) {
+                __android_log_print(
+                    ANDROID_LOG_INFO, "LSX4Native",
+                    "[EXECUTOR_A750_AGGREGATE_MEMORY] source=vma-heap-usage "
+                    "blockMiB=%llu budgetMiB=%llu bucket=%llu",
+                    static_cast<unsigned long long>(usage / 1_MB),
+                    static_cast<unsigned long long>(
+                        instance.GetTotalMemoryBudget() / 1_MB),
+                    static_cast<unsigned long long>(bucket));
+            }
+#endif
+            return usage;
+        };
+        if (instance.CanReportMemoryUsage() || exact_a750_vma_pressure) {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+            constexpr u64 MemoryBudgetSampleInterval = 8;
 #else
-        constexpr u64 MemoryBudgetSampleInterval = 16;
+            constexpr u64 MemoryBudgetSampleInterval = 16;
 #endif
-        if (!memory_budget_sample_valid ||
-            (memory_budget_submit_counter++ % MemoryBudgetSampleInterval) == 0) {
-            cached_device_memory_usage = instance.GetDeviceMemoryUsage();
-            memory_budget_sample_valid = true;
+            if (proprietary_a750_vma_pressure || force_memory_budget_sample ||
+                !memory_budget_sample_valid ||
+                (memory_budget_submit_counter++ %
+                 MemoryBudgetSampleInterval) == 0) {
+                if (instance.CanReportMemoryUsage()) {
+                    cached_device_memory_usage = instance.GetDeviceMemoryUsage();
+                } else {
+                    cached_device_memory_usage = sample_a750_vma_usage();
+                }
+                memory_budget_sample_valid = true;
+            }
+            sampled_device_memory = cached_device_memory_usage;
+            VideoCore::ObserveMobileGpuMemory(
+                static_cast<u64>(*sampled_device_memory),
+                static_cast<u64>(instance.GetMemoryPressureUsageLimit()));
         }
-        sampled_device_memory = cached_device_memory_usage;
-        VideoCore::ObserveMobileGpuMemory(
-            static_cast<u64>(*sampled_device_memory),
-            static_cast<u64>(instance.GetTotalMemoryBudget()));
-    }
-    texture_cache.RunGarbageCollector(sampled_device_memory);
-    buffer_cache.RunGarbageCollector(sampled_device_memory);
-#ifdef __ANDROID__
-    const bool force_physical_drs_cleanup =
-        !VideoCore::IsManagedMobileGpuOptimization();
-    (void)ExecutorRunPhysicalDrsResidencyGc(
-        0, force_physical_drs_cleanup);
-    if (force_physical_drs_cleanup) {
-        ExecutorSchedulePhysicalDrsOffCleanup();
-    }
+
+        const u64 device_budget = instance.GetMemoryPressureUsageLimit();
+        const u64 a750_soft_limit =
+            exact_a750_combined_pressure_gc
+                ? device_budget * 55 / 100
+                : device_budget - device_budget / 4;
+        bool exact_a750_pressure_epoch = android_memory_pressure_epoch;
+        if (exact_a750_vma_pressure && sampled_device_memory &&
+            device_budget != 0) {
+            const u64 usage = static_cast<u64>(*sampled_device_memory);
+            if (usage < a750_soft_limit) {
+                executor_a750_aggregate_gc_latched = false;
+                executor_a750_aggregate_gc_high_water_usage = 0;
+                executor_a750_aggregate_last_sustained_gc_ns = 0;
+            } else {
+                constexpr u64 SustainedRetirementIntervalNs = 1'000'000'000;
+                // The proprietary A750 route can remain above the pressure
+                // threshold without growing another high-water step. Re-arm
+                // the existing wait-free collectors at a bounded cadence so
+                // Android does not keep swapping while the latch is set.
+                const bool sustained_retirement_due =
+                    (sustained_turnip_a750_retirement ||
+                     proprietary_a750_vma_pressure) &&
+                    (executor_a750_aggregate_last_sustained_gc_ns == 0 ||
+                     now_ns - executor_a750_aggregate_last_sustained_gc_ns >=
+                         SustainedRetirementIntervalNs);
+                const bool high_water_grew =
+                    usage > executor_a750_aggregate_gc_high_water_usage &&
+                    usage - executor_a750_aggregate_gc_high_water_usage >=
+                        128_MB;
+                exact_a750_pressure_epoch = android_memory_pressure_epoch ||
+                    !executor_a750_aggregate_gc_latched || high_water_grew ||
+                    sustained_retirement_due;
+                if (exact_a750_pressure_epoch) {
+                    executor_a750_aggregate_gc_latched = true;
+                    executor_a750_aggregate_gc_high_water_usage =
+                        std::max(executor_a750_aggregate_gc_high_water_usage,
+                                 usage);
+                    if (sustained_turnip_a750_retirement ||
+                        proprietary_a750_vma_pressure) {
+                        executor_a750_aggregate_last_sustained_gc_ns = now_ns;
+                    }
+                    ++executor_a750_aggregate_gc_pressure_epoch_count;
+                } else {
+                    ++executor_a750_aggregate_gc_suppressed_count;
+                }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+                const bool log_pressure_epoch =
+                    exact_a750_pressure_epoch ||
+                    executor_a750_aggregate_gc_suppressed_count <= 8 ||
+                    (executor_a750_aggregate_gc_suppressed_count % 256) == 0;
+                if (log_pressure_epoch) {
+                    __android_log_print(
+                        ANDROID_LOG_INFO, "LSX4Native",
+                        "[EXECUTOR_A750_AGGREGATE_GC] action=%s "
+                        "usageMiB=%llu softMiB=%llu highWaterMiB=%llu "
+                        "pressureEpoch=%llu suppressed=%llu",
+                        exact_a750_pressure_epoch ? "pressure-epoch"
+                                                  : "suppressed",
+                        static_cast<unsigned long long>(usage / 1_MB),
+                        static_cast<unsigned long long>(a750_soft_limit /
+                                                        1_MB),
+                        static_cast<unsigned long long>(
+                            executor_a750_aggregate_gc_high_water_usage /
+                            1_MB),
+                        static_cast<unsigned long long>(
+                            executor_a750_aggregate_gc_pressure_epoch_count),
+                        static_cast<unsigned long long>(
+                            executor_a750_aggregate_gc_suppressed_count));
+                }
 #endif
+            }
+        }
+        std::optional<size_t> cache_pressure_sample = sampled_device_memory;
+        if (android_memory_pressure_epoch && device_budget != 0) {
+            // The proprietary ICD cannot report its real KGSL residency, so
+            // Android process pressure remains its emergency proxy. Turnip
+            // does report a device-memory sample: promoting unrelated process
+            // PSS/swap to the full Vulkan budget made both caches enter the
+            // emergency path and retire up to 128 images during Bloodborne's
+            // loading screen. On A750 this produced missing glyphs followed by
+            // an unhandled driver access. Preserve the real Turnip sample and
+            // use process pressure only to request the wait-free publication
+            // boundary below. A840 and Mali never enter this exact route.
+            if (proprietary_a750_vma_pressure) {
+                cache_pressure_sample = std::max(
+                    cache_pressure_sample.value_or(0),
+                    static_cast<size_t>(device_budget));
+            }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+            __android_log_print(
+                ANDROID_LOG_WARN, "LSX4Native",
+                "[EXECUTOR_A750_ANDROID_MEMORY_PRESSURE] level=%u "
+                "action=nonblocking-retirement sampleMiB=%llu promoted=%u waited=0",
+                android_memory_pressure_level,
+                static_cast<unsigned long long>(
+                    cache_pressure_sample.value_or(0) / 1_MB),
+                proprietary_a750_vma_pressure ? 1u : 0u);
+#endif
+        }
+        if (exact_a750_vma_pressure && !exact_a750_pressure_epoch) {
+            cache_pressure_sample.reset();
+        }
+        const bool run_cache_collectors =
+            run_residency_gc || exact_a750_pressure_epoch;
+        if (run_cache_collectors) {
+            texture_cache.RunGarbageCollector(cache_pressure_sample,
+                                               exact_a750_pressure_epoch);
+            buffer_cache.RunGarbageCollector(cache_pressure_sample,
+                                              exact_a750_pressure_epoch);
+        }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        // Both snapshots are O(1) counters owned by this render thread. Keep
+        // the proof receiver away from cache mutexes and container walks.
+        const auto texture_residency =
+            texture_cache.GetResidencyTelemetrySnapshot();
+        const auto buffer_residency =
+            buffer_cache.GetResidencyTelemetrySnapshot();
+        PublishRendererCacheResidencyTelemetry(
+            texture_residency.guest_bytes,
+            texture_residency.image_entries,
+            texture_residency.image_view_entries,
+            texture_residency.sampler_entries,
+            buffer_residency.resident_bytes,
+            buffer_residency.utility_bytes,
+            buffer_residency.buffer_entries);
+        if (ExecutorUsesExactA750TurnipLoadingTransitionDrain(instance)) {
+            const u64 cache_bytes = texture_residency.guest_bytes +
+                                    buffer_residency.resident_bytes;
+            executor_a750_loading_cache_peak_bytes =
+                std::max(executor_a750_loading_cache_peak_bytes, cache_bytes);
+            constexpr u64 MinimumLoadingPeakBytes = 1200_MB;
+            constexpr u64 MinimumLoadingDropBytes = 256_MB;
+            const bool large_loading_drop =
+                executor_a750_loading_cache_peak_bytes >= MinimumLoadingPeakBytes &&
+                cache_bytes <= executor_a750_loading_cache_peak_bytes -
+                                   MinimumLoadingDropBytes;
+            if (!executor_a750_loading_transition_drained &&
+                android_memory_pressure_epoch && large_loading_drop) {
+                const u64 known_before = scheduler.KnownGpuTick();
+                const u64 pending_before = scheduler.PendingOperationCount();
+                const auto begin = std::chrono::steady_clock::now();
+                scheduler.PublishMemoryPressureBoundary();
+                const u64 current_after_publish = scheduler.CurrentTick();
+                const u64 published_tick =
+                    current_after_publish > 1 ? current_after_publish - 1 : 0;
+                const bool waited = published_tick > scheduler.KnownGpuTick();
+                if (waited) {
+                    scheduler.Wait(published_tick);
+                }
+                scheduler.PopPendingOperations(true);
+                const u64 elapsed_ns = static_cast<u64>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - begin)
+                        .count());
+                executor_a750_loading_transition_drained = true;
+                __android_log_print(
+                    ANDROID_LOG_WARN, "LSX4Native",
+                    "[EXECUTOR_A750_D9_LOADING_TRANSITION_DRAIN] peakMiB=%llu "
+                    "currentMiB=%llu dropMiB=%llu published=%llu knownBefore=%llu "
+                    "knownAfter=%llu pendingBefore=%llu pendingAfter=%llu waited=%u "
+                    "elapsedMs=%.3f",
+                    static_cast<unsigned long long>(
+                        executor_a750_loading_cache_peak_bytes / 1_MB),
+                    static_cast<unsigned long long>(cache_bytes / 1_MB),
+                    static_cast<unsigned long long>(
+                        (executor_a750_loading_cache_peak_bytes - cache_bytes) / 1_MB),
+                    static_cast<unsigned long long>(published_tick),
+                    static_cast<unsigned long long>(known_before),
+                    static_cast<unsigned long long>(scheduler.KnownGpuTick()),
+                    static_cast<unsigned long long>(pending_before),
+                    static_cast<unsigned long long>(scheduler.PendingOperationCount()),
+                    waited ? 1u : 0u,
+                    static_cast<double>(elapsed_ns) / 1'000'000.0);
+            }
+        }
+        const auto utility_rings =
+            buffer_cache.GetUtilityRingTelemetrySnapshot();
+        const auto copy_ring = [](const auto& source) {
+            return UtilityRingUsageTelemetrySnapshot{
+                .capacity_bytes = source.capacity_bytes,
+                .requested_bytes = source.requested_bytes,
+                .request_count = source.request_count,
+                .max_request_bytes = source.max_request_bytes,
+                .max_mapped_end = source.max_mapped_end,
+                .wrap_count = source.wrap_count,
+                .forced_wait_count = source.forced_wait_count,
+                .failed_request_count = source.failed_request_count,
+            };
+        };
+        PublishRendererUtilityRingTelemetry({
+            .staging = copy_ring(utility_rings.staging),
+            .stream = copy_ring(utility_rings.stream),
+            .download = copy_ring(utility_rings.download),
+            .device = copy_ring(utility_rings.device),
+            .upload_reservation = {
+                .transaction_count =
+                    utility_rings.upload_reservation.transaction_count,
+                .completed_transaction_count =
+                    utility_rings.upload_reservation.completed_transaction_count,
+                .failed_transaction_count =
+                    utility_rings.upload_reservation.failed_transaction_count,
+                .measurement_count =
+                    utility_rings.upload_reservation.measurement_count,
+                .retry_count = utility_rings.upload_reservation.retry_count,
+                .full_span_candidate_bytes =
+                    utility_rings.upload_reservation.full_span_candidate_bytes,
+                .dirty_bytes = utility_rings.upload_reservation.dirty_bytes,
+                .avoided_bytes = utility_rings.upload_reservation.avoided_bytes,
+                .max_full_span_candidate_bytes =
+                    utility_rings.upload_reservation.max_full_span_candidate_bytes,
+                .max_dirty_bytes =
+                    utility_rings.upload_reservation.max_dirty_bytes,
+            },
+        });
+#endif
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        // One coordinator owns emergency publication after both cache mutexes
+        // are released. Close the current command-buffer epoch so deferred
+        // image and scratch owners can retire as the GPU advances, but never
+        // wait for the GPU on a loading frame. Hysteresis prevents repeated
+        // publication while residency remains in the same pressure band.
+        const u64 a750_hard_limit =
+            exact_a750_combined_pressure_gc
+                ? device_budget * 65 / 100
+                : device_budget - device_budget / 5;
+        if (exact_a750_vma_pressure && sampled_device_memory &&
+            device_budget != 0) {
+            const u64 usage_before = *sampled_device_memory;
+            if (usage_before < a750_soft_limit) {
+                executor_a750_aggregate_drain_latched = false;
+                executor_a750_aggregate_last_drain_usage = 0;
+                executor_a750_aggregate_last_drain_ns = 0;
+            }
+            constexpr u64 SustainedDrainIntervalNs = 1'000'000'000;
+            const bool sustained_drain_due =
+                (sustained_turnip_a750_retirement ||
+                 proprietary_a750_vma_pressure) &&
+                (executor_a750_aggregate_last_drain_ns == 0 ||
+                 now_ns - executor_a750_aggregate_last_drain_ns >=
+                     SustainedDrainIntervalNs);
+            const bool pressure_grew = android_memory_pressure_epoch ||
+                !executor_a750_aggregate_drain_latched ||
+                (usage_before > executor_a750_aggregate_last_drain_usage &&
+                 usage_before - executor_a750_aggregate_last_drain_usage >=
+                     128_MB) ||
+                sustained_drain_due;
+            const u64 pending_before = scheduler.PendingOperationCount();
+            if ((usage_before >= a750_hard_limit ||
+                 android_memory_pressure_epoch) &&
+                pending_before != 0 &&
+                pressure_grew) {
+                const auto publish_begin = std::chrono::steady_clock::now();
+                scheduler.PublishMemoryPressureBoundary();
+                const u64 pending_after = scheduler.PendingOperationCount();
+                const u64 publish_ns = static_cast<u64>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - publish_begin)
+                        .count());
+                executor_a750_aggregate_drain_latched = true;
+                executor_a750_aggregate_last_drain_usage = usage_before;
+                executor_a750_aggregate_last_drain_ns = now_ns;
+                __android_log_print(
+                    ANDROID_LOG_WARN, "LSX4Native",
+                    "[EXECUTOR_A750_MEMORY_ADMISSION] action=publish-collect-completed "
+                    "usageMiB=%llu budgetMiB=%llu pendingBefore=%llu "
+                    "pendingAfter=%llu publishMs=%.3f waited=0",
+                    static_cast<unsigned long long>(usage_before / 1_MB),
+                    static_cast<unsigned long long>(device_budget / 1_MB),
+                    static_cast<unsigned long long>(pending_before),
+                    static_cast<unsigned long long>(pending_after),
+                    static_cast<double>(publish_ns) / 1'000'000.0);
+            }
+        }
+
+        if (run_cache_collectors) {
+            const bool force_physical_drs_cleanup =
+                !VideoCore::IsManagedMobileGpuOptimization();
+            (void)ExecutorRunPhysicalDrsResidencyGc(
+                0, force_physical_drs_cleanup);
+            if (force_physical_drs_cleanup) {
+                ExecutorSchedulePhysicalDrsOffCleanup();
+            }
+            VideoCore::MaybeLogReadbackClassification();
+        }
+#endif
+    }
     pipeline_cache.AdvanceShaderIdentitySubmit();
 }
 
-bool Rasterizer::BindResources(const Pipeline* pipeline) {
-    if (IsComputeImageCopy(pipeline) || IsComputeMetaClear(pipeline) ||
-        IsComputeImageClear(pipeline)) {
+void Rasterizer::DisableFexDeferredWriteEpochsForPhysicalAliasing() noexcept {
+    VideoCore::PageManager::ShutdownFexDeferredWriteEpochs();
+}
+
+bool Rasterizer::BindResources(const Pipeline* pipeline,
+                               const u32 compute_diagnostic_id) {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    const bool diagnose_compute_resources =
+        compute_diagnostic_id != 0 && compute_diagnostic_id <= 256 &&
+        ExecutorComputeDispatchPhaseDiagnosticEnabled();
+    const auto log_compute_resource_phase =
+        [&](const char* phase, const u32 stage_index = 0xffffffffu) {
+            if (!diagnose_compute_resources) {
+                return;
+            }
+            if (std::strcmp(phase, "before-snapshot-guard") != 0 &&
+                std::strcmp(phase, "after-snapshot-guard") != 0 &&
+                std::strcmp(phase, "before-dma-sync-sweep") != 0 &&
+                std::strcmp(phase, "after-dma-sync-sweep") != 0) {
+                return;
+            }
+            const auto& cs_program = liverpool->GetCsRegs();
+            __android_log_print(
+                ANDROID_LOG_WARN, "LSX4Native",
+                "[EXECUTOR_COMPUTE_RESOURCE_PHASE] id=%u phase=%s "
+                "pgmBase=0x%llx stage=%u setWrites=%u bufferInfos=%u "
+                "imageInfos=%u barriers=%u",
+                compute_diagnostic_id, phase,
+                static_cast<unsigned long long>(cs_program.address << 8),
+                stage_index, static_cast<u32>(set_writes.size()),
+                static_cast<u32>(buffer_infos.size()),
+                static_cast<u32>(image_infos.size()),
+                static_cast<u32>(buffer_barriers.size()));
+        };
+    log_compute_resource_phase("entry");
+#else
+    (void)compute_diagnostic_id;
+#endif
+
+    if (IsComputeImageCopy(pipeline)) {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        log_compute_resource_phase("classified-image-copy");
+#endif
         return false;
     }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    log_compute_resource_phase("after-image-copy-check");
+#endif
+    if (IsComputeMetaClear(pipeline)) {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        log_compute_resource_phase("classified-meta-clear");
+#endif
+        return false;
+    }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    log_compute_resource_phase("after-meta-clear-check");
+#endif
+    if (IsComputeImageClear(pipeline)) {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        log_compute_resource_phase("classified-image-clear");
+#endif
+        return false;
+    }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    log_compute_resource_phase("after-image-clear-check");
+#endif
 
     set_writes.clear();
     buffer_barriers.clear();
     buffer_infos.clear();
     image_infos.clear();
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    static const bool exact_read_only_reuse_requested =
+        VideoCore::IsManagedVulkanExactReadOnlyBufferBindReuse();
+    if (exact_read_only_reuse_requested) {
+        exact_read_only_buffer_bindings.clear();
+    }
+#endif
     executor_gpu_probe_sampled_images.clear();
     executor_gpu_probe_storage_images.clear();
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    log_compute_resource_phase("after-binding-reset");
+#endif
 
     bool uses_dma = false;
 
     Shader::Backend::Bindings binding{};
     push_data = MakeUserData(liverpool->regs);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    log_compute_resource_phase("after-user-data");
+#endif
+    u32 stage_index = 0;
     for (const auto* stage : pipeline->GetStages()) {
         if (!stage) {
+            ++stage_index;
             continue;
         }
-        stage->PushUd(binding, push_data);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        log_compute_resource_phase("before-push-ud", stage_index);
+#endif
+        {
+            ExecutorDrawStageScope push_user_data_scope{
+                ExecutorDrawCpuStage::PushUserData};
+            stage->PushUd(binding, push_data);
+        }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        log_compute_resource_phase("after-push-ud", stage_index);
+        log_compute_resource_phase("before-bind-buffers", stage_index);
+#endif
         BindBuffers(*stage, binding, push_data);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        log_compute_resource_phase("after-bind-buffers", stage_index);
+        log_compute_resource_phase("before-bind-textures", stage_index);
+#endif
         BindTextures(*stage, binding);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        log_compute_resource_phase("after-bind-textures", stage_index);
+#endif
         uses_dma |= stage->uses_dma;
+        ++stage_index;
     }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    log_compute_resource_phase(uses_dma ? "after-stages-dma" :
+                                           "after-stages-no-dma");
+#endif
 
     if (uses_dma) {
-        Common::RecursiveSharedLock lock{mapped_ranges_mutex};
-        for (auto& range : mapped_ranges) {
-            buffer_cache.SynchronizeBuffersInRange(range.lower(), range.upper() - range.lower());
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        log_compute_resource_phase("before-snapshot-guard");
+#endif
+        // MemoryManager mapping changes take unmap_mutex before entering the
+        // rasterizer and eventually taking mapped_ranges_mutex. Preserve that
+        // order here as well: taking SnapshotReadGuard below mapped_ranges_mutex
+        // can deadlock command processing against a synchronous guest unmap.
+        auto dma_snapshot_guard = memory->AcquireSnapshotReadGuard();
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        log_compute_resource_phase("after-snapshot-guard");
+        log_compute_resource_phase("before-mapped-ranges-lock");
+#endif
+        std::vector<std::pair<VAddr, u64>> dma_mapped_ranges;
+        {
+            std::shared_lock lock{mapped_ranges_mutex};
+            dma_mapped_ranges.reserve(mapped_ranges.iterative_size());
+            for (const auto& range : mapped_ranges) {
+                dma_mapped_ranges.emplace_back(
+                    range.lower(), range.upper() - range.lower());
+            }
         }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        log_compute_resource_phase("after-mapped-ranges-lock");
+#endif
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        const auto dma_clean_epoch_diag_axis =
+            ExecutorBloodborneDmaCleanEpochDiagnosticAxis(instance);
+        const bool dma_clean_epoch_diag_enabled =
+            dma_clean_epoch_diag_axis !=
+            ExecutorDmaCleanEpochDiagnosticAxis::Disabled;
+        VideoCore::BufferCache::DmaCleanEpochDiagnosticSerials
+            dma_clean_epoch_before{};
+        u64 dma_clean_epoch_mapping_before{};
+        u64 dma_clean_epoch_transfer_before{};
+        bool dma_clean_epoch_pending_before{};
+        bool dma_clean_epoch_fex_activity_before{};
+        bool dma_clean_epoch_would_skip_candidate{};
+        if (dma_clean_epoch_diag_enabled) {
+            auto& diag = executor_dma_clean_epoch_diag;
+            if (!diag.enabled.load(std::memory_order_acquire)) {
+                buffer_cache.EnableDmaCleanEpochDiagnostic();
+                diag.enabled.store(true, std::memory_order_release);
+            }
+            dma_clean_epoch_before =
+                buffer_cache.GetDmaCleanEpochDiagnosticSerials();
+            dma_clean_epoch_mapping_before =
+                diag.mapping_serial.load(std::memory_order_acquire);
+            dma_clean_epoch_transfer_before =
+                scheduler.PendingBufferTransferRequestEpoch();
+            dma_clean_epoch_pending_before =
+                scheduler.HasPendingBufferTransfers();
+            dma_clean_epoch_fex_activity_before =
+                VideoCore::PageManager::GetFexDeferredWriteActivitySnapshot()
+                    .HasActiveWriterOrArmer();
+            ++diag.attempts;
+            if (!diag.baseline_valid) {
+                ++diag.reject_no_baseline;
+            }
+            if (diag.prior_sync_failed) {
+                ++diag.reject_prior_sync_failed;
+            }
+            if (diag.baseline_valid &&
+                dma_clean_epoch_before.cpu_publication !=
+                    diag.baseline_cpu_publication_serial) {
+                ++diag.reject_cpu_publication_changed;
+            }
+            if (diag.baseline_valid && dma_clean_epoch_mapping_before !=
+                                           diag.baseline_mapping_serial) {
+                ++diag.reject_mapping_changed;
+            }
+            if (diag.baseline_valid &&
+                dma_clean_epoch_before.topology !=
+                    diag.baseline_topology_serial) {
+                ++diag.reject_topology_changed;
+            }
+            if (dma_clean_epoch_pending_before) {
+                ++diag.reject_pending_transfers;
+            }
+            if (diag.baseline_valid && dma_clean_epoch_transfer_before !=
+                                           diag.baseline_transfer_serial) {
+                ++diag.reject_transfer_serial_changed;
+            }
+            if (dma_clean_epoch_fex_activity_before) {
+                ++diag.reject_fex_writer_activity;
+            }
+            dma_clean_epoch_would_skip_candidate =
+                ExecutorDmaCleanEpochWouldSkip(
+                    diag.baseline_valid, diag.prior_sync_failed,
+                    dma_clean_epoch_pending_before,
+                    dma_clean_epoch_fex_activity_before,
+                    dma_clean_epoch_before.cpu_publication,
+                    diag.baseline_cpu_publication_serial,
+                    dma_clean_epoch_mapping_before,
+                    diag.baseline_mapping_serial,
+                    dma_clean_epoch_before.topology,
+                    diag.baseline_topology_serial,
+                    dma_clean_epoch_transfer_before,
+                    diag.baseline_transfer_serial);
+        }
+        const auto finish_dma_clean_epoch_diagnostic =
+            [&](const bool full_sync_succeeded) {
+                if (!dma_clean_epoch_diag_enabled) {
+                    return;
+                }
+                auto& diag = executor_dma_clean_epoch_diag;
+                const auto after =
+                    buffer_cache.GetDmaCleanEpochDiagnosticSerials();
+                const u64 mapping_after =
+                    diag.mapping_serial.load(std::memory_order_acquire);
+                const u64 transfer_after =
+                    scheduler.PendingBufferTransferRequestEpoch();
+                const bool pending_after =
+                    scheduler.HasPendingBufferTransfers();
+                const bool fex_activity_after =
+                    VideoCore::PageManager::GetFexDeferredWriteActivitySnapshot()
+                        .HasActiveWriterOrArmer();
+                const bool serials_stable =
+                    after.cpu_publication ==
+                        dma_clean_epoch_before.cpu_publication &&
+                    mapping_after == dma_clean_epoch_mapping_before &&
+                    after.topology == dma_clean_epoch_before.topology &&
+                    transfer_after == dma_clean_epoch_transfer_before;
+                if (transfer_after != dma_clean_epoch_transfer_before) {
+                    ++diag.transfer_serial_changes;
+                }
+                if (!full_sync_succeeded) {
+                    ++diag.full_sync_failures;
+                    diag.baseline_valid = false;
+                    diag.prior_sync_failed = true;
+                } else if (!serials_stable || pending_after ||
+                           fex_activity_after) {
+                    ++diag.unstable_sweeps;
+                    diag.baseline_valid = false;
+                    diag.prior_sync_failed = false;
+                } else {
+                    ++diag.stable_sweeps;
+                    if (dma_clean_epoch_would_skip_candidate) {
+                        ++diag.would_skip;
+                    }
+                    diag.baseline_cpu_publication_serial =
+                        after.cpu_publication;
+                    diag.baseline_mapping_serial = mapping_after;
+                    diag.baseline_topology_serial = after.topology;
+                    diag.baseline_transfer_serial = transfer_after;
+                    diag.baseline_valid = true;
+                    diag.prior_sync_failed = false;
+                }
+                if (diag.attempts < diag.next_log_attempt) {
+                    return;
+                }
+                if (diag.next_log_attempt <=
+                    std::numeric_limits<u64>::max() / 2) {
+                    diag.next_log_attempt *= 2;
+                }
+                __android_log_print(
+                    ANDROID_LOG_INFO, "LSX4Native",
+                    "[EXECUTOR_BB_DMA_CLEAN_EPOCH_DIAG] "
+                    "axis=%u attempts=%llu wouldSkip=%llu rejectNoBaseline=%llu "
+                    "rejectCpuPublicationChanged=%llu "
+                    "rejectMappingChanged=%llu rejectTopologyChanged=%llu "
+                    "rejectTransferSerialChanged=%llu "
+                    "rejectPendingTransfers=%llu rejectFexWriterActivity=%llu "
+                    "rejectPriorSyncFailed=%llu "
+                    "stableSweeps=%llu unstableSweeps=%llu "
+                    "fullSyncFailures=%llu transferSerialChanges=%llu "
+                    "cpuSerial=%llu mappingSerial=%llu topologySerial=%llu "
+                    "transferSerial=%llu baselineValid=%u",
+                    static_cast<unsigned>(dma_clean_epoch_diag_axis),
+                    static_cast<unsigned long long>(diag.attempts),
+                    static_cast<unsigned long long>(diag.would_skip),
+                    static_cast<unsigned long long>(diag.reject_no_baseline),
+                    static_cast<unsigned long long>(
+                        diag.reject_cpu_publication_changed),
+                    static_cast<unsigned long long>(
+                        diag.reject_mapping_changed),
+                    static_cast<unsigned long long>(
+                        diag.reject_topology_changed),
+                    static_cast<unsigned long long>(
+                        diag.reject_transfer_serial_changed),
+                    static_cast<unsigned long long>(
+                        diag.reject_pending_transfers),
+                    static_cast<unsigned long long>(
+                        diag.reject_fex_writer_activity),
+                    static_cast<unsigned long long>(
+                        diag.reject_prior_sync_failed),
+                    static_cast<unsigned long long>(diag.stable_sweeps),
+                    static_cast<unsigned long long>(diag.unstable_sweeps),
+                    static_cast<unsigned long long>(diag.full_sync_failures),
+                    static_cast<unsigned long long>(
+                        diag.transfer_serial_changes),
+                    static_cast<unsigned long long>(after.cpu_publication),
+                    static_cast<unsigned long long>(mapping_after),
+                    static_cast<unsigned long long>(after.topology),
+                    static_cast<unsigned long long>(transfer_after),
+                    diag.baseline_valid ? 1u : 0u);
+            };
+#endif
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        log_compute_resource_phase("before-dma-sync-sweep");
+#endif
+        u32 dma_sync_range_index = 0;
+        for (const auto& [range_address, range_size] : dma_mapped_ranges) {
+            if (!buffer_cache.SynchronizeBuffersInRange(
+                    range_address, range_size, &dma_snapshot_guard,
+                    compute_diagnostic_id, dma_sync_range_index)) {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+                finish_dma_clean_epoch_diagnostic(false);
+#endif
+                return false;
+            }
+            ++dma_sync_range_index;
+        }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        log_compute_resource_phase("after-dma-sync-sweep");
+#endif
         fault_process_pending = true;
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        finish_dma_clean_epoch_diagnostic(true);
+#endif
     }
 
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    log_compute_resource_phase("complete");
+#endif
     return true;
 }
 
@@ -4238,8 +6807,18 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
 
 void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Bindings& binding,
                              Shader::PushData& push_data) {
+    ExecutorDrawStageScope draw_stage_scope{ExecutorDrawCpuStage::BindBuffers};
     buffer_bindings.clear();
-#ifdef __ANDROID__
+    const bool require_storage_buffer_read_write_barrier =
+        instance.GetCapabilityProfile().HasQuirk(
+            CapabilityQuirk::RequireStorageBufferReadWriteBarrier);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    static const bool exact_read_only_reuse_requested =
+        VideoCore::IsManagedVulkanExactReadOnlyBufferBindReuse();
+    const bool exact_read_only_reuse =
+        exact_read_only_reuse_requested &&
+        !Libraries::GnmDriver::ExecutorReplayActive() &&
+        !Libraries::GnmDriver::ExecutorGnmCaptureActive();
     const bool exec_live_resource_diag =
         ExecutorTraceLivePresentResourcesEnabled() &&
         !Libraries::GnmDriver::ExecutorReplayActive();
@@ -4254,7 +6833,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
             if (nb) {
                 vsharp.base_address = nb;
             }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             const u64 cb = vsharp.base_address;
             u32 c0 = 0, c1 = 0, c2 = 0, c3 = 0;
             if (Libraries::GnmDriver::ExecutorReplayIsRelocated(cb)) {
@@ -4268,7 +6847,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                                 (unsigned)vsharp.stride, c0, c1, c2, c3);
 #endif
         }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         if (exec_live_resource_diag && exec_live_cbuf_log_budget > 0 && !desc.IsSpecial() &&
             vsharp.base_address != 0) {
             u32 c0 = 0, c1 = 0, c2 = 0, c3 = 0;
@@ -4313,19 +6892,70 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
             is_storage ? instance.StorageMinAlignment() : instance.UniformMinAlignment();
         const bool has_guest_range =
             !desc.IsSpecial() && vsharp.base_address != 0 && size != 0;
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        if (exact_read_only_reuse && (desc.is_written || desc.is_formatted)) {
+            // A write-capable binding can change access/barrier state for an
+            // overlapping backing. Do not reuse any resolution across it.
+            exact_read_only_buffer_bindings.clear();
+        }
+        const bool exact_reuse_candidate = exact_read_only_reuse && has_guest_range &&
+                                           !desc.is_written && !desc.is_formatted;
+        if (exact_reuse_candidate) {
+            const auto cached = std::ranges::find_if(
+                exact_read_only_buffer_bindings, [&](const auto& entry) {
+                    return entry.guest_address == vsharp.base_address && entry.size == size &&
+                           entry.is_storage == is_storage;
+                });
+            if (cached != exact_read_only_buffer_bindings.end()) {
+                if (cached->add_push_offset) {
+                    push_data.AddOffset(binding.buffer, cached->push_offset);
+                }
+                buffer_infos.emplace_back(cached->descriptor);
+                set_writes.push_back({
+                    .dstSet = VK_NULL_HANDLE,
+                    .dstBinding = binding.unified++,
+                    .dstArrayElement = 0,
+                    .descriptorCount = 1,
+                    .descriptorType = is_storage ? vk::DescriptorType::eStorageBuffer
+                                                 : vk::DescriptorType::eUniformBuffer,
+                    .pBufferInfo = &buffer_infos.back(),
+                });
+                ++binding.buffer;
+                continue;
+            }
+        }
+        u32 exact_push_offset = 0;
+        bool exact_add_push_offset = false;
+#endif
         if (!has_guest_range) {
             if (desc.buffer_type == Shader::BufferType::GdsBuffer) {
                 const auto* gds_buf = buffer_cache.GetGdsBuffer();
                 buffer_infos.emplace_back(gds_buf->Handle(), 0, gds_buf->SizeBytes());
             } else if (desc.buffer_type == Shader::BufferType::Flatbuf) {
                 auto& vk_buffer = buffer_cache.GetUtilityBuffer(VideoCore::MemoryUsage::Stream);
-                const u32 ubo_size = stage.flattened_ud_buf.size() * sizeof(u32);
+                const auto flattened_user_data = stage.FlattenedUserData();
+                const u32 ubo_size = flattened_user_data.size() * sizeof(u32);
                 const u64 offset =
-                    vk_buffer.Copy(stage.flattened_ud_buf.data(), ubo_size, alignment);
+                    vk_buffer.Copy(flattened_user_data.data(), ubo_size, alignment);
                 buffer_infos.emplace_back(vk_buffer.Handle(), offset, ubo_size);
-            } else if (desc.buffer_type == Shader::BufferType::BdaPagetable) {
+            } else if (Shader::IsBdaPageTableBufferType(desc.buffer_type)) {
                 const auto* bda_buffer = buffer_cache.GetBdaPageTableBuffer();
-                buffer_infos.emplace_back(bda_buffer->Handle(), 0, bda_buffer->SizeBytes());
+                const auto& bda_policy =
+                    instance.GetCapabilityProfile().memory_policy.bda_page_table;
+                const u64 segment_index =
+                    Shader::BdaPageTableSegmentIndex(desc.buffer_type);
+                const bool segmented =
+                    bda_policy.mode == BdaPageTableMode::SegmentedSparse;
+                const u64 descriptor_offset =
+                    segmented ? segment_index * bda_policy.descriptor_segment_size : 0;
+                const u64 descriptor_range =
+                    segmented ? bda_policy.descriptor_segment_size
+                              : bda_buffer->SizeBytes();
+                ASSERT_MSG(descriptor_offset + descriptor_range <=
+                               bda_buffer->SizeBytes(),
+                           "BDA page-table segment exceeds logical buffer");
+                buffer_infos.emplace_back(bda_buffer->Handle(), descriptor_offset,
+                                          descriptor_range);
             } else if (desc.buffer_type == Shader::BufferType::FaultBuffer) {
                 const auto* fault_buffer = buffer_cache.GetFaultBuffer();
                 buffer_infos.emplace_back(fault_buffer->Handle(), 0, fault_buffer->SizeBytes());
@@ -4368,7 +6998,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                 buffer_infos.emplace_back(null_buffer.Handle(), 0, VK_WHOLE_SIZE);
             }
         } else {
-            const auto [vk_buffer, offset] = [&] {
+            const auto [vk_buffer, offset] = ExecutorDrawProfileObtain([&] {
                 if (!desc.is_written && !desc.is_formatted) {
                     const auto usage =
                         is_storage ? VideoCore::BufferCache::ReadOnlyBufferUsage::Storage
@@ -4379,15 +7009,19 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                 return buffer_cache.ObtainBuffer(
                     vsharp.base_address, static_cast<u32>(size), desc.is_written,
                     desc.is_formatted, buffer_id);
-            }();
+            });
             const bool renamed_read_only =
                 !desc.is_written && !desc.is_formatted &&
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+                buffer_cache.IsReadOnlySnapshotBuffer(vk_buffer);
+#else
                 vk_buffer == &buffer_cache.GetUtilityBuffer(VideoCore::MemoryUsage::Stream);
+#endif
             const u32 offset_aligned = Common::AlignDown(offset, alignment);
             const u32 adjust = offset - offset_aligned;
             ASSERT(adjust % 4 == 0);
             bool bound_aligned_scratch = false;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             const bool needs_aligned_scratch =
                 is_storage && !desc.is_written && adjust != 0 &&
                 ExecutorAlignedSsboScratchEnabled();
@@ -4442,43 +7076,71 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
 
                     buffer_infos.emplace_back(scratch.Handle(), scratch_offset, size);
                     bound_aligned_scratch = true;
-                    static std::atomic<u32> scratch_log_budget{64};
-                    u32 remaining = scratch_log_budget.load(std::memory_order_relaxed);
-                    while (remaining != 0 &&
-                           !scratch_log_budget.compare_exchange_weak(
-                               remaining, remaining - 1, std::memory_order_relaxed)) {
-                    }
-                    if (remaining != 0) {
-                        __android_log_print(
-                            ANDROID_LOG_INFO, "LSX4Native",
-                            "[EXECUTOR_ALIGNED_SSBO_SCRATCH] binding=%u guest=0x%llx bytes=%llu "
-                            "sourceOffset=0x%x originalAdjust=0x%x scratchOffset=0x%llx align=%u",
-                            binding.buffer,
-                            static_cast<unsigned long long>(vsharp.base_address),
-                            static_cast<unsigned long long>(size), offset, adjust,
-                            static_cast<unsigned long long>(scratch_offset), alignment);
+                    if (ExecutorVulkanOptimizationTelemetryEnabled()) {
+                        static std::atomic<u32> scratch_log_budget{64};
+                        u32 remaining =
+                            scratch_log_budget.load(std::memory_order_relaxed);
+                        while (remaining != 0 &&
+                               !scratch_log_budget.compare_exchange_weak(
+                                   remaining, remaining - 1,
+                                   std::memory_order_relaxed)) {
+                        }
+                        if (remaining != 0) {
+                            __android_log_print(
+                                ANDROID_LOG_INFO, "LSX4Native",
+                                "[EXECUTOR_ALIGNED_SSBO_SCRATCH] binding=%u guest=0x%llx bytes=%llu "
+                                "sourceOffset=0x%x originalAdjust=0x%x scratchOffset=0x%llx align=%u",
+                                binding.buffer,
+                                static_cast<unsigned long long>(vsharp.base_address),
+                                static_cast<unsigned long long>(size), offset, adjust,
+                                static_cast<unsigned long long>(scratch_offset),
+                                alignment);
+                        }
                     }
                 }
             }
 #endif
             if (!bound_aligned_scratch) {
                 push_data.AddOffset(binding.buffer, adjust);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+                exact_push_offset = adjust;
+                exact_add_push_offset = true;
+#endif
                 buffer_infos.emplace_back(vk_buffer->Handle(), offset_aligned, size + adjust);
                 if (!renamed_read_only) {
+                    const vk::AccessFlags2 shader_access =
+                        desc.is_written
+                            ? (require_storage_buffer_read_write_barrier && is_storage
+                                   ? vk::AccessFlagBits2::eShaderRead |
+                                         vk::AccessFlagBits2::eShaderWrite
+                                   : vk::AccessFlagBits2::eShaderWrite)
+                            : vk::AccessFlagBits2::eShaderRead;
                     if (auto barrier =
-                            vk_buffer->GetBarrier(desc.is_written
-                                                      ? vk::AccessFlagBits2::eShaderWrite
-                                                      : vk::AccessFlagBits2::eShaderRead,
+                            vk_buffer->GetBarrier(shader_access,
                                                   vk::PipelineStageFlagBits2::eAllCommands)) {
                         buffer_barriers.emplace_back(*barrier);
                     }
                 }
             }
-            if (desc.is_written && desc.is_formatted) {
+            if (desc.is_written) {
+                // Upstream 1478b91: raw storage-buffer writes also invalidate
+                // cached images that alias the same guest byte range.
                 texture_cache.InvalidateMemoryFromGPU(vsharp.base_address, size);
             }
         }
 
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        if (exact_reuse_candidate) {
+            exact_read_only_buffer_bindings.push_back({
+                .guest_address = vsharp.base_address,
+                .size = size,
+                .descriptor = buffer_infos.back(),
+                .push_offset = exact_push_offset,
+                .add_push_offset = exact_add_push_offset,
+                .is_storage = is_storage,
+            });
+        }
+#endif
         set_writes.push_back({
             .dstSet = VK_NULL_HANDLE,
             .dstBinding = binding.unified++,
@@ -4493,10 +7155,11 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
 }
 
 void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindings& binding) {
+    ExecutorDrawStageScope texture_stage_scope{ExecutorDrawCpuStage::BindTextures};
     image_bindings.clear();
     const u32 first_image_idx = image_infos.size();
     boost::container::small_vector<u32, 8> image_descriptor_array_sizes;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     const bool exec_live_resource_diag =
         ExecutorTraceLivePresentResourcesEnabled() &&
         !Libraries::GnmDriver::ExecutorReplayActive();
@@ -4538,6 +7201,20 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
             ExecutorResolvePhysicalDrs("sampled_image_alias");
         }
     };
+    std::optional<VideoCore::TextureCache::ExactSurfaceBindBatch>
+        exact_surface_bind_batch;
+    const bool exact_surface_bind_batch_allowed =
+        VideoCore::IsManagedVulkanExactSurfaceBindBatch() &&
+        !scheduler.HasPendingBufferTransfers() &&
+        !executor_physical_drs_active && !exec_live_resource_diag &&
+        !texture_cache.ExecutorGpuContentProbeEnabled() &&
+        !ExecutorAndroidRendererProbesEnabled() &&
+        !Libraries::GnmDriver::ExecutorReplayActive() &&
+        !Libraries::GnmDriver::ExecutorGnmCaptureActive();
+    if (exact_surface_bind_batch_allowed) {
+        exact_surface_bind_batch.emplace(
+            texture_cache.BeginExactSurfaceBindBatch());
+    }
 #endif
 
     u32 image_slot = 0;
@@ -4552,7 +7229,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
             if (new_byte) {
                 tsharp.base_address = new_byte >> 8;
             }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             __android_log_print(ANDROID_LOG_INFO, "EXECUTOR",
                                 "[EXECUTOR_TSHARP] sharpIdx=%u old=0x%llx new=0x%llx relocHit=%d fmt=%u "
                                 "w=%u h=%u",
@@ -4562,7 +7239,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
                                 (unsigned)tsharp.width, (unsigned)tsharp.height);
 #endif
         }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         if (exec_live_resource_diag && exec_live_tsharp_log_budget > 0) {
             const u64 byte_addr = static_cast<u64>(tsharp.base_address) << 8;
             __android_log_print(ANDROID_LOG_INFO, "EXECUTOR",
@@ -4582,7 +7259,23 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
         }
 
         if (tsharp.Address() == 0 || tsharp.GetDataFmt() == AmdGpu::DataFormat::FormatInvalid) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+            if (texture_cache.ExecutorGpuContentProbeEnabled() &&
+                stage.stage == Shader::Stage::Compute && image_desc.is_written) {
+                static std::atomic<u32> invalid_storage_logs{0};
+                const u32 ordinal = invalid_storage_logs.fetch_add(1, std::memory_order_relaxed);
+                if (ordinal < 96) {
+                    __android_log_print(
+                        ANDROID_LOG_INFO, "LSX4Native",
+                        "[EXECUTOR_GPU_STORAGE_BIND] ordinal=%u status=invalid hash=0x%llx "
+                        "sharpIdx=%u addr=0x%llx fmt=%u extent=%ux%ux%u pitch=%u levels=%u",
+                        ordinal + 1, static_cast<unsigned long long>(stage.pgm_hash),
+                        static_cast<u32>(image_desc.sharp_idx),
+                        static_cast<unsigned long long>(tsharp.Address()),
+                        static_cast<u32>(tsharp.GetDataFmt()), tsharp.width, tsharp.height,
+                        tsharp.depth, tsharp.pitch, tsharp.NumLevels());
+                }
+            }
             if (Libraries::GnmDriver::ExecutorReplayActive() &&
                 (exec_replay_tsharp_log_budget > 0 || image_desc.sharp_idx == 16)) {
                 __android_log_print(ANDROID_LOG_INFO, "EXECUTOR",
@@ -4621,9 +7314,68 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
                 desc.view_info.range.extent.levels = 1;
             }
 
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+            if (exact_surface_bind_batch &&
+                exact_surface_bind_batch->IsActive()) {
+                image_id = texture_cache.FindImageExactHot(
+                    desc, *exact_surface_bind_batch);
+                if (!image_id) {
+                    // A miss can create, merge, expand or retire an image.
+                    // End the short exact-only batch before entering that
+                    // unchanged full path, and keep it disabled for the rest
+                    // of this stage.
+                    exact_surface_bind_batch->End();
+                    image_id = texture_cache.FindImage(desc);
+                }
+            } else {
+                image_id = texture_cache.FindImage(desc);
+            }
+#else
             image_id = texture_cache.FindImage(desc);
+#endif
             auto* image = &texture_cache.GetImage(image_id);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+            if (texture_cache.ExecutorGpuContentProbeEnabled() &&
+                stage.stage == Shader::Stage::Compute && image_desc.is_written) {
+                static std::atomic<u32> valid_storage_logs{0};
+                const u32 ordinal = valid_storage_logs.fetch_add(1, std::memory_order_relaxed);
+                if (ordinal < 96) {
+                    std::array<u8, 32> cpu_bytes{};
+                    memory->CopySparseMemory(tsharp.Address(), cpu_bytes.data(), cpu_bytes.size());
+                    std::array<u64, 4> cpu_words{};
+                    std::memcpy(cpu_words.data(), cpu_bytes.data(), cpu_bytes.size());
+                    __android_log_print(
+                        ANDROID_LOG_INFO, "LSX4Native",
+                        "[EXECUTOR_GPU_STORAGE_BIND] ordinal=%u status=valid hash=0x%llx "
+                        "sharpIdx=%u addr=0x%llx fmt=%u extent=%ux%ux%u pitch=%u levels=%u "
+                        "imageId=%u flags=0x%x usage=%u,%u,%u cpu=%016llx,%016llx,%016llx,%016llx",
+                        ordinal + 1, static_cast<unsigned long long>(stage.pgm_hash),
+                        static_cast<u32>(image_desc.sharp_idx),
+                        static_cast<unsigned long long>(tsharp.Address()),
+                        static_cast<u32>(tsharp.GetDataFmt()), tsharp.width, tsharp.height,
+                        tsharp.depth, tsharp.pitch, tsharp.NumLevels(), image_id.index,
+                        static_cast<u32>(image->flags), image->usage.texture,
+                        image->usage.storage, image->usage.render_target,
+                        static_cast<unsigned long long>(cpu_words[0]),
+                        static_cast<unsigned long long>(cpu_words[1]),
+                        static_cast<unsigned long long>(cpu_words[2]),
+                        static_cast<unsigned long long>(cpu_words[3]));
+                }
+            }
+
+        // Normal binding path: runs for every pass, unlike the DRS-only helper
+        // where this probe first sat and therefore never fired.
+        if (ExecutorAndroidRendererProbesEnabled()) {
+            g_attach_class.note(image->info.size.width, image->info.size.height,
+                                static_cast<std::uint32_t>(image->info.pixel_format),
+                                std::uint32_t(image->usage.texture) |
+                                (std::uint32_t(image->usage.storage) << 1) |
+                                (std::uint32_t(image->usage.render_target) << 2) |
+                                (std::uint32_t(image->usage.depth_target) << 3) |
+                                (std::uint32_t(image->usage.vo_surface) << 4));
+        }
+#endif
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             if (exec_live_resource_diag && exec_live_tsharp_log_budget > 0) {
                 __android_log_print(
                     ANDROID_LOG_INFO, "EXECUTOR",
@@ -4646,7 +7398,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
                     image->usage.storage, image->usage.render_target);
             }
 #endif
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             if (Libraries::GnmDriver::ExecutorReplayActive() &&
                 (exec_replay_tsharp_log_budget > 0 || image_desc.sharp_idx == 16)) {
                 const u64 nonzero_bytes = ExecutorCountNonzeroSparse(
@@ -4684,7 +7436,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
                 image_id = depth_image_id;
                 image = &texture_cache.GetImage(image_id);
             }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             resolve_physical_drs_alias(image_id);
 #endif
             if (image->binding.is_bound) {
@@ -4697,14 +7449,24 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
         image_descriptor_array_sizes.push_back(num_bindings);
     }
 
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    // FindTexture owns the same mutex and must retain its original independent
+    // refresh/lifetime transaction.  Never carry the exact lookup batch into
+    // the view-resolution pass below.
+    if (exact_surface_bind_batch) {
+        exact_surface_bind_batch->End();
+    }
+#endif
+
     for (auto& [image_id, desc] : image_bindings) {
         bool is_storage = desc.type == VideoCore::TextureCache::BindingType::Storage;
         if (!image_id) {
             if (instance.IsNullDescriptorSupported()) {
                 image_infos.emplace_back(VK_NULL_HANDLE, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
             } else {
-                auto& null_image_view = texture_cache.FindTexture(VideoCore::NULL_IMAGE_ID, desc);
-                image_infos.emplace_back(VK_NULL_HANDLE, *null_image_view.image_view,
+                auto* null_image_view = texture_cache.FindTexture(VideoCore::NULL_IMAGE_ID, desc);
+                ASSERT(null_image_view != nullptr);
+                image_infos.emplace_back(VK_NULL_HANDLE, *null_image_view->image_view,
                                          vk::ImageLayout::eGeneral);
             }
         } else {
@@ -4714,11 +7476,25 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
                 image_id = texture_cache.FindImage(desc);
             }
 
+            auto* image_view = texture_cache.FindTexture(image_id, desc);
+            if (image_view == nullptr) {
+                image_id = texture_cache.FindImage(desc);
+                if (image_id) {
+                    image_view = texture_cache.FindTexture(image_id, desc);
+                }
+            }
+            if (image_view == nullptr) {
+                if (instance.IsNullDescriptorSupported()) {
+                    image_infos.emplace_back(VK_NULL_HANDLE, VK_NULL_HANDLE,
+                                             vk::ImageLayout::eGeneral);
+                    continue;
+                }
+                image_id = VideoCore::NULL_IMAGE_ID;
+                image_view = texture_cache.FindTexture(image_id, desc);
+                ASSERT(image_view != nullptr);
+            }
             bound_images.emplace_back(image_id);
-
             auto& image = texture_cache.GetImage(image_id);
-            auto& image_view = texture_cache.FindTexture(image_id, desc);
-
             if ((image.binding.force_general || image.binding.is_target) &&
                 !image.info.props.is_depth) {
                 image.Transit(instance.IsAttachmentFeedbackLoopLayoutSupported() &&
@@ -4761,11 +7537,22 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
                     }
                 }
                 if (!already_recorded) {
-                    probes.push_back({image_id, static_cast<u32>(stage.stage), stage.pgm_hash});
+                    probes.push_back({
+                        image_id,
+                        static_cast<u32>(stage.stage),
+                        stage.pgm_hash,
+                        image_view->info,
+                        image.info.pixel_format,
+                        instance.GetSupportedFormat(image_view->info.format,
+                                                    image.format_features),
+                        image.aspect_mask,
+                        reinterpret_cast<u64>(
+                            static_cast<VkImageView>(*image_view->image_view)),
+                    });
                 }
             }
 
-            image_infos.emplace_back(VK_NULL_HANDLE, *image_view.image_view,
+            image_infos.emplace_back(VK_NULL_HANDLE, *image_view->image_view,
                                      image.backing->state.layout);
         }
     }
@@ -4790,6 +7577,8 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
         binding.unified += array_size;
     }
 
+    texture_stage_scope.End();
+    ExecutorDrawStageScope sampler_stage_scope{ExecutorDrawCpuStage::BindSamplers};
     u32 sampler_slot = 0;
     for (const auto& sampler : stage.samplers) {
         auto ssharp = sampler.GetSharp(stage);
@@ -4799,7 +7588,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
                 ssharp.max_aniso.Assign(AmdGpu::AnisoRatio::One);
             }
         }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         if (Libraries::GnmDriver::ExecutorReplayActive()) {
             const u32 associated_image = sampler.associated_image;
             const u32 associated_sharp =
@@ -4825,7 +7614,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
                                 (unsigned long long)ssharp.raw0, (unsigned long long)ssharp.raw1);
         }
 #endif
-        const auto vk_sampler = texture_cache.GetSampler(ssharp, liverpool->regs.ta_bc_base);
+        const auto vk_sampler = texture_cache.GetSampler(ssharp, liverpool->regs.ta_bc_base, bool(sampler.is_depth));
         image_infos.emplace_back(vk_sampler, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
         set_writes.push_back({
             .dstSet = VK_NULL_HANDLE,
@@ -4839,8 +7628,26 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
     }
 }
 
+void Rasterizer::UpdateAttachmentlessRenderArea(RenderState& state) const {
+    const bool has_attachment = state.depth_stencil_attachment.image_view ||
+        std::any_of(state.color_attachments.begin(), state.color_attachments.end(),
+                    [](const auto& attachment) { return bool(attachment.image_view); });
+    if (!has_attachment) {
+        // Derive current scissors before sizing the attachmentless pass. Some
+        // capability routes publish dynamic state only after pipeline binding;
+        // using the previous draw's cached scissors here would clip valid work.
+        UpdateViewportScissorState();
+        const auto& scissors = scheduler.GetDynamicState().scissors;
+        const auto extent = AttachmentlessRenderExtent(
+            {scissors.data(), scissors.size()}, {state.width, state.height});
+        state.width = static_cast<u16>(extent.width);
+        state.height = static_cast<u16>(extent.height);
+    }
+}
+
 RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
     attachment_feedback_loop = false;
+    cb_image_uids.fill(0);
     const auto& regs = liverpool->regs;
     const auto& key = pipeline->GetGraphicsKey();
     RenderState state{};
@@ -4848,7 +7655,7 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
     state.height = instance.GetMaxFramebufferHeight();
     state.num_layers = std::numeric_limits<u16>::max();
     state.num_color_attachments = std::bit_width(key.mrt_mask);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (ExecutorTracePm4Enabled())
         __android_log_print(ANDROID_LOG_INFO, "EXECUTOR", "[EXECUTOR_DRAW_TRACE] br_enter numColor=%u", state.num_color_attachments);
 #endif
@@ -4857,7 +7664,7 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
         if (!image_id) {
             continue;
         }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         if (ExecutorTracePm4Enabled())
             __android_log_print(ANDROID_LOG_INFO, "EXECUTOR", "[EXECUTOR_DRAW_TRACE] br_getimage cb=%u", cb);
 #endif
@@ -4866,23 +7673,33 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
             image_id = bound_images.emplace_back(texture_cache.FindImage(desc));
             image = &texture_cache.GetImage(image_id);
         }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         if (ExecutorTracePm4Enabled())
             __android_log_print(ANDROID_LOG_INFO, "EXECUTOR", "[EXECUTOR_DRAW_TRACE] br_before_updateimage cb=%u", cb);
 #endif
-        texture_cache.UpdateImage(image_id);
-#ifdef __ANDROID__
+        if (!texture_cache.UpdateImage(image_id)) {
+            state.color_attachments[cb] = {};
+            continue;
+        }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         if (ExecutorTracePm4Enabled())
             __android_log_print(ANDROID_LOG_INFO, "EXECUTOR", "[EXECUTOR_DRAW_TRACE] br_before_findrt cb=%u", cb);
 #endif
+        image = &texture_cache.GetImage(image_id);
         image->SetBackingSamples(key.color_samples[cb]);
-        const auto& image_view = texture_cache.FindRenderTarget(image_id, desc);
-#ifdef __ANDROID__
+        const auto* image_view = texture_cache.FindRenderTarget(image_id, desc);
+        if (image_view == nullptr) {
+            state.color_attachments[cb] = {};
+            continue;
+        }
+        image = &texture_cache.GetImage(image_id);
+        cb_image_uids[cb] = image->image_uid;
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         if (ExecutorTracePm4Enabled())
             __android_log_print(ANDROID_LOG_INFO, "EXECUTOR", "[EXECUTOR_DRAW_TRACE] br_rt_ok cb=%u", cb);
 #endif
-        const auto slice = image_view.info.range.base.layer;
-        const auto mip = image_view.info.range.base.level;
+        const auto slice = image_view->info.range.base.layer;
+        const auto mip = image_view->info.range.base.level;
 
         const auto& col_buf = regs.color_buffers[cb];
         const bool is_clear = texture_cache.IsMetaCleared(col_buf.CmaskAddress(), slice);
@@ -4905,7 +7722,7 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
 
         state.width = std::min<u32>(state.width, std::max(image->info.size.width >> mip, 1u));
         state.height = std::min<u32>(state.height, std::max(image->info.size.height >> mip, 1u));
-        state.num_layers = std::min<u32>(state.num_layers, image_view.info.range.extent.layers);
+        state.num_layers = std::min<u32>(state.num_layers, image_view->info.range.extent.layers);
         const bool exec_clear_probe =
             Libraries::GnmDriver::ExecutorReplayActive() && std::getenv("EXECUTOR_CLEAR_PROBE");
         const auto clear_value =
@@ -4913,8 +7730,11 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
                 ? vk::ClearValue{.color = {.float32 = {{1.0f, 0.0f, 0.0f, 1.0f}}}}
                 : (is_clear ? LiverpoolToVK::ColorBufferClearValue(col_buf) : vk::ClearValue{});
         auto& attachment = state.color_attachments[cb];
-        attachment.image_view = *image_view.image_view;
+        attachment.image_view = *image_view->image_view;
         attachment.image_layout = image->backing->state.layout;
+        attachment.format = image_view->info.format;
+        attachment.samples = LiverpoolToVK::NumSamples(key.color_samples[cb],
+                                                         instance.GetColorSampleCounts());
         attachment.clear_value = clear_value.color.uint32;
         attachment.is_clear = is_clear || exec_clear_probe;
         image->usage.render_target = 1u;
@@ -4925,7 +7745,7 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
                 std::scoped_lock lk{texture_cache.executor_replay_candidates_mutex};
                 texture_cache.executor_replay_color_candidates.push_back(image_id);
             }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
                                 "[EXECUTOR_RT_CAND] mode=%s push id=%u count=%zu extent=%ux%u base=0x%llx",
                                 Libraries::GnmDriver::ExecutorReplayActive() ? "replay" : "live",
@@ -4942,10 +7762,17 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
     if (auto image_id = db_desc.first; image_id) {
         auto& desc = db_desc.second;
         const auto htile_address = regs.depth_htile_data_base.GetAddress();
-        const auto& image_view = texture_cache.FindDepthTarget(image_id, desc);
+        const auto* image_view = texture_cache.FindDepthTarget(image_id, desc);
+        if (image_view == nullptr) {
+            state.depth_stencil_attachment = {};
+            if (state.num_layers == std::numeric_limits<u16>::max()) {
+                state.num_layers = 1;
+            }
+            return state;
+        }
         auto& image = texture_cache.GetImage(image_id);
 
-        const auto slice = image_view.info.range.base.layer;
+        const auto slice = image_view->info.range.base.layer;
         const bool is_depth_clear = regs.depth_render_control.depth_clear_enable ||
                                     texture_cache.IsMetaCleared(htile_address, slice);
         const bool is_stencil_clear = regs.depth_render_control.stencil_clear_enable;
@@ -4962,20 +7789,32 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
                                     ? vk::ImageLayout::eDepthReadOnlyStencilAttachmentOptimal
                                 : has_stencil ? vk::ImageLayout::eDepthStencilReadOnlyOptimal
                                               : vk::ImageLayout::eDepthReadOnlyOptimal;
-        image.Transit(new_layout,
-                      vk::AccessFlagBits2::eDepthStencilAttachmentWrite |
-                          vk::AccessFlagBits2::eDepthStencilAttachmentRead,
-                      desc.view_info.range);
-#ifdef __ANDROID__
+        const bool read_only_depth_stencil_layout =
+            new_layout == vk::ImageLayout::eDepthStencilReadOnlyOptimal ||
+            new_layout == vk::ImageLayout::eDepthReadOnlyOptimal;
+        const bool precise_read_only_access =
+            read_only_depth_stencil_layout &&
+            instance.GetCapabilityProfile().HasQuirk(
+                CapabilityQuirk::ReadOnlyDepthStencilAccess);
+        const vk::AccessFlags2 depth_stencil_access =
+            precise_read_only_access
+                ? vk::AccessFlags2{vk::AccessFlagBits2::eDepthStencilAttachmentRead}
+                : vk::AccessFlagBits2::eDepthStencilAttachmentWrite |
+                      vk::AccessFlagBits2::eDepthStencilAttachmentRead;
+        image.Transit(new_layout, depth_stencil_access, desc.view_info.range);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         if (Libraries::GnmDriver::ExecutorReplayActive()) __android_log_print(ANDROID_LOG_INFO,"EXECUTOR","[EXECUTOR_DRAW_TRACE] depth_after_transit");
 #endif
 
         state.width = std::min<u32>(state.width, image.info.size.width);
         state.height = std::min<u32>(state.height, image.info.size.height);
-        state.num_layers = std::min<u32>(state.num_layers, image_view.info.range.extent.layers);
+        state.num_layers = std::min<u32>(state.num_layers, image_view->info.range.extent.layers);
         auto& attachment = state.depth_stencil_attachment;
-        attachment.image_view = *image_view.image_view;
+        attachment.image_view = *image_view->image_view;
         attachment.image_layout = image.backing->state.layout;
+        attachment.format = image_view->info.format;
+        attachment.samples = LiverpoolToVK::NumSamples(key.depth_samples,
+                                                         instance.GetDepthSampleCounts());
         attachment.clear_value = {};
 
         if (regs.depth_buffer.DepthValid()) {
@@ -5004,7 +7843,10 @@ RenderState Rasterizer::BeginRendering(const GraphicsPipeline* pipeline) {
 }
 
 void Rasterizer::Resolve() {
-#ifdef __ANDROID__
+    if (IsDeviceTerminal()) {
+        return;
+    }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorResolvePhysicalDrs("gnm_resolve");
 #endif
     scheduler.FlushPendingBufferTransfers();
@@ -5017,7 +7859,7 @@ void Rasterizer::Resolve() {
     auto& mrt0_image = texture_cache.GetImage(mrt0_id);
     auto& mrt1_image = texture_cache.GetImage(mrt1_id);
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     static const bool trace_resolve_pair =
         std::getenv("EXECUTOR_TRACE_VIDEOOUT_SOURCE") != nullptr ||
         std::getenv("EXECUTOR_TRACE_RESOLVE_PAIR") != nullptr;
@@ -5031,7 +7873,9 @@ void Rasterizer::Resolve() {
             "[EXECUTOR_RESOLVE_PAIR] seq=%llu phase=before srcId=%u src=0x%llx "
             "srcExtent=%ux%u srcInfoSamples=%u srcBackingSamples=%u srcFlags=0x%x "
             "dstId=%u dst=0x%llx dstExtent=%ux%u dstInfoSamples=%u "
-            "dstBackingSamples=%u dstFlags=0x%x dstUsageVo=%u dstUsageRt=%u",
+            "dstBackingSamples=%u dstFlags=0x%x dstUsageVo=%u dstUsageRt=%u "
+            "srcAttribSamplesLog2=%u srcAttribFragmentsLog2=%u "
+            "dstAttribSamplesLog2=%u dstAttribFragmentsLog2=%u depthSamples=%u",
             static_cast<unsigned long long>(resolve_seq), mrt0_id.index,
             static_cast<unsigned long long>(mrt0_image.info.guest_address),
             mrt0_image.info.size.width, mrt0_image.info.size.height, mrt0_image.info.num_samples,
@@ -5041,17 +7885,27 @@ void Rasterizer::Resolve() {
             mrt1_image.info.size.width, mrt1_image.info.size.height, mrt1_image.info.num_samples,
             mrt1_image.backing ? mrt1_image.backing->num_samples : 0u,
             static_cast<u32>(mrt1_image.flags), mrt1_image.usage.vo_surface,
-            mrt1_image.usage.render_target);
+            mrt1_image.usage.render_target,
+            liverpool->regs.color_buffers[0].attrib.num_samples_log2,
+            liverpool->regs.color_buffers[0].attrib.num_fragments_log2,
+            liverpool->regs.color_buffers[1].attrib.num_samples_log2,
+            liverpool->regs.color_buffers[1].attrib.num_fragments_log2,
+            liverpool->regs.depth_buffer.NumSamples());
     }
 #endif
 
-    ScopeMarkerBegin(fmt::format("Resolve:MRT0={:#x}:MRT1={:#x}",
-                                 liverpool->regs.color_buffers[0].Address(),
-                                 liverpool->regs.color_buffers[1].Address()));
+    if (Config::getVkHostMarkersEnabled()) {
+        ScopeMarkerBegin(fmt::format("Resolve:MRT0={:#x}:MRT1={:#x}",
+                                     liverpool->regs.color_buffers[0].Address(),
+                                     liverpool->regs.color_buffers[1].Address()));
+    }
     mrt1_image.Resolve(mrt0_image, mrt0_desc.view_info.range, mrt1_desc.view_info.range);
     ScopeMarkerEnd();
-#ifdef __ANDROID__
-    texture_cache.ExecutorTrackLiveDrawnColorTarget(mrt1_id);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    texture_cache.ExecutorTrackLiveDrawnColorTarget(mrt1_id,
+                                                    mrt1_image.image_uid);
+    texture_cache.ExecutorTrackLiveResolvedColorTarget(
+        mrt0_id, mrt0_image.image_uid, mrt1_id, mrt1_image.image_uid);
     if (log_resolve) {
         __android_log_print(
             ANDROID_LOG_INFO, "LSX4Native",
@@ -5061,15 +7915,30 @@ void Rasterizer::Resolve() {
             mrt0_image.backing ? mrt0_image.backing->num_samples : 0u, mrt1_id.index,
             mrt1_image.backing ? mrt1_image.backing->num_samples : 0u,
             static_cast<u32>(mrt1_image.flags));
+        // A bounded, opt-in source/destination readback is intentionally adjacent to the
+        // recorded resolve.  It proves whether corruption already exists in the render target
+        // or is introduced by the 1x copy/resolve path; the regular VideoOut trace sentinel is
+        // required, and only the first two pairs are downloaded.
+        if (resolve_seq < 2) {
+            texture_cache.ExecutorTraceVideoOutSource(mrt0_id, 0x20000u + resolve_seq * 2u, 0);
+            texture_cache.ExecutorTraceVideoOutSource(mrt1_id,
+                                                       0x20001u + resolve_seq * 2u, 0);
+        }
     }
 #endif
 }
 
 void Rasterizer::DepthStencilCopy(bool is_depth, bool is_stencil) {
-#ifdef __ANDROID__
+    if (IsDeviceTerminal()) {
+        return;
+    }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorResolvePhysicalDrs("depth_stencil_copy");
 #endif
     scheduler.FlushPendingBufferTransfers();
+    if (!scheduler.HasRecordingCommandBuffer()) {
+        return;
+    }
     auto& regs = liverpool->regs;
 
     auto read_desc = VideoCore::TextureCache::ImageDesc(
@@ -5086,10 +7955,12 @@ void Rasterizer::DepthStencilCopy(bool is_depth, bool is_stencil) {
     sub_range.base.layer = liverpool->regs.depth_view.slice_start;
     sub_range.extent.layers = liverpool->regs.depth_view.NumSlices() - sub_range.base.layer;
 
-    ScopeMarkerBegin(fmt::format(
-        "DepthStencilCopy:DR={:#x}:SR={:#x}:DW={:#x}:SW={:#x}", regs.depth_buffer.DepthAddress(),
-        regs.depth_buffer.StencilAddress(), regs.depth_buffer.DepthWriteAddress(),
-        regs.depth_buffer.StencilWriteAddress()));
+    if (Config::getVkHostMarkersEnabled()) {
+        ScopeMarkerBegin(fmt::format(
+            "DepthStencilCopy:DR={:#x}:SR={:#x}:DW={:#x}:SW={:#x}",
+            regs.depth_buffer.DepthAddress(), regs.depth_buffer.StencilAddress(),
+            regs.depth_buffer.DepthWriteAddress(), regs.depth_buffer.StencilWriteAddress()));
+    }
 
     read_image.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead,
                        sub_range);
@@ -5131,7 +8002,11 @@ void Rasterizer::DepthStencilCopy(bool is_depth, bool is_stencil) {
 }
 
 void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds) {
-#ifdef __ANDROID__
+    if (IsDeviceTerminal()) {
+        return;
+    }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    scheduler.MaybePublishExactA750D9SampledRecordingPressureBoundary("fill-buffer");
     ++executor_completion_work_serial;
 #endif
     buffer_cache.FillBuffer(address, num_bytes, value, is_gds);
@@ -5139,7 +8014,11 @@ void Rasterizer::FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds
 
 void Rasterizer::CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, bool src_gds,
                             bool defer_gnm_dma) {
-#ifdef __ANDROID__
+    if (IsDeviceTerminal()) {
+        return;
+    }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    scheduler.MaybePublishExactA750D9SampledRecordingPressureBoundary("copy-buffer");
     ++executor_completion_work_serial;
 #endif
     buffer_cache.CopyBuffer(dst, src, num_bytes, dst_gds, src_gds, defer_gnm_dma);
@@ -5160,7 +8039,7 @@ bool Rasterizer::InvalidateMemory(VAddr addr, u64 size) {
     if (!IsMapped(addr, size)) {
         return false;
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorResolvePhysicalDrs("invalidate_memory");
 #endif
     pipeline_cache.InvalidateShaderIdentityRange(addr, size);
@@ -5169,65 +8048,663 @@ bool Rasterizer::InvalidateMemory(VAddr addr, u64 size) {
     return true;
 }
 
+bool Rasterizer::InvalidateMemoryBeforeGuestWrite(VAddr addr, u64 size) {
+    if (!IsMapped(addr, size)) {
+        return false;
+    }
+
+    // Guest write faults are delivered before the faulting instruction is
+    // retried. Preserve the current GPU authority for partially overwritten
+    // images before the normal cache invalidation marks them CPU-dirty.
+    texture_cache.PublishGpuImagesBeforeCpuWrite(addr, size);
+    return InvalidateMemory(addr, size);
+}
+
+VideoCore::CpuOwnedWritePublishResult
+Rasterizer::TryPublishHleCpuOwnedWrite(const VAddr addr, const u64 size) {
+    return buffer_cache.TryPublishCpuOwnedWriteIfGpuClean(addr, size);
+}
+
+bool Rasterizer::BeginHleCleanBufferWrite(const VAddr addr,
+                                          const u64 size) noexcept {
+    return pipeline_cache.BeginHleCleanBufferWrite(addr, size);
+}
+
+void Rasterizer::EndHleCleanBufferWrite(const VAddr addr,
+                                        const u64 size) noexcept {
+    pipeline_cache.EndHleCleanBufferWrite(addr, size);
+    // Normal-context, lock-free publication only.  This does not enqueue or
+    // synchronously wait for a GpuComm command.
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    buffer_cache.RecordDmaCleanEpochCpuPublication();
+#endif
+    liverpool->NotifyMemoryPublicationForExecutor(addr, size);
+}
+
+void Rasterizer::PublishCapturedGuestBufferWritePages(
+    const std::span<const VAddr> pages,
+    const bool texture_cache_lock_held) {
+    for (size_t index = 0; index < pages.size();) {
+        const VAddr begin = pages[index];
+        VAddr end = begin + VideoCore::TRACKER_BYTES_PER_PAGE;
+        while (++index < pages.size() && pages[index] == end) {
+            end += VideoCore::TRACKER_BYTES_PER_PAGE;
+        }
+        const u64 size = end - begin;
+        if (!IsMapped(begin, size)) {
+            continue;
+        }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        buffer_cache.RecordDmaCleanEpochCpuPublication();
+#endif
+        pipeline_cache.InvalidateShaderIdentityRange(begin, size);
+        if (texture_cache_lock_held) {
+            texture_cache.InvalidateMemoryLocked(begin, size);
+        } else {
+            texture_cache.InvalidateMemory(begin, size);
+        }
+        liverpool->NotifyMemoryPublicationForExecutor(begin, size);
+    }
+}
+
+bool Rasterizer::IsGpuThread() const noexcept {
+    return liverpool != nullptr && liverpool->IsGpuThread();
+}
+
 bool Rasterizer::InvalidateMemoryFromGuestThread(VAddr addr, u64 size) {
+    return InvalidateMemoryFromGuestThread(addr, size, nullptr, nullptr, 0);
+}
+
+bool Rasterizer::InvalidateMemoryBeforeGuestWriteFromGuestThread(VAddr addr,
+                                                                  u64 size) {
+    return InvalidateMemoryBeforeGuestWriteFromGuestThread(
+        addr, size, nullptr, nullptr, 0);
+}
+
+bool Rasterizer::FailPendingGuestInvalidationsIfTerminalLocked() noexcept {
+    if (liverpool != nullptr && !liverpool->IsRendererTerminal()) {
+        return false;
+    }
+
+    for (GuestInvalidationRequest* request : pending_guest_invalidations) {
+        request->result = false;
+        request->retry = false;
+        request->complete = true;
+    }
+    pending_guest_invalidations.clear();
+    guest_invalidation_drain_queued = false;
+    guest_invalidation_handoff_pending = false;
+    guest_invalidation_completion_cv.notify_all();
+    return true;
+}
+
+bool Rasterizer::InvalidateMemoryFromGuestThread(
+    VAddr addr, u64 size, GuestInvalidationValidator validator,
+    void* validator_context, u64 validation_token) {
+    return InvalidateMemoryFromGuestThreadImpl(
+        addr, size, validator, validator_context, validation_token, false);
+}
+
+bool Rasterizer::InvalidateMemoryBeforeGuestWriteFromGuestThread(
+    VAddr addr, u64 size, GuestInvalidationValidator validator,
+    void* validator_context, u64 validation_token) {
+    return InvalidateMemoryFromGuestThreadImpl(
+        addr, size, validator, validator_context, validation_token, true);
+}
+
+bool Rasterizer::InvalidateMemoryFromGuestThreadImpl(
+    VAddr addr, u64 size, GuestInvalidationValidator validator,
+    void* validator_context, u64 validation_token,
+    bool publish_gpu_images) {
+    if (liverpool == nullptr || liverpool->IsRendererTerminal()) {
+        return false;
+    }
+
+    // Invalidation may itself touch a protected guest alias while the drain is
+    // running on GpuComm. Joining the active batch deadlocks the only drainer,
+    // while recursively entering Vulkan from the signal handler can reacquire
+    // the cache lock that the interrupted operation already owns. Publish the
+    // range in TLS and consume it immediately after the interrupted invalidation
+    // returns instead.
+    if (executor_draining_guest_invalidations) {
+        ASSERT_MSG(validator == nullptr,
+                   "Validated guest invalidation cannot nest in its drainer");
+        if (validator != nullptr) {
+            return false;
+        }
+        DeferNestedGuestInvalidation(addr, size);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        executor_guest_invalidation_nested.fetch_add(1, std::memory_order_relaxed);
+#endif
+        return true;
+    }
+    if (validator != nullptr &&
+        !validator(validator_context, addr, size, validation_token)) {
+        return false;
+    }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    const bool executor_guest_invalidation_profile_enabled =
+        ExecutorGuestInvalidationProfileEnabled();
+    const bool executor_guest_invalidation_overlap_enabled =
+        VideoCore::InvalidationOverlapTrace::Enabled();
+    const bool executor_guest_invalidation_timing_enabled =
+        executor_guest_invalidation_profile_enabled ||
+        executor_guest_invalidation_overlap_enabled;
+    const auto wait_begin =
+        executor_guest_invalidation_timing_enabled
+                                ? std::chrono::steady_clock::now()
+                                : std::chrono::steady_clock::time_point{};
+    const auto overlap_trace_v2 =
+        executor_guest_invalidation_overlap_enabled
+            ? VideoCore::InvalidationOverlapTrace::BeginRequestV2(
+                  wait_begin, ExecutorVkGpuTimelineCurrentFrameEpoch())
+            : VideoCore::InvalidationOverlapTrace::RequestTokenV2{};
+#endif
     GuestInvalidationRequest request{
         .addr = addr,
         .size = size,
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        .overlap_trace_v2 = overlap_trace_v2,
+#endif
+        .publish_gpu_images = publish_gpu_images,
+        .validator = validator,
+        .validator_context = validator_context,
+        .validation_token = validation_token,
     };
-    bool queue_drain = false;
-    {
-        std::scoped_lock lock{guest_invalidation_mutex};
-        pending_guest_invalidations.push_back(&request);
-        if (!guest_invalidation_drain_queued) {
-            guest_invalidation_drain_queued = true;
-            queue_drain = true;
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    if (executor_guest_invalidation_profile_enabled) {
+        ExecutorRuntimeProofCounterAdd(
+            executor_guest_invalidation_requests, 1,
+            LSX4_FUNNEL_RUNTIME_PROOF_GUEST_INVALIDATION_REQUESTS);
+    }
+#endif
+    const bool gpu_thread_fault = IsGpuThread();
+    for (;;) {
+        request.complete = false;
+        request.retry = false;
+        request.result = false;
+        bool queue_drain = false;
+        u32 watchdog_rescues = 0;
+        {
+            std::scoped_lock lock{guest_invalidation_mutex};
+            pending_guest_invalidations.push_back(&request);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+            if (executor_guest_invalidation_profile_enabled) {
+                UpdateAtomicMaximum(executor_guest_invalidation_queue_max,
+                                    pending_guest_invalidations.size());
+            }
+#endif
+            if (!guest_invalidation_drain_queued) {
+                guest_invalidation_drain_queued = true;
+                queue_drain = true;
+            }
+        }
+        if (gpu_thread_fault) {
+            // A host access made by GpuComm can fault while a drain callback
+            // queued by another worker is still waiting in GpuComm's own FIFO.
+            // Waiting on this stack request would self-join the sole consumer
+            // forever.  Drain the immutable snapshot inline; the older queued
+            // callback will subsequently observe an empty queue.
+            DrainGuestInvalidations();
+        } else if (queue_drain) {
+            liverpool->SendCommand<false>([this] { DrainGuestInvalidations(); });
+        }
+        std::unique_lock lock{guest_invalidation_mutex};
+        const auto queue_guest_invalidation_handoff = [&] {
+            if (!guest_invalidation_handoff_pending) {
+                return false;
+            }
+            // The flag and retained pending queue are protected by the same
+            // mutex. Exactly one non-Gpu waiter consumes the baton and queues
+            // the next immutable snapshot through Liverpool's normal FIFO.
+            guest_invalidation_handoff_pending = false;
+            lock.unlock();
+            liverpool->SendCommand<false>(
+                [this] { DrainGuestInvalidations(); });
+            lock.lock();
+            return true;
+        };
+        if (gpu_thread_fault) {
+            // DrainGuestInvalidations() is synchronous on GpuComm. Never enter
+            // a futex wait from the sole consumer, even if this invariant is
+            // accidentally broken by a later queueing change.
+            ASSERT_MSG(request.complete,
+                       "GpuComm guest invalidation did not complete inline");
+        } else {
+            if (request.validator == nullptr) {
+                while (!request.complete) {
+                    guest_invalidation_completion_cv.wait_for(
+                        lock, ExecutorGuestInvalidationDrainWatchdogPeriod,
+                        [this, &request] {
+                            return request.complete ||
+                                   guest_invalidation_handoff_pending;
+                        });
+                    if (FailPendingGuestInvalidationsIfTerminalLocked()) {
+                        continue;
+                    }
+                    if (queue_guest_invalidation_handoff()) {
+                        continue;
+                    }
+                    if (request.complete) {
+                        continue;
+                    }
+
+                    // The request must still be in the shared pending queue.
+                    // Once DrainGuestInvalidations swaps it into an active
+                    // batch, another callback could complete and destroy this
+                    // stack object before a duplicate callback dereferences it.
+                    // Only the front waiter rescues a lost drain so a stalled
+                    // queue produces one callback rather than one per waiter.
+                    const bool rescue_drain =
+                        watchdog_rescues <
+                            ExecutorGuestInvalidationMaxWatchdogRescues &&
+                        !pending_guest_invalidations.empty() &&
+                        pending_guest_invalidations.front() == &request;
+                    if (!rescue_drain) {
+                        continue;
+                    }
+                    ++watchdog_rescues;
+                    lock.unlock();
+                    liverpool->SendCommand<false>(
+                        [this] { DrainGuestInvalidations(); });
+                    lock.lock();
+                }
+            } else {
+                auto rescue_deadline =
+                    std::chrono::steady_clock::now() +
+                    ExecutorGuestInvalidationDrainWatchdogPeriod;
+                while (!request.complete) {
+                    guest_invalidation_completion_cv.wait_for(
+                        lock, std::chrono::microseconds{50});
+                    if (FailPendingGuestInvalidationsIfTerminalLocked()) {
+                        continue;
+                    }
+                    // Queue the retained generation before a stale validated
+                    // waiter is allowed to remove itself from pending. The
+                    // already queued callback then drains the remaining peers
+                    // or takes the idempotent empty path.
+                    if (queue_guest_invalidation_handoff()) {
+                        continue;
+                    }
+                    if (request.complete) {
+                        continue;
+                    }
+                    lock.unlock();
+                    const bool current = request.validator(
+                        request.validator_context, request.addr, request.size,
+                        request.validation_token);
+                    lock.lock();
+                    // The drain can publish a handoff while validation runs
+                    // without the mutex. Relay it before a stale validator can
+                    // erase the last retained request and leave the latch with
+                    // no producer responsible for the follow-up callback.
+                    if (FailPendingGuestInvalidationsIfTerminalLocked()) {
+                        continue;
+                    }
+                    if (queue_guest_invalidation_handoff()) {
+                        continue;
+                    }
+                    if (request.complete) {
+                        continue;
+                    }
+                    if (!current) {
+                        const auto it = std::ranges::find(
+                            pending_guest_invalidations, &request);
+                        if (it != pending_guest_invalidations.end()) {
+                            pending_guest_invalidations.erase(it);
+                            request.result = false;
+                            request.complete = true;
+                        }
+                    }
+                    if (request.complete) {
+                        continue;
+                    }
+
+                    const auto now = std::chrono::steady_clock::now();
+                    const bool rescue_drain =
+                        now >= rescue_deadline &&
+                        watchdog_rescues <
+                            ExecutorGuestInvalidationMaxWatchdogRescues &&
+                        !pending_guest_invalidations.empty() &&
+                        pending_guest_invalidations.front() == &request;
+                    if (!rescue_drain) {
+                        continue;
+                    }
+                    rescue_deadline =
+                        now + ExecutorGuestInvalidationDrainWatchdogPeriod;
+                    ++watchdog_rescues;
+                    lock.unlock();
+                    liverpool->SendCommand<false>(
+                        [this] { DrainGuestInvalidations(); });
+                    lock.lock();
+                }
+            }
+        }
+        if (!request.retry) {
+            break;
+        }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        if (executor_guest_invalidation_profile_enabled) {
+            executor_guest_invalidation_retries.fetch_add(1, std::memory_order_relaxed);
+        }
+#endif
+    }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    if (executor_guest_invalidation_timing_enabled) {
+        const auto wait_end = std::chrono::steady_clock::now();
+        const u64 wait_ns = static_cast<u64>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                wait_end - wait_begin)
+                .count());
+        if (overlap_trace_v2) {
+            VideoCore::InvalidationOverlapTrace::EndRequestV2(
+                overlap_trace_v2, wait_end, addr, size, request.result);
+        } else if (executor_guest_invalidation_overlap_enabled) {
+            VideoCore::InvalidationOverlapTrace::RecordWaitSpan(
+                wait_begin, wait_end, addr, size, request.result);
+        }
+        if (executor_guest_invalidation_profile_enabled) {
+            ExecutorRuntimeProofCounterAdd(
+                executor_guest_invalidation_wait_ns, wait_ns,
+                LSX4_FUNNEL_RUNTIME_PROOF_GUEST_INVALIDATION_WAIT_NS);
+            UpdateAtomicMaximum(executor_guest_invalidation_wait_max_ns, wait_ns);
+            const u64 completions =
+                ExecutorRuntimeProofCounterAdd(
+                    executor_guest_invalidation_completions, 1,
+                    LSX4_FUNNEL_RUNTIME_PROOF_GUEST_INVALIDATION_COMPLETIONS) +
+                1;
+            if ((completions & 4095u) == 0 && !VideoCore::IsExecutorLiveQuiet()) {
+                __android_log_print(
+                    ANDROID_LOG_INFO, "LSX4Native",
+                    "[EXECUTOR_GUEST_INVALIDATION] completed=%llu requests=%llu batches=%llu "
+                    "retries=%llu nested=%llu rounds=%llu catchup=%llu queueMax=%llu "
+                    "waitTotalMs=%.3f waitMaxMs=%.3f",
+                    static_cast<unsigned long long>(completions),
+                    static_cast<unsigned long long>(executor_guest_invalidation_requests.load(
+                        std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(executor_guest_invalidation_batches.load(
+                        std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(executor_guest_invalidation_retries.load(
+                        std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(executor_guest_invalidation_nested.load(
+                        std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(
+                        executor_guest_invalidation_drain_rounds.load(
+                            std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(
+                        executor_guest_invalidation_catchup_requests.load(
+                            std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(executor_guest_invalidation_queue_max.load(
+                        std::memory_order_relaxed)),
+                    static_cast<double>(executor_guest_invalidation_wait_ns.load(
+                        std::memory_order_relaxed)) /
+                        1.0e6,
+                    static_cast<double>(executor_guest_invalidation_wait_max_ns.load(
+                        std::memory_order_relaxed)) /
+                        1.0e6);
+            }
         }
     }
-    if (queue_drain) {
-        liverpool->SendCommand<false>([this] { DrainGuestInvalidations(); });
-    }
-    std::unique_lock lock{guest_invalidation_mutex};
-    request.completion_cv.wait(lock, [&request] { return request.complete; });
+#endif
     return request.result;
 }
 
+bool Rasterizer::InvalidateMemoryBatchOnGpuThread(
+    const std::span<const std::pair<VAddr, u64>> ranges,
+    const bool publish_gpu_images) {
+    if (ranges.empty()) {
+        return true;
+    }
+    bool result = true;
+    const bool previous_draining = executor_draining_guest_invalidations;
+    executor_draining_guest_invalidations = true;
+    SCOPE_EXIT {
+        executor_draining_guest_invalidations = previous_draining;
+    };
+    for (const auto& [address, size] : ranges) {
+        result = (publish_gpu_images
+                      ? InvalidateMemoryBeforeGuestWrite(address, size)
+                      : InvalidateMemory(address, size)) &&
+                 result;
+        result = DrainNestedGuestInvalidations(
+            [this](const VAddr nested_address, const u64 nested_size) {
+                return InvalidateMemory(nested_address, nested_size);
+            },
+            result);
+    }
+    return result;
+}
+
+bool Rasterizer::InvalidateMemoryBatchFromGuestThread(
+    const std::span<const std::pair<VAddr, u64>> ranges) {
+    if (ranges.empty()) {
+        return true;
+    }
+    bool result = true;
+    if (IsGpuThread()) {
+        result = InvalidateMemoryBatchOnGpuThread(ranges);
+    } else {
+        liverpool->SendCommand<true>([this, ranges, &result] {
+            result = InvalidateMemoryBatchOnGpuThread(ranges);
+        });
+    }
+    return result;
+}
+
+bool Rasterizer::InvalidateMemoryBatchBeforeGuestWriteFromGuestThread(
+    const std::span<const std::pair<VAddr, u64>> ranges) {
+    if (ranges.empty()) {
+        return true;
+    }
+    bool result = true;
+    if (IsGpuThread()) {
+        result = InvalidateMemoryBatchOnGpuThread(ranges, true);
+    } else {
+        liverpool->SendCommand<true>([this, ranges, &result] {
+            result = InvalidateMemoryBatchOnGpuThread(ranges, true);
+        });
+    }
+    return result;
+}
+
+void Rasterizer::EnqueueMemoryInvalidationBatchFromGuestThread(
+    const std::span<const std::pair<VAddr, u64>> ranges) {
+    if (ranges.empty()) {
+        return;
+    }
+    if (IsGpuThread()) {
+        (void)InvalidateMemoryBatchOnGpuThread(ranges);
+        return;
+    }
+    std::vector<std::pair<VAddr, u64>> owned_ranges{ranges.begin(), ranges.end()};
+    liverpool->SendCommand<false>(
+        [this, ranges = std::move(owned_ranges)]() mutable {
+            (void)InvalidateMemoryBatchOnGpuThread(ranges);
+        });
+}
+
 void Rasterizer::DrainGuestInvalidations() {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    if (VideoCore::InvalidationOverlapTrace::Enabled()) [[unlikely]] {
+        const auto begin = std::chrono::steady_clock::now();
+        DrainGuestInvalidationsImpl();
+        const auto end = std::chrono::steady_clock::now();
+        VideoCore::InvalidationOverlapTrace::RecordDrainSpanEnabled(begin,
+                                                                    end);
+        return;
+    }
+#endif
+    DrainGuestInvalidationsImpl();
+}
+
+void Rasterizer::DrainGuestInvalidationsImpl() {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    const bool executor_guest_invalidation_profile_enabled =
+        ExecutorGuestInvalidationProfileEnabled();
+#endif
+    const bool previous_draining = executor_draining_guest_invalidations;
+    executor_draining_guest_invalidations = true;
+    SCOPE_EXIT {
+        executor_draining_guest_invalidations = previous_draining;
+    };
     struct MergedRange {
         VAddr begin;
         VAddr end;
         size_t first_request;
         size_t request_count;
+        bool publish_gpu_images;
     };
 
-    for (;;) {
-        std::vector<GuestInvalidationRequest*> batch;
-        {
-            std::scoped_lock lock{guest_invalidation_mutex};
-            batch.swap(pending_guest_invalidations);
-            if (batch.empty()) {
-                guest_invalidation_drain_queued = false;
-                return;
+    using RequestBatch =
+        boost::container::small_vector<GuestInvalidationRequest*, 16>;
+    RequestBatch batch;
+    {
+        std::scoped_lock lock{guest_invalidation_mutex};
+        if (FailPendingGuestInvalidationsIfTerminalLocked()) {
+            return;
+        }
+        batch.swap(pending_guest_invalidations);
+        // A queued callback (including a watchdog duplicate) now owns every
+        // request in this snapshot, so an older unconsumed baton is obsolete.
+        guest_invalidation_handoff_pending = false;
+        if (batch.empty()) {
+            guest_invalidation_drain_queued = false;
+            return;
+        }
+    }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    if (executor_guest_invalidation_profile_enabled) {
+        executor_guest_invalidation_batches.fetch_add(1, std::memory_order_relaxed);
+    }
+#endif
+
+    const auto process_batch = [&](const RequestBatch& current_batch) {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        VideoCore::InvalidationOverlapTrace::DrainTokenV2 overlap_batch_v2{};
+        if (VideoCore::InvalidationOverlapTrace::V2MayHaveOutstandingSpans()) [[unlikely]] {
+            const VideoCore::InvalidationOverlapTrace::RequestTokenV2*
+                first_captured_request = nullptr;
+            u64 untracked_request_count = 0;
+            for (const GuestInvalidationRequest* request : current_batch) {
+                if (request->overlap_trace_v2) {
+                    if (first_captured_request == nullptr) {
+                        first_captured_request = &request->overlap_trace_v2;
+                    }
+                } else {
+                    ++untracked_request_count;
+                }
+            }
+            const auto drain_begin = std::chrono::steady_clock::now();
+            overlap_batch_v2 =
+                VideoCore::InvalidationOverlapTrace::BeginDrainBatchV2(
+                    drain_begin, ExecutorVkGpuTimelineCurrentFrameEpoch(),
+                    first_captured_request, untracked_request_count,
+                    current_batch.size());
+            if (overlap_batch_v2) {
+                for (const GuestInvalidationRequest* request : current_batch) {
+                    if (request->overlap_trace_v2) {
+                        VideoCore::InvalidationOverlapTrace::
+                            RecordRequestBatchMappingV2(
+                                request->overlap_trace_v2, overlap_batch_v2,
+                                drain_begin);
+                    }
+                }
             }
         }
+        SCOPE_EXIT {
+            if (overlap_batch_v2) {
+                VideoCore::InvalidationOverlapTrace::EndDrainBatchV2(
+                    overlap_batch_v2, std::chrono::steady_clock::now(),
+                    ExecutorVkGpuTimelineCurrentFrameEpoch());
+            }
+        };
+#endif
+        if (liverpool == nullptr || liverpool->IsRendererTerminal()) {
+            for (GuestInvalidationRequest* request : current_batch) {
+                request->result = false;
+                request->retry = false;
+            }
+            return;
+        }
+        if (current_batch.size() == 1) {
+            GuestInvalidationRequest* const request = current_batch.front();
+            const bool current =
+                request->validator == nullptr ||
+                request->validator(request->validator_context, request->addr,
+                                   request->size,
+                                   request->validation_token);
+            bool result = current &&
+                          (request->publish_gpu_images
+                               ? InvalidateMemoryBeforeGuestWrite(
+                                     request->addr, request->size)
+                               : InvalidateMemory(request->addr,
+                                                  request->size));
+            if (current) {
+                result = DrainNestedGuestInvalidations(
+                    [this](const VAddr nested_address,
+                           const u64 nested_size) {
+                        return InvalidateMemory(nested_address, nested_size);
+                    },
+                    result);
+            }
+            request->result = result;
+            return;
+        }
 
-        std::ranges::sort(batch, {}, [](const GuestInvalidationRequest* request) {
-            return request->addr;
-        });
-        std::vector<MergedRange> ranges;
-        ranges.reserve(batch.size());
-        for (size_t i = 0; i < batch.size();) {
+        RequestBatch ordinary_batch;
+        ordinary_batch.reserve(current_batch.size());
+        for (GuestInvalidationRequest* request : current_batch) {
+            if (request->validator == nullptr) {
+                ordinary_batch.push_back(request);
+                continue;
+            }
+            const bool current = request->validator(
+                request->validator_context, request->addr, request->size,
+                request->validation_token);
+            bool result = current &&
+                          (request->publish_gpu_images
+                               ? InvalidateMemoryBeforeGuestWrite(
+                                     request->addr, request->size)
+                               : InvalidateMemory(request->addr,
+                                                  request->size));
+            if (current) {
+                result = DrainNestedGuestInvalidations(
+                    [this](const VAddr nested_address,
+                           const u64 nested_size) {
+                        return InvalidateMemory(nested_address, nested_size);
+                    },
+                    result);
+            }
+            request->result = result;
+        }
+
+        std::ranges::sort(
+            ordinary_batch, {},
+            [](const GuestInvalidationRequest* request) {
+                return request->addr;
+            });
+        boost::container::small_vector<MergedRange, 16> ranges;
+        ranges.reserve(ordinary_batch.size());
+        for (size_t i = 0; i < ordinary_batch.size();) {
             const size_t first = i;
-            const VAddr begin = batch[i]->addr;
-            VAddr end =
-                batch[i]->size > std::numeric_limits<VAddr>::max() - begin
-                    ? std::numeric_limits<VAddr>::max()
-                    : begin + batch[i]->size;
+            const VAddr begin = ordinary_batch[i]->addr;
+            const bool publish_gpu_images =
+                ordinary_batch[i]->publish_gpu_images;
+            VAddr end = ordinary_batch[i]->size >
+                                std::numeric_limits<VAddr>::max() - begin
+                            ? std::numeric_limits<VAddr>::max()
+                            : begin + ordinary_batch[i]->size;
             ++i;
-            while (i < batch.size() && batch[i]->addr <= end) {
+            while (i < ordinary_batch.size() &&
+                   ordinary_batch[i]->addr <= end &&
+                   ordinary_batch[i]->publish_gpu_images ==
+                       publish_gpu_images) {
                 const VAddr next_end =
-                    batch[i]->size > std::numeric_limits<VAddr>::max() - batch[i]->addr
+                    ordinary_batch[i]->size >
+                            std::numeric_limits<VAddr>::max() -
+                                ordinary_batch[i]->addr
                         ? std::numeric_limits<VAddr>::max()
-                        : batch[i]->addr + batch[i]->size;
+                        : ordinary_batch[i]->addr + ordinary_batch[i]->size;
                 end = std::max(end, next_end);
                 ++i;
             }
@@ -5236,39 +8713,143 @@ void Rasterizer::DrainGuestInvalidations() {
                 .end = end,
                 .first_request = first,
                 .request_count = i - first,
+                .publish_gpu_images = publish_gpu_images,
             });
         }
 
         for (const MergedRange& range : ranges) {
-            const bool result = range.end > range.begin &&
-                                InvalidateMemory(range.begin, range.end - range.begin);
+            bool result =
+                range.end > range.begin &&
+                (range.publish_gpu_images
+                     ? InvalidateMemoryBeforeGuestWrite(
+                           range.begin, range.end - range.begin)
+                     : InvalidateMemory(range.begin,
+                                        range.end - range.begin));
+            result = DrainNestedGuestInvalidations(
+                [this](const VAddr nested_address, const u64 nested_size) {
+                    return InvalidateMemory(nested_address, nested_size);
+                },
+                result);
             for (size_t i = 0; i < range.request_count; ++i) {
-                batch[range.first_request + i]->result = result;
+                ordinary_batch[range.first_request + i]->result = result;
             }
         }
+    };
 
+    static constexpr u32 MaxCatchupRounds = 8;
+    static constexpr size_t MaxRequestsPerDrain = 64;
+    static constexpr auto MaxCatchupTime = std::chrono::microseconds{250};
+    const bool bounded_catchup = ExecutorBoundedGuestInvalidationDrainEnabled();
+    const auto catchup_deadline =
+        std::chrono::steady_clock::now() + MaxCatchupTime;
+    RequestBatch completed_requests;
+    completed_requests.reserve(MaxRequestsPerDrain);
+    bool wake_multiple_requests = false;
+    u32 rounds = 0;
+    for (;;) {
+        ++rounds;
+        process_batch(batch);
+        completed_requests.insert(completed_requests.end(), batch.begin(),
+                                  batch.end());
+        batch.clear();
+
+        bool take_catchup = false;
         {
             std::scoped_lock lock{guest_invalidation_mutex};
-            for (GuestInvalidationRequest* request : batch) {
-                request->complete = true;
-                request->completion_cv.notify_one();
-            }
-            if (pending_guest_invalidations.empty()) {
-                guest_invalidation_drain_queued = false;
-                return;
+            const bool renderer_terminal =
+                liverpool == nullptr || liverpool->IsRendererTerminal();
+            take_catchup =
+                !renderer_terminal && bounded_catchup &&
+                rounds < MaxCatchupRounds &&
+                std::chrono::steady_clock::now() < catchup_deadline &&
+                completed_requests.size() < MaxRequestsPerDrain &&
+                !pending_guest_invalidations.empty() &&
+                pending_guest_invalidations.size() <=
+                    MaxRequestsPerDrain - completed_requests.size();
+            if (take_catchup) {
+                batch.swap(pending_guest_invalidations);
+            } else {
+                const bool handoff_late_arrivals =
+                    !renderer_terminal && !bounded_catchup &&
+                    !pending_guest_invalidations.empty();
+                const size_t wake_count =
+                    completed_requests.size() +
+                    pending_guest_invalidations.size();
+                for (GuestInvalidationRequest* request : completed_requests) {
+                    request->complete = true;
+                }
+                // Producers processed in early rounds remain asleep until the
+                // whole bounded drain is complete.  This prevents their writes
+                // from racing a later overlapping invalidation after a
+                // spurious condition-variable wake.
+                if (handoff_late_arrivals) {
+                    // The default synchronous path processes one immutable
+                    // snapshot per callback. Retain arrivals published during
+                    // that work and let one waiter queue their next FIFO
+                    // callback. They stay asleep and cannot write until their
+                    // actual invalidation completes; no catch-up work is added
+                    // to this callback.
+                    guest_invalidation_handoff_pending = true;
+                } else {
+                    // Preserve the opt-in bounded-drain experiment exactly: at
+                    // its limit late arrivals retry through the old path.
+                    // Terminal completion also remains fail-closed.
+                    for (GuestInvalidationRequest* request :
+                         pending_guest_invalidations) {
+                        request->result = false;
+                        request->retry = !renderer_terminal;
+                        request->complete = true;
+                    }
+                    pending_guest_invalidations.clear();
+                    guest_invalidation_drain_queued = false;
+                    guest_invalidation_handoff_pending = false;
+                }
+                // A singleton drain has exactly one producer sleeping on the
+                // shared condition variable. Wake it while the mutex still
+                // excludes a newly published waiter from stealing the signal.
+                // Batched completion remains a broadcast after unlock.
+                if (wake_count == 1) {
+                    guest_invalidation_completion_cv.notify_one();
+                } else {
+                    wake_multiple_requests = wake_count > 1;
+                }
             }
         }
+        if (!take_catchup) {
+            break;
+        }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        if (executor_guest_invalidation_profile_enabled) {
+            executor_guest_invalidation_catchup_requests.fetch_add(
+                batch.size(), std::memory_order_relaxed);
+        }
+#endif
+    }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    if (executor_guest_invalidation_profile_enabled) {
+        executor_guest_invalidation_drain_rounds.fetch_add(
+            rounds, std::memory_order_relaxed);
+    }
+#endif
+    if (wake_multiple_requests) {
+        guest_invalidation_completion_cv.notify_all();
     }
 }
 
-bool Rasterizer::ReadMemory(VAddr addr, u64 size) {
+bool Rasterizer::ReadMemory(VAddr addr, u64 size, VAddr completion_addr,
+                            u64 completion_size) {
     if (!IsMapped(addr, size)) {
         return false;
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorResolvePhysicalDrs("read_memory");
+    if (completion_size == 0) {
+        completion_addr = addr;
+        completion_size = size;
+    }
     const bool completion_sidecar_resolved =
-        liverpool->ResolvePendingCompletionReadForExecutor(addr, size);
+        liverpool->ResolvePendingCompletionReadForExecutor(
+            completion_addr, completion_size);
     if (completion_sidecar_resolved) {
         static std::atomic<u64> sidecar_resolved_reads{0};
         static std::atomic<u64> sidecar_readbacks_elided{0};
@@ -5299,10 +8880,27 @@ bool Rasterizer::ReadMemory(VAddr addr, u64 size) {
     return true;
 }
 
-bool Rasterizer::ReadMemoryFromGuestThread(VAddr addr, u64 size) {
+bool Rasterizer::ReadMemoryFromGuestThread(VAddr addr, u64 size,
+                                           VAddr completion_addr,
+                                           u64 completion_size) {
     bool read = false;
-    liverpool->SendCommand<true>(
-        [this, addr, size, &read] { read = ReadMemory(addr, size); });
+    bool claude_async = false;
+    const bool claude_guest = !liverpool->IsGpuThread();
+    liverpool->SendCommand<true>([this, addr, size, completion_addr,
+                                  completion_size, &read, &claude_async, claude_guest] {
+        VideoCore::claude_guest_readback_origin = claude_guest;
+        VideoCore::claude_guest_readback_async_issued = false;
+        read = ReadMemory(addr, size, completion_addr, completion_size);
+        claude_async = VideoCore::claude_guest_readback_async_issued;
+        VideoCore::claude_guest_readback_origin = false;
+        VideoCore::claude_guest_readback_async_issued = false;
+    });
+    if (claude_async) {
+        buffer_cache.ResolvePendingReadback(addr, size);
+        liverpool->SendCommand<true>([this, addr, size] {
+            pipeline_cache.InvalidateShaderIdentityReadbackRange(addr, size);
+        });
+    }
     return read;
 }
 
@@ -5326,8 +8924,28 @@ bool Rasterizer::ConsumeMemoryWaitWriteFault(VAddr addr) {
     if (!page_manager.ConsumeMemoryWaitWriteFault(addr)) {
         return false;
     }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    buffer_cache.RecordDmaCleanEpochCpuPublication();
+#endif
     liverpool->NotifyMemoryPublicationForExecutor(addr, 1);
     return true;
+}
+
+void Rasterizer::TrackJitPollWrite(VAddr addr, u64 size) {
+    page_manager.TrackJitPollWrite(addr, size);
+}
+
+void Rasterizer::UntrackJitPollWrite(VAddr addr, u64 size) {
+    page_manager.UntrackJitPollWrite(addr, size);
+}
+
+bool Rasterizer::ConsumeJitPollWriteFault(VAddr addr) {
+    return page_manager.ConsumeJitPollWriteFault(addr);
+}
+
+void Rasterizer::SetJitPollWritePublishCallback(
+    const VideoCore::JitPollWritePublishCallback callback) noexcept {
+    page_manager.SetJitPollWritePublishCallback(callback);
 }
 
 bool Rasterizer::IsMemoryGpuModified(VAddr addr, u64 size) {
@@ -5335,12 +8953,21 @@ bool Rasterizer::IsMemoryGpuModified(VAddr addr, u64 size) {
 }
 
 void Rasterizer::ProcessDownloadImages() {
-#ifdef __ANDROID__
-    ExecutorResolvePhysicalDrs("download_images");
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    const bool pending_transfers = scheduler.HasPendingBufferTransfers();
+    const bool pending_downloads = texture_cache.HasPendingDownloadImages();
+    const bool resolved_physical_drs = ExecutorResolvePhysicalDrs("download_images");
+    if (!pending_transfers && !pending_downloads && !resolved_physical_drs) {
+        return;
+    }
     ++executor_completion_work_serial;
 #endif
-    scheduler.FlushPendingBufferTransfers();
-    texture_cache.ProcessDownloadImages();
+    if (scheduler.HasPendingBufferTransfers()) {
+        scheduler.FlushPendingBufferTransfers();
+    }
+    if (texture_cache.HasPendingDownloadImages()) {
+        texture_cache.ProcessDownloadImages();
+    }
 }
 
 bool Rasterizer::IsMapped(VAddr addr, u64 size) {
@@ -5352,31 +8979,82 @@ bool Rasterizer::IsMapped(VAddr addr, u64 size) {
     }
     const auto range = decltype(mapped_ranges)::interval_type::right_open(addr, addr + size);
 
-    Common::RecursiveSharedLock lock{mapped_ranges_mutex};
+    std::shared_lock lock{mapped_ranges_mutex};
     return boost::icl::contains(mapped_ranges, range);
 }
 
-void Rasterizer::MapMemory(VAddr addr, u64 size) {
+void Rasterizer::MapMemory(VAddr addr, u64 size,
+                           Core::MemoryPermission host_permissions,
+                           bool guest_cpu_read, bool guest_cpu_write) {
     {
         std::scoped_lock lock{mapped_ranges_mutex};
         mapped_ranges += decltype(mapped_ranges)::interval_type::right_open(addr, addr + size);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        if (executor_dma_clean_epoch_diag.enabled.load(std::memory_order_acquire)) {
+            executor_dma_clean_epoch_diag.mapping_serial.fetch_add(
+                1, std::memory_order_release);
+        }
+#endif
     }
-    page_manager.OnGpuMap(addr, size);
+    page_manager.OnGpuMap(addr, size, host_permissions, guest_cpu_read,
+                          guest_cpu_write);
 }
 
 void Rasterizer::UnmapMemory(VAddr addr, u64 size) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorResolvePhysicalDrs("unmap_memory");
 #endif
+    // Retire overlapping deferred guest writes while the cache objects and
+    // mapping still exist. OnGpuUnmap performs the rare synchronous drain;
+    // doing it after cache teardown loses the last authoritative invalidation.
+    page_manager.OnGpuUnmap(addr, size);
     pipeline_cache.InvalidateShaderIdentityRange(addr, size);
     pipeline_cache.InvalidateSrtSnapshots();
     buffer_cache.InvalidateMemory(addr, size);
     texture_cache.UnmapMemory(addr, size);
-    page_manager.OnGpuUnmap(addr, size);
     {
         std::scoped_lock lock{mapped_ranges_mutex};
         mapped_ranges -= decltype(mapped_ranges)::interval_type::right_open(addr, addr + size);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        if (executor_dma_clean_epoch_diag.enabled.load(std::memory_order_acquire)) {
+            executor_dma_clean_epoch_diag.mapping_serial.fetch_add(
+                1, std::memory_order_release);
+        }
+#endif
     }
+}
+
+bool Rasterizer::UpdateGuestProtection(
+    VAddr addr, u64 size, Core::MemoryPermission host_permissions,
+    bool guest_cpu_read, bool guest_cpu_write) {
+    if (size == 0 || static_cast<u64>(addr) >
+                         std::numeric_limits<u64>::max() - size) {
+        return false;
+    }
+    const auto range = decltype(mapped_ranges)::interval_type::right_open(
+        addr, addr + size);
+    std::shared_lock lock{mapped_ranges_mutex};
+    if (!boost::icl::contains(mapped_ranges, range)) {
+        return false;
+    }
+    const bool changed = page_manager.OnGuestProtectionChanged(
+        addr, size, host_permissions, guest_cpu_read, guest_cpu_write);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    if (changed &&
+        executor_dma_clean_epoch_diag.enabled.load(std::memory_order_acquire)) {
+        executor_dma_clean_epoch_diag.mapping_serial.fetch_add(
+            1, std::memory_order_release);
+    }
+#endif
+    return changed;
+}
+
+bool Rasterizer::BeginGuestProtectionUpdate(const VAddr addr, const u64 size) {
+    return page_manager.BeginGuestProtectionChange(addr, size);
+}
+
+void Rasterizer::EndGuestProtectionUpdate(const bool active) noexcept {
+    page_manager.EndGuestProtectionChange(active);
 }
 
 void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool is_indexed) const {
@@ -5387,10 +9065,10 @@ void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool
     UpdateColorBlendingState(pipeline);
 
     auto& dynamic_state = scheduler.GetDynamicState();
-    // ExecutorBindGuestGraphicsPipeline invalidates this cache after each
-    // actual Qualcomm pipeline bind. When that bind was deduplicated, the
-    // pipeline and dynamic state are both still current and replaying every
-    // vkCmdSet* only creates redundant driver work.
+    // ExecutorBindGuestGraphicsPipeline invalidates this cache at the required
+    // Qualcomm replay boundary (every proprietary no-EDS3 bind, or each new
+    // Turnip command/rendering epoch). Outside that boundary the pipeline and
+    // dynamic state remain current and replaying every vkCmdSet* is redundant.
     const bool full_replay =
         !VideoCore::IsManagedVulkanStateDeduplication();
     if (full_replay) {
@@ -5403,7 +9081,7 @@ void Rasterizer::UpdateDynamicState(const GraphicsPipeline* pipeline, const bool
 void Rasterizer::UpdateFragmentShadingRate(const GraphicsPipeline* pipeline,
                                            const RenderState& state) const {
     vk::Extent2D rate{1, 1};
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     bool use_coarse_rate = false;
     const bool explicit_coarse =
         Config::managedCoarseFragmentShading();
@@ -5448,22 +9126,24 @@ void Rasterizer::UpdateFragmentShadingRate(const GraphicsPipeline* pipeline,
         }
     }
 
-    static thread_local u64 total_draws = 0;
-    static thread_local u64 coarse_draws = 0;
-    ++total_draws;
-    coarse_draws += use_coarse_rate;
-    if ((total_draws & 16383u) == 0) {
-        __android_log_print(
-            ANDROID_LOG_INFO, "LSX4Native",
-            "[EXECUTOR_ADAPTIVE_VRS] draws=%llu coarse=%llu coarsePct=%.1f rate=%ux%u",
-            static_cast<unsigned long long>(total_draws),
-            static_cast<unsigned long long>(coarse_draws),
-            static_cast<double>(coarse_draws) * 100.0 /
-                static_cast<double>(total_draws),
-            explicit_coarse ? instance.GetCoarseFragmentSize().width
-                            : instance.GetMobileFragmentSize().width,
-            explicit_coarse ? instance.GetCoarseFragmentSize().height
-                            : instance.GetMobileFragmentSize().height);
+    if (ExecutorAdaptiveVrsProfileEnabled()) {
+        static thread_local u64 total_draws = 0;
+        static thread_local u64 coarse_draws = 0;
+        ++total_draws;
+        coarse_draws += use_coarse_rate;
+        if ((total_draws & 16383u) == 0) {
+            __android_log_print(
+                ANDROID_LOG_INFO, "LSX4Native",
+                "[EXECUTOR_ADAPTIVE_VRS] draws=%llu coarse=%llu coarsePct=%.1f rate=%ux%u",
+                static_cast<unsigned long long>(total_draws),
+                static_cast<unsigned long long>(coarse_draws),
+                static_cast<double>(coarse_draws) * 100.0 /
+                    static_cast<double>(total_draws),
+                explicit_coarse ? instance.GetCoarseFragmentSize().width
+                                : instance.GetMobileFragmentSize().width,
+                explicit_coarse ? instance.GetCoarseFragmentSize().height
+                                : instance.GetMobileFragmentSize().height);
+        }
     }
 #endif
     VideoCore::RecordMobileGpuShadingDecision(rate.width > 1 || rate.height > 1);
@@ -5509,6 +9189,16 @@ void Rasterizer::UpdateViewportScissorState() const {
     }
 
     const auto& vp_ctl = regs.viewport_control;
+    float pixel_center_offset = 0.f;
+    if (instance.GetCapabilityProfile().emulate_integer_pixel_centers) {
+        // Conservatively retain the original route if any attachment uses MSAA,
+        // including inactive attachments. The offset is in guest pixels before DRS.
+        const bool single_sample = regs.depth_buffer.NumSamples() == 1 &&
+            std::all_of(std::begin(regs.color_buffers), std::end(regs.color_buffers),
+                        [](const auto& color) { return color.NumSamples() == 1; });
+        pixel_center_offset = GuestPixelCenterOffset(
+            true, regs.reg_array[0xA2F9], single_sample, regs.IsClipDisabled());
+    }
     for (u32 i = 0; i < AmdGpu::NUM_VIEWPORTS; i++) {
         const auto& vp = regs.viewports[i];
         const auto& vp_d = regs.viewport_depths[i];
@@ -5550,8 +9240,10 @@ void Rasterizer::UpdateViewportScissorState() const {
             viewport.width = xscale * 2.0f;
             viewport.height = yscale * 2.0f;
         }
+        viewport.x += pixel_center_offset;
+        viewport.y += pixel_center_offset;
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         if (executor_physical_drs_draw_active) {
             const float physical_scale =
                 static_cast<float>(executor_physical_drs_scale_percent) / 100.0f;
@@ -5578,7 +9270,7 @@ void Rasterizer::UpdateViewportScissorState() const {
             .offset = {vp_scsr.top_left_x, vp_scsr.top_left_y},
             .extent = {vp_scsr.GetWidth(), vp_scsr.GetHeight()},
         };
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         if (executor_physical_drs_draw_active) {
             const double physical_scale =
                 static_cast<double>(executor_physical_drs_scale_percent) / 100.0;
@@ -5726,7 +9418,7 @@ void Rasterizer::UpdatePrimitiveState(const bool is_indexed) const {
     const auto front_face = LiverpoolToVK::FrontFace(regs.polygon_control.front_face);
 
     dynamic_state.SetPrimitiveRestartEnabled(prim_restart);
-#ifndef __ANDROID__
+#if !defined(__ANDROID__) && !defined(LSX4_APPLE_RUNTIME)
     dynamic_state.SetRasterizerDiscardEnabled(regs.clipper_control.dx_rasterization_kill);
 #endif
     dynamic_state.SetCullMode(cull_mode);
@@ -5792,4 +9484,159 @@ void Rasterizer::ScopedMarkerInsertColor(const std::string_view& str, const u32 
              (f32)(color & 0xff) / 255.0f, (f32)((color >> 24) & 0xff) / 255.0f})});
 }
 
+std::int32_t ExecutorQueryRuntimeProofCounters(
+    Lsx4FunnelRuntimeProofCountersV1* const output) noexcept {
+    constexpr u64 QueryRequestedMask =
+        LSX4_FUNNEL_RUNTIME_PROOF_GUEST_INVALIDATION_REQUESTS |
+        LSX4_FUNNEL_RUNTIME_PROOF_GUEST_INVALIDATION_COMPLETIONS |
+        LSX4_FUNNEL_RUNTIME_PROOF_GUEST_INVALIDATION_WAIT_NS |
+        LSX4_FUNNEL_RUNTIME_PROOF_OWNED_GENERATED_WRITE_FAULTS |
+        LSX4_FUNNEL_RUNTIME_PROOF_FASTMEM_MISSES;
+    constexpr u64 QuerySupportedMask =
+        LSX4_FUNNEL_RUNTIME_PROOF_GUEST_INVALIDATION_REQUESTS |
+        LSX4_FUNNEL_RUNTIME_PROOF_GUEST_INVALIDATION_COMPLETIONS |
+        LSX4_FUNNEL_RUNTIME_PROOF_GUEST_INVALIDATION_WAIT_NS |
+        LSX4_FUNNEL_RUNTIME_PROOF_OWNED_GENERATED_WRITE_FAULTS;
+    constexpr u64 QueryAttemptMask =
+        LSX4_FUNNEL_RUNTIME_PROOF_GUEST_INVALIDATION_REQUESTS |
+        LSX4_FUNNEL_RUNTIME_PROOF_OWNED_GENERATED_WRITE_FAULTS;
+    constexpr std::size_t RequiredPrefix =
+        offsetof(Lsx4FunnelRuntimeProofCountersV1,
+                 guest_invalidation_requests);
+    if (output == nullptr || output->struct_size < RequiredPrefix ||
+        output->abi_version != LSX4_FUNNEL_RUNTIME_PROOF_COUNTERS_ABI_V1) {
+        return LSX4_FUNNEL_RUNTIME_PROOF_STATUS_INVALID_ARGUMENT;
+    }
+
+    const std::uint32_t writable = static_cast<std::uint32_t>(
+        std::min<std::size_t>(output->struct_size,
+                              sizeof(Lsx4FunnelRuntimeProofCountersV1)));
+    Lsx4FunnelRuntimeProofCountersV1 snapshot{};
+    snapshot.struct_size = writable;
+    snapshot.abi_version = LSX4_FUNNEL_RUNTIME_PROOF_COUNTERS_ABI_V1;
+    snapshot.status = LSX4_FUNNEL_RUNTIME_PROOF_STATUS_OK;
+    snapshot.requested_mask = QueryRequestedMask;
+
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    const bool marker_enabled = ExecutorGuestInvalidationProfileEnabled();
+    snapshot.mode = marker_enabled
+                        ? LSX4_FUNNEL_RUNTIME_PROOF_COUNTERS_DYNAMIC_DIAGNOSTIC
+                        : LSX4_FUNNEL_RUNTIME_PROOF_COUNTERS_DISABLED;
+    if (!marker_enabled) {
+        snapshot.unavailable_mask = QueryRequestedMask;
+        std::memcpy(output, &snapshot, writable);
+        return snapshot.status;
+    }
+
+    snapshot.capture_flags =
+        LSX4_FUNNEL_RUNTIME_PROOF_CAPTURE_RELAXED_MULTI_FIELD |
+        LSX4_FUNNEL_RUNTIME_PROOF_CAPTURE_WAIT_CLOCKS;
+    const bool generated_write_fault_telemetry_enabled =
+        !VideoCore::IsExecutorLiveQuiet();
+    if (generated_write_fault_telemetry_enabled) {
+        snapshot.capture_flags |=
+            LSX4_FUNNEL_RUNTIME_PROOF_CAPTURE_WRITE_FAULT_COUNTER;
+    }
+    if (!executor_runtime_proof_initialized.load(std::memory_order_acquire)) {
+        snapshot.status = LSX4_FUNNEL_RUNTIME_PROOF_STATUS_INVALID_STATE;
+        snapshot.unavailable_mask = QueryRequestedMask;
+        std::memcpy(output, &snapshot, writable);
+        return snapshot.status;
+    }
+
+    const u64 epoch_before =
+        executor_runtime_proof_epoch.load(std::memory_order_acquire);
+    snapshot.guest_invalidation_requests =
+        executor_guest_invalidation_requests.load(std::memory_order_relaxed);
+    snapshot.guest_invalidation_completions =
+        executor_guest_invalidation_completions.load(std::memory_order_relaxed);
+    snapshot.guest_invalidation_wait_ns =
+        executor_guest_invalidation_wait_ns.load(std::memory_order_relaxed);
+    const auto page_fault_stats =
+        VideoCore::PageManager::GetOwnedPageFaultPcStats();
+    snapshot.owned_generated_code_write_faults =
+        page_fault_stats.generated_code_write;
+    const u64 overflow_invalid =
+        executor_runtime_proof_invalid_mask.load(std::memory_order_acquire) |
+        (generated_write_fault_telemetry_enabled &&
+                 page_fault_stats.generated_code_write_saturated
+             ? LSX4_FUNNEL_RUNTIME_PROOF_OWNED_GENERATED_WRITE_FAULTS
+             : 0);
+    const u64 source_unavailable =
+        generated_write_fault_telemetry_enabled
+            ? 0
+            : LSX4_FUNNEL_RUNTIME_PROOF_OWNED_GENERATED_WRITE_FAULTS;
+    const u64 sequence =
+        executor_runtime_proof_query_sequence.fetch_add(
+            1, std::memory_order_relaxed) +
+        1;
+    if (sequence == 0) {
+        executor_runtime_proof_sequence_saturated.store(
+            true, std::memory_order_release);
+    }
+    const bool sequence_saturated =
+        executor_runtime_proof_sequence_saturated.load(
+            std::memory_order_acquire);
+    const u64 epoch_after =
+        executor_runtime_proof_epoch.load(std::memory_order_acquire);
+    const bool initialized_after =
+        executor_runtime_proof_initialized.load(std::memory_order_acquire);
+
+    if (epoch_before == 0 || epoch_before != epoch_after ||
+        !initialized_after || sequence_saturated) {
+        snapshot.status = LSX4_FUNNEL_RUNTIME_PROOF_STATUS_INVALID_STATE;
+        snapshot.saturated = sequence_saturated;
+        snapshot.unavailable_mask = QueryRequestedMask;
+        snapshot.guest_invalidation_requests = 0;
+        snapshot.guest_invalidation_completions = 0;
+        snapshot.guest_invalidation_wait_ns = 0;
+        snapshot.owned_generated_code_write_faults = 0;
+        std::memcpy(output, &snapshot, writable);
+        return snapshot.status;
+    }
+
+    snapshot.epoch = epoch_before;
+    snapshot.sequence = sequence;
+    snapshot.valid_mask =
+        QuerySupportedMask & ~overflow_invalid & ~source_unavailable;
+    snapshot.unavailable_mask =
+        QueryRequestedMask & ~snapshot.valid_mask;
+    snapshot.exact_mask = snapshot.valid_mask;
+    snapshot.sampled_mask = 0;
+    snapshot.static_mask = 0;
+    snapshot.dynamic_mask = snapshot.valid_mask;
+    snapshot.perturbed_mask = snapshot.valid_mask;
+    snapshot.attempted_not_retired_mask =
+        QueryAttemptMask & snapshot.valid_mask;
+    snapshot.saturated = overflow_invalid != 0;
+    if ((snapshot.valid_mask &
+         LSX4_FUNNEL_RUNTIME_PROOF_GUEST_INVALIDATION_REQUESTS) == 0) {
+        snapshot.guest_invalidation_requests = 0;
+    }
+    if ((snapshot.valid_mask &
+         LSX4_FUNNEL_RUNTIME_PROOF_GUEST_INVALIDATION_COMPLETIONS) == 0) {
+        snapshot.guest_invalidation_completions = 0;
+    }
+    if ((snapshot.valid_mask &
+         LSX4_FUNNEL_RUNTIME_PROOF_GUEST_INVALIDATION_WAIT_NS) == 0) {
+        snapshot.guest_invalidation_wait_ns = 0;
+    }
+    if ((snapshot.valid_mask &
+         LSX4_FUNNEL_RUNTIME_PROOF_OWNED_GENERATED_WRITE_FAULTS) == 0) {
+        snapshot.owned_generated_code_write_faults = 0;
+    }
+#else
+    snapshot.mode = LSX4_FUNNEL_RUNTIME_PROOF_COUNTERS_DISABLED;
+    snapshot.unavailable_mask = QueryRequestedMask;
+#endif
+
+    std::memcpy(output, &snapshot, writable);
+    return snapshot.status;
+}
+
+}
+
+extern "C" std::int32_t executor_funnel_runtime_proof_counters_query_v1(
+    Lsx4FunnelRuntimeProofCountersV1* const counters) noexcept {
+    return Vulkan::ExecutorQueryRuntimeProofCounters(counters);
 }

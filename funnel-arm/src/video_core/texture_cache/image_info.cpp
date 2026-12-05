@@ -164,7 +164,10 @@ void ImageInfo::UpdateSize() {
         u32 mip_d = std::max(size.depth >> mip, 1u);
         u32 thickness = 1;
 
-        if (props.is_pow2) {
+        const bool macro_mip = mip > 0 &&
+            (array_mode == AmdGpu::ArrayMode::Array2DTiledThin1 ||
+             array_mode == AmdGpu::ArrayMode::Array2DTiledThick);
+        if (props.is_pow2 || macro_mip) {
             mip_w = std::bit_ceil(mip_w);
             mip_h = std::bit_ceil(mip_h);
             mip_d = std::bit_ceil(mip_d);

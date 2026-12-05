@@ -38,6 +38,19 @@ constexpr u32 Ngs2WaveformAtrac9 = 0x00010000;
 constexpr std::array<u8, 16> Atrac9Guid{0xd2, 0x42, 0xe1, 0x47, 0xba, 0x36, 0x8d, 0x4d,
                                                 0x88, 0xfc, 0x61, 0x65, 0x4f, 0x8c, 0x83, 0x6c};
 
+void TraceAllocatorBoundary(const char* phase, const OrbisNgs2ContextBufferInfo& info,
+                            int callback_bridge, u64 callback_result, s32 result,
+                            const OrbisNgs2Handle* out_handle) {
+    LOG_INFO(Lib_Ngs2,
+             "[LSX4_NGS2_ALLOC_BOUNDARY] phase={} info={} host_buffer={} host_size={:#x} "
+             "user_data={:#x} reserved=[{:#x},{:#x},{:#x},{:#x},{:#x}] bridge={} "
+             "callback_result={:#x} result={} result_hex={:#x} out_handle={}",
+             phase, fmt::ptr(&info), fmt::ptr(info.hostBuffer), info.hostBufferSize, info.userData,
+             info.reserved[0], info.reserved[1], info.reserved[2], info.reserved[3],
+             info.reserved[4], callback_bridge, callback_result, result,
+             static_cast<u32>(result), fmt::ptr(out_handle));
+}
+
 template <typename T>
 bool ReadWaveValue(const u8* bytes, size_t size, size_t offset, T& value) {
     if (offset > size || sizeof(T) > size - offset) {
@@ -451,8 +464,11 @@ s32 PS4_SYSV_ABI sceNgs2SystemCreateWithAllocator(const OrbisNgs2SystemOption* o
             OrbisNgs2BufferFreeHandler hostFree = allocator->freeHandler;
             OrbisNgs2ContextBufferInfo bufferInfo{};
             result = SystemSetup(option, &bufferInfo, 0, 0);
+            TraceAllocatorBoundary("query_complete", bufferInfo, 0, 0, result, outHandle);
             if (result >= 0) {
                 bufferInfo.userData = allocator->userData;
+                TraceAllocatorBoundary("before_alloc_callback", bufferInfo, 0, 0, result,
+                                       outHandle);
                 u64 callback_result = 0;
                 const int callback_bridge = Libraries::RunGuestCallback4(
                     reinterpret_cast<void*>(hostAlloc),
@@ -465,11 +481,18 @@ s32 PS4_SYSV_ABI sceNgs2SystemCreateWithAllocator(const OrbisNgs2SystemOption* o
                 } else {
                     result = hostAlloc(&bufferInfo);
                 }
+                TraceAllocatorBoundary("after_alloc_callback", bufferInfo, callback_bridge,
+                                       callback_result, result, outHandle);
                 if (result >= 0) {
                     OrbisNgs2Handle* handleCopy = outHandle;
                     result = SystemSetup(option, &bufferInfo, hostFree, handleCopy);
+                    TraceAllocatorBoundary("second_setup_complete", bufferInfo, callback_bridge,
+                                           callback_result, result, handleCopy);
                     if (result >= 0) {
                         result = Runtime::CreateSystem(option, &bufferInfo, handleCopy);
+                        TraceAllocatorBoundary("create_system_complete", bufferInfo,
+                                               callback_bridge, callback_result, result,
+                                               handleCopy);
                     }
                     if (result < 0) {
                         if (hostFree) {

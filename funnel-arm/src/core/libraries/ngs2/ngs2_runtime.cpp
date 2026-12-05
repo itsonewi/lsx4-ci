@@ -185,9 +185,9 @@ enum class VoiceEvent : u32 {
     Play = 0,
     Stop = 1,
     StopImmediate = 2,
-    Resume = 3,
-    Kill = 4,
-    Pause = 5,
+    Kill = 3,
+    Pause = 4,
+    Resume = 5,
 };
 
 enum class VoiceKind : u8 {
@@ -1702,7 +1702,10 @@ private:
                     }
                     break;
                 case VoiceEvent::Resume:
-                    if (voice.play_requested || voice.kind == VoiceKind::Sampler) {
+                    // Resume belongs to the current playback lifetime. Stop/Kill
+                    // release that lifetime; sampler type alone must not revive
+                    // its old buffers or callbacks after the guest frees them.
+                    if (voice.play_requested) {
                         voice.play_requested = true;
                         voice.paused = false;
                         voice.state_flags = VoiceStateActive;

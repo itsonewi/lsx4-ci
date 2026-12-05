@@ -1,3 +1,7 @@
+#if defined(LSX4_APPLE_RUNTIME)
+#include "staged_work_map.h"
+#include "video_core/renderer_vulkan/vk_capability_profile.h"
+#endif
 // SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -13,6 +17,12 @@
 
 namespace VideoCore {
 
+#if defined(LSX4_APPLE_RUNTIME)
+namespace {
+using StagedFault = std::pair<VAddr, u64>;
+Lsx4::Portable::StagedWorkMap<FaultManager*, StagedFault> staged_faults;
+}
+#endif
 static constexpr size_t MaxPageFaults = 1024;
 static constexpr size_t PageFaultAreaSize = MaxPageFaults * sizeof(u64);
 
@@ -26,6 +36,10 @@ FaultManager::FaultManager(const Vulkan::Instance& instance, Vulkan::Scheduler& 
       fault_buffer{instance, scheduler, MemoryUsage::DeviceLocal, 0, AllFlags, fault_buffer_size},
       download_buffer{instance, scheduler, MemoryUsage::Download,
                       0,        AllFlags,  MaxPendingFaults * PageFaultAreaSize} {
+#if defined(LSX4_APPLE_RUNTIME)
+    staged_faults.Reset(this, Vulkan::ExactDirtyUploadRetirementWatermark(
+        instance.GetCapabilityProfile().memory_policy) != 0);
+#endif
     const auto device = instance.GetDevice();
     Vulkan::SetObjectName(device, fault_buffer.Handle(), "Fault Buffer");
 
@@ -44,7 +58,10 @@ FaultManager::FaultManager(const Vulkan::Instance& instance, Vulkan::Scheduler& 
         },
     }};
     const vk::DescriptorSetLayoutCreateInfo desc_layout_ci = {
-        .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
+        .flags = instance.MaxPushDescriptors() != 0
+                     ? vk::DescriptorSetLayoutCreateFlags{
+                           vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR}
+                     : vk::DescriptorSetLayoutCreateFlags{},
         .bindingCount = 2,
         .pBindings = bindings.data(),
     };
@@ -87,11 +104,41 @@ FaultManager::FaultManager(const Vulkan::Instance& instance, Vulkan::Scheduler& 
 }
 
 void FaultManager::ProcessFaultBuffer() {
+#if defined(LSX4_APPLE_RUNTIME)
+    const auto apply_completed_faults = [&] {
+        auto completed = staged_faults.Take(this);
+        if (completed.empty()) return;
+        fault_ranges.Clear();
+        for (const auto& [address, size] : completed) fault_ranges.Add(address, size);
+        u64 ranges = 0;
+        fault_ranges.ForEach([&](VAddr start, VAddr end) {
+            ASSERT_MSG((end - start) <= std::numeric_limits<u32>::max(),
+                       "Buffer size is too large");
+            buffer_cache.FindBuffer(start, static_cast<u32>(end - start));
+            ++ranges;
+        });
+        static std::atomic<u64> batches{};
+        const auto n = batches.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 8 || (n & (n-1)) == 0)
+            __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
+                "[APPLE_STAGED_FAULT_CACHE] batch=%llu pages=%llu ranges=%llu",
+                (unsigned long long)n, (unsigned long long)completed.size(),
+                (unsigned long long)ranges);
+    };
+    // Rasterizer's submission boundary is outside descriptor/buffer traversal
+    // and outside Scheduler::SubmitExecution's lock. Never mutate there from
+    // completion callbacks executed during an inner consuming upload.
+    apply_completed_faults();
+#endif
     if (u64 wait_tick = fault_areas[current_area]) {
         scheduler.Wait(wait_tick);
         scheduler.PopPendingOperations(true, true);
     }
 
+#if defined(LSX4_APPLE_RUNTIME)
+    // Waiting above can publish another completed fault batch.
+    apply_completed_faults();
+#endif
     const u32 offset = current_area * PageFaultAreaSize;
     u8* mapped = download_buffer.mapped_data.data() + offset;
     std::memset(mapped, 0, PageFaultAreaSize);
@@ -159,8 +206,9 @@ void FaultManager::ProcessFaultBuffer() {
     });
     cmdbuf.bindPipeline(vk::PipelineBindPoint::eCompute, *fault_process_pipeline);
     scheduler.MarkPipelineBind(vk::PipelineBindPoint::eCompute);
-    cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, *fault_process_pipeline_layout, 0,
-                                writes);
+    scheduler.BindHostDescriptors(cmdbuf, vk::PipelineBindPoint::eCompute,
+                                  *fault_process_pipeline_layout, *fault_process_desc_layout,
+                                  writes);
     scheduler.MarkDescriptorBind(vk::PipelineBindPoint::eCompute);
     const u32 num_threads = caching_num_pages / 32;
     const u32 num_workgroups = Common::DivCeil(num_threads, 64u);
@@ -173,6 +221,20 @@ void FaultManager::ProcessFaultBuffer() {
     });
 
     scheduler.DeferOperation([this, mapped, area = current_area] {
+#if defined(LSX4_APPLE_RUNTIME)
+        const u64* completed = std::bit_cast<const u64*>(mapped);
+        const u32 completed_count = std::min<u32>(completed[0], MaxPageFaults - 1);
+        std::vector<StagedFault> ranges;
+        ranges.reserve(completed_count);
+        for (u32 i = 1; i <= completed_count; ++i)
+            ranges.emplace_back(completed[i], caching_pagesize);
+        if (staged_faults.Publish(this, std::move(ranges))) {
+            // The CPU owns this completed download area; copying its records
+            // before release permits ring reuse without retaining mapped data.
+            fault_areas[area] = 0;
+            return;
+        }
+#endif
         fault_ranges.Clear();
         const u64* fault_buf = std::bit_cast<const u64*>(mapped);
         const u32 fault_count =

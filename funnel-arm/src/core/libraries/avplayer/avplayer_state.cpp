@@ -8,12 +8,7 @@
 
 #include <magic_enum/magic_enum.hpp>
 
-#ifdef __ANDROID__
-extern "C" int executor_lsx4_android_run_guest_callback4(
-    void* callback, std::uint64_t arg0, std::uint64_t arg1, std::uint64_t arg2,
-    std::uint64_t arg3, std::uint32_t arg_count, std::uint64_t* result_out,
-    const char* reason) __attribute__((weak));
-#endif
+#include "core/libraries/guest_callback.h"
 
 namespace Libraries::AvPlayer {
 
@@ -25,22 +20,18 @@ bool InvokeEventCallback(const AvPlayerEventCallback callback, void* object,
     if (callback == nullptr) {
         return true;
     }
-#ifdef __ANDROID__
-    if (executor_lsx4_android_run_guest_callback4 != nullptr) {
-        const int bridge = executor_lsx4_android_run_guest_callback4(
-            reinterpret_cast<void*>(callback), reinterpret_cast<u64>(object),
-            static_cast<u64>(event), static_cast<u64>(static_cast<u32>(source_id)),
-            reinterpret_cast<u64>(data), 4, nullptr, reason);
-        if (bridge > 0) {
-            return true;
-        }
-        if (bridge < 0) {
-            LOG_ERROR(Lib_AvPlayer, "Guest event callback failed: reason = {}, callback = {}, rc = {}",
-                      reason, reinterpret_cast<void*>(callback), bridge);
-            return false;
-        }
+    const int bridge = Libraries::RunGuestCallback4(
+        reinterpret_cast<void*>(callback), reinterpret_cast<u64>(object),
+        static_cast<u64>(event), static_cast<u64>(static_cast<u32>(source_id)),
+        reinterpret_cast<u64>(data), 4, nullptr, reason);
+    if (bridge > 0) {
+        return true;
     }
-#endif
+    if (bridge < 0) {
+        LOG_ERROR(Lib_AvPlayer, "Guest event callback failed: reason = {}, callback = {}, rc = {}",
+                  reason, reinterpret_cast<void*>(callback), bridge);
+        return false;
+    }
     callback(object, event, source_id, data);
     return true;
 }

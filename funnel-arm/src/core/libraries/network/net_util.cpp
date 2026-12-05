@@ -23,7 +23,11 @@ typedef int net_socket;
 #endif
 #if defined(__APPLE__)
 #include <net/if_dl.h>
+#include <TargetConditionals.h>
+#if !TARGET_OS_IPHONE
 #include <net/route.h>
+#endif
+
 #endif
 #if __linux__
 #include <fstream>
@@ -162,6 +166,8 @@ bool NetUtilInternal::RetrieveDefaultGateway() {
         }
     }
 
+    return false;
+#elif defined(__APPLE__) && TARGET_OS_IPHONE
     return false;
 #elif defined(__APPLE__)
     struct BSDRoutingMessage {

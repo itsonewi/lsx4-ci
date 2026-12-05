@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2025-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <fstream>
@@ -185,8 +186,16 @@ static ConfigEntry<string> fullscreenMode("Windowed");
 static ConfigEntry<string> presentMode("Mailbox");
 static ConfigEntry<bool> isHDRAllowed(false);
 static ConfigEntry<bool> fsrEnabled(false);
+static ConfigEntry<int> upscalerMode(static_cast<int>(UpscalerMode::Auto));
 static ConfigEntry<bool> rcasEnabled(true);
 static ConfigEntry<int> rcasAttenuation(250);
+static ConfigEntry<int> sharpBilinearStrength(1000);
+static ConfigEntry<int> bicubicKernel(0);
+static ConfigEntry<int> sgsr1EdgeSharpness(2000);
+static ConfigEntry<int> nisSharpness(500);
+static ConfigEntry<int> sgsr2TemporalStability(700);
+static ConfigEntry<bool> armAsrSharpening(true);
+static ConfigEntry<int> armAsrSharpness(250);
 
 static ConfigEntry<s32> gpuId(-1);
 static ConfigEntry<bool> vkValidation(false);
@@ -430,7 +439,15 @@ bool copyGPUCmdBuffers() {
 }
 
 int getReadbacksMode() {
-#ifdef __ANDROID__
+#if defined(LSX4_APPLE_RUNTIME)
+    // Finite same-binary contract control; absent in ordinary launches.
+    static const bool apple_contract_disabled = [] {
+        const char* value = std::getenv("LSX4_APPLE_MANAGED_READBACK_MODE");
+        return value != nullptr && value[0] == '0' && value[1] == '\0';
+    }();
+    if (apple_contract_disabled) return readbacksMode.get();
+#endif
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     // Managed readback batching needs precise page tracking. Keep the stored
     // desktop/game setting intact so disabling the managed option is a true
     // A/B fallback to the user's original configuration.
@@ -474,7 +491,7 @@ bool managedAsyncPipelineCompilation() {
 }
 
 bool dumpShaders() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (std::getenv("EXECUTOR_DUMP_SHADERS") != nullptr) {
         return true;
     }
@@ -890,6 +907,20 @@ void setFsrEnabled(bool enable, bool is_game_specific) {
     fsrEnabled.set(enable, is_game_specific);
 }
 
+UpscalerMode getUpscalerMode() {
+    const int value = upscalerMode.get();
+    return IsValidUpscalerMode(value) ? static_cast<UpscalerMode>(value)
+                                      : UpscalerMode::Auto;
+}
+
+void setUpscalerMode(UpscalerMode mode, bool is_game_specific) {
+    const int value = static_cast<int>(mode);
+    upscalerMode.set(IsValidUpscalerMode(value)
+                         ? value
+                         : static_cast<int>(UpscalerMode::Auto),
+                     is_game_specific);
+}
+
 bool getRcasEnabled() {
     return rcasEnabled.get();
 }
@@ -903,7 +934,63 @@ int getRcasAttenuation() {
 }
 
 void setRcasAttenuation(int value, bool is_game_specific) {
-    rcasAttenuation.set(value, is_game_specific);
+    rcasAttenuation.set(std::clamp(value, 0, 2000), is_game_specific);
+}
+
+int getSharpBilinearStrength() {
+    return std::clamp(sharpBilinearStrength.get(), 0, 1000);
+}
+
+void setSharpBilinearStrength(int value, bool is_game_specific) {
+    sharpBilinearStrength.set(std::clamp(value, 0, 1000), is_game_specific);
+}
+
+int getBicubicKernel() {
+    return std::clamp(bicubicKernel.get(), 0, 2);
+}
+
+void setBicubicKernel(int value, bool is_game_specific) {
+    bicubicKernel.set(std::clamp(value, 0, 2), is_game_specific);
+}
+
+int getSgsr1EdgeSharpness() {
+    return std::clamp(sgsr1EdgeSharpness.get(), 1000, 2000);
+}
+
+void setSgsr1EdgeSharpness(int value, bool is_game_specific) {
+    sgsr1EdgeSharpness.set(std::clamp(value, 1000, 2000), is_game_specific);
+}
+
+int getNisSharpness() {
+    return std::clamp(nisSharpness.get(), 0, 1000);
+}
+
+void setNisSharpness(int value, bool is_game_specific) {
+    nisSharpness.set(std::clamp(value, 0, 1000), is_game_specific);
+}
+
+int getSgsr2TemporalStability() {
+    return std::clamp(sgsr2TemporalStability.get(), 0, 1000);
+}
+
+void setSgsr2TemporalStability(int value, bool is_game_specific) {
+    sgsr2TemporalStability.set(std::clamp(value, 0, 1000), is_game_specific);
+}
+
+bool getArmAsrSharpening() {
+    return armAsrSharpening.get();
+}
+
+void setArmAsrSharpening(bool enable, bool is_game_specific) {
+    armAsrSharpening.set(enable, is_game_specific);
+}
+
+int getArmAsrSharpness() {
+    return std::clamp(armAsrSharpness.get(), 0, 1000);
+}
+
+void setArmAsrSharpness(int value, bool is_game_specific) {
+    armAsrSharpness.set(std::clamp(value, 0, 1000), is_game_specific);
 }
 
 int getUsbDeviceBackend() {
@@ -1002,8 +1089,16 @@ void load(const std::filesystem::path& path, bool is_game_specific) {
         presentMode.setFromToml(gpu, "presentMode", is_game_specific);
         isHDRAllowed.setFromToml(gpu, "allowHDR", is_game_specific);
         fsrEnabled.setFromToml(gpu, "fsrEnabled", is_game_specific);
+        upscalerMode.setFromToml(gpu, "upscalerMode", is_game_specific);
         rcasEnabled.setFromToml(gpu, "rcasEnabled", is_game_specific);
         rcasAttenuation.setFromToml(gpu, "rcasAttenuation", is_game_specific);
+        sharpBilinearStrength.setFromToml(gpu, "sharpBilinearStrength", is_game_specific);
+        bicubicKernel.setFromToml(gpu, "bicubicKernel", is_game_specific);
+        sgsr1EdgeSharpness.setFromToml(gpu, "sgsr1EdgeSharpness", is_game_specific);
+        nisSharpness.setFromToml(gpu, "nisSharpness", is_game_specific);
+        sgsr2TemporalStability.setFromToml(gpu, "sgsr2TemporalStability", is_game_specific);
+        armAsrSharpening.setFromToml(gpu, "armAsrSharpening", is_game_specific);
+        armAsrSharpness.setFromToml(gpu, "armAsrSharpness", is_game_specific);
     }
 
     if (data.contains("Vulkan")) {
@@ -1173,8 +1268,16 @@ void save(const std::filesystem::path& path, bool is_game_specific) {
     presentMode.setTomlValue(data, "GPU", "presentMode", is_game_specific);
     isHDRAllowed.setTomlValue(data, "GPU", "allowHDR", is_game_specific);
     fsrEnabled.setTomlValue(data, "GPU", "fsrEnabled", is_game_specific);
+    upscalerMode.setTomlValue(data, "GPU", "upscalerMode", is_game_specific);
     rcasEnabled.setTomlValue(data, "GPU", "rcasEnabled", is_game_specific);
     rcasAttenuation.setTomlValue(data, "GPU", "rcasAttenuation", is_game_specific);
+    sharpBilinearStrength.setTomlValue(data, "GPU", "sharpBilinearStrength", is_game_specific);
+    bicubicKernel.setTomlValue(data, "GPU", "bicubicKernel", is_game_specific);
+    sgsr1EdgeSharpness.setTomlValue(data, "GPU", "sgsr1EdgeSharpness", is_game_specific);
+    nisSharpness.setTomlValue(data, "GPU", "nisSharpness", is_game_specific);
+    sgsr2TemporalStability.setTomlValue(data, "GPU", "sgsr2TemporalStability", is_game_specific);
+    armAsrSharpening.setTomlValue(data, "GPU", "armAsrSharpening", is_game_specific);
+    armAsrSharpness.setTomlValue(data, "GPU", "armAsrSharpness", is_game_specific);
     directMemoryAccessEnabled.setTomlValue(data, "GPU", "directMemoryAccess", is_game_specific);
 
     gpuId.setTomlValue(data, "Vulkan", "gpuId", is_game_specific);
@@ -1294,8 +1397,16 @@ void setDefaultValues(bool is_game_specific) {
     presentMode.set("Mailbox", is_game_specific);
     isHDRAllowed.set(false, is_game_specific);
     fsrEnabled.set(true, is_game_specific);
+    upscalerMode.set(static_cast<int>(UpscalerMode::Auto), is_game_specific);
     rcasEnabled.set(true, is_game_specific);
     rcasAttenuation.set(250, is_game_specific);
+    sharpBilinearStrength.set(1000, is_game_specific);
+    bicubicKernel.set(0, is_game_specific);
+    sgsr1EdgeSharpness.set(2000, is_game_specific);
+    nisSharpness.set(500, is_game_specific);
+    sgsr2TemporalStability.set(700, is_game_specific);
+    armAsrSharpening.set(true, is_game_specific);
+    armAsrSharpness.set(250, is_game_specific);
 
     gpuId.set(-1, is_game_specific);
     vkValidation.set(false, is_game_specific);

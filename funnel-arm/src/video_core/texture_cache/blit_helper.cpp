@@ -44,6 +44,46 @@ BlitHelper::~BlitHelper() {
     device.destroy(src_non_msaa_copy_frag);
 }
 
+static vk::UniqueRenderPass CreateLegacyBlitRenderPass(const Vulkan::Instance& instance,
+                                                        vk::Format format,
+                                                        vk::SampleCountFlagBits samples,
+                                                        bool depth) {
+    const auto layout = depth ? vk::ImageLayout::eDepthStencilAttachmentOptimal
+                              : vk::ImageLayout::eColorAttachmentOptimal;
+    const vk::AttachmentDescription attachment{
+        .format = format,
+        .samples = samples,
+        .loadOp = vk::AttachmentLoadOp::eLoad,
+        .storeOp = vk::AttachmentStoreOp::eStore,
+        .stencilLoadOp = depth ? vk::AttachmentLoadOp::eLoad
+                               : vk::AttachmentLoadOp::eDontCare,
+        .stencilStoreOp = depth ? vk::AttachmentStoreOp::eStore
+                                : vk::AttachmentStoreOp::eDontCare,
+        .initialLayout = layout,
+        .finalLayout = layout,
+    };
+    const vk::AttachmentReference reference{
+        .attachment = 0,
+        .layout = layout,
+    };
+    const vk::SubpassDescription subpass{
+        .pipelineBindPoint = vk::PipelineBindPoint::eGraphics,
+        .colorAttachmentCount = depth ? 0u : 1u,
+        .pColorAttachments = depth ? nullptr : &reference,
+        .pDepthStencilAttachment = depth ? &reference : nullptr,
+    };
+    const vk::RenderPassCreateInfo info{
+        .attachmentCount = 1,
+        .pAttachments = &attachment,
+        .subpassCount = 1,
+        .pSubpasses = &subpass,
+    };
+    auto [result, render_pass] = instance.GetDevice().createRenderPassUnique(info);
+    ASSERT_MSG(result == vk::Result::eSuccess, "Failed to create legacy blit render pass: {}",
+               vk::to_string(result));
+    return std::move(render_pass);
+}
+
 void BlitHelper::ReinterpretColorAsMsDepth(u32 width, u32 height, u32 num_samples,
                                            vk::Format src_pixel_format, vk::Format dst_pixel_format,
                                            vk::Image source, vk::Image dest) {
@@ -95,6 +135,8 @@ void BlitHelper::ReinterpretColorAsMsDepth(u32 width, u32 height, u32 num_sample
     state.num_layers = 1;
     state.depth_stencil_attachment.image_view = depth_view;
     state.depth_stencil_attachment.image_layout = vk::ImageLayout::eDepthAttachmentOptimal;
+    state.depth_stencil_attachment.format = dst_pixel_format;
+    state.depth_stencil_attachment.samples = ToSampleCount(num_samples);
     state.depth_stencil_attachment.has_depth = true;
     state.depth_stencil_attachment.depth_clear = true;
     scheduler.BeginRendering(state);
@@ -113,8 +155,9 @@ void BlitHelper::ReinterpretColorAsMsDepth(u32 width, u32 height, u32 num_sample
         .descriptorType = vk::DescriptorType::eSampledImage,
         .pImageInfo = &image_info,
     };
-    cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, *single_texture_pl_layout, 0U,
-                                texture_write);
+    scheduler.BindHostDescriptors(cmdbuf, vk::PipelineBindPoint::eGraphics,
+                                  *single_texture_pl_layout,
+                                  *single_texture_descriptor_set_layout, texture_write);
     scheduler.MarkDescriptorBind(vk::PipelineBindPoint::eGraphics);
 
     const MsPipelineKey key{num_samples, dst_pixel_format, false};
@@ -134,13 +177,21 @@ void BlitHelper::ReinterpretColorAsMsDepth(u32 width, u32 height, u32 num_sample
         .minDepth = 0.f,
         .maxDepth = 1.f,
     };
-    cmdbuf.setViewportWithCount(viewport);
+    if (instance.UseLegacyRenderPass()) {
+        cmdbuf.setViewport(0, viewport);
+    } else {
+        cmdbuf.setViewportWithCount(viewport);
+    }
 
     const vk::Rect2D scissor = {
         .offset = {0, 0},
         .extent = {state.width, state.height},
     };
-    cmdbuf.setScissorWithCount(scissor);
+    if (instance.UseLegacyRenderPass()) {
+        cmdbuf.setScissor(0, scissor);
+    } else {
+        cmdbuf.setScissorWithCount(scissor);
+    }
 
     cmdbuf.draw(3, 1, 0, 0);
 
@@ -199,6 +250,8 @@ void BlitHelper::CopyBetweenMsImages(u32 width, u32 height, u32 num_samples,
     state.num_color_attachments = 1;
     state.color_attachments[0].image_view = dst_view;
     state.color_attachments[0].image_layout = vk::ImageLayout::eColorAttachmentOptimal;
+    state.color_attachments[0].format = pixel_format;
+    state.color_attachments[0].samples = ToSampleCount(num_samples);
     state.color_attachments[0].is_clear = true;
     scheduler.BeginRendering(state);
 
@@ -216,8 +269,9 @@ void BlitHelper::CopyBetweenMsImages(u32 width, u32 height, u32 num_samples,
         .descriptorType = vk::DescriptorType::eSampledImage,
         .pImageInfo = &image_info,
     };
-    cmdbuf.pushDescriptorSetKHR(vk::PipelineBindPoint::eGraphics, *single_texture_pl_layout, 0U,
-                                texture_write);
+    scheduler.BindHostDescriptors(cmdbuf, vk::PipelineBindPoint::eGraphics,
+                                  *single_texture_pl_layout,
+                                  *single_texture_descriptor_set_layout, texture_write);
     scheduler.MarkDescriptorBind(vk::PipelineBindPoint::eGraphics);
 
     const MsPipelineKey key{num_samples, pixel_format, src_msaa};
@@ -237,13 +291,21 @@ void BlitHelper::CopyBetweenMsImages(u32 width, u32 height, u32 num_samples,
         .minDepth = 0.f,
         .maxDepth = 1.f,
     };
-    cmdbuf.setViewportWithCount(viewport);
+    if (instance.UseLegacyRenderPass()) {
+        cmdbuf.setViewport(0, viewport);
+    } else {
+        cmdbuf.setViewportWithCount(viewport);
+    }
 
     const vk::Rect2D scissor = {
         .offset = {0, 0},
         .extent = {state.width, state.height},
     };
-    cmdbuf.setScissorWithCount(scissor);
+    if (instance.UseLegacyRenderPass()) {
+        cmdbuf.setScissor(0, scissor);
+    } else {
+        cmdbuf.setScissorWithCount(scissor);
+    }
 
     cmdbuf.draw(3, 1, 0, 0);
 
@@ -271,7 +333,10 @@ void BlitHelper::CreatePipelineLayouts() {
         .stageFlags = vk::ShaderStageFlagBits::eFragment,
     };
     const vk::DescriptorSetLayoutCreateInfo desc_layout_ci = {
-        .flags = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
+        .flags = instance.MaxPushDescriptors() != 0
+                     ? vk::DescriptorSetLayoutCreateFlags{
+                           vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR}
+                     : vk::DescriptorSetLayoutCreateFlags{},
         .bindingCount = 1U,
         .pBindings = &texture_binding,
     };
@@ -305,8 +370,11 @@ void BlitHelper::CreateColorToMSDepthPipeline(const MsPipelineKey& key) {
         .depthWriteEnable = true,
         .depthCompareOp = vk::CompareOp::eAlways,
     };
-    const std::array dynamic_states = {vk::DynamicState::eViewportWithCount,
-                                       vk::DynamicState::eScissorWithCount};
+    const bool legacy_render_pass = instance.UseLegacyRenderPass();
+    const std::array dynamic_states = {
+        legacy_render_pass ? vk::DynamicState::eViewport : vk::DynamicState::eViewportWithCount,
+        legacy_render_pass ? vk::DynamicState::eScissor : vk::DynamicState::eScissorWithCount,
+    };
     const vk::PipelineDynamicStateCreateInfo dynamic_info = {
         .dynamicStateCount = static_cast<u32>(dynamic_states.size()),
         .pDynamicStates = dynamic_states.data(),
@@ -332,12 +400,19 @@ void BlitHelper::CreateColorToMSDepthPipeline(const MsPipelineKey& key) {
     };
 
     const vk::PipelineColorBlendStateCreateInfo color_blending{};
-    const vk::PipelineViewportStateCreateInfo viewport_info{};
+    const vk::PipelineViewportStateCreateInfo viewport_info{
+        .viewportCount = legacy_render_pass ? 1u : 0u,
+        .scissorCount = legacy_render_pass ? 1u : 0u,
+    };
     const vk::PipelineVertexInputStateCreateInfo vertex_input_info{};
     const vk::PipelineRasterizationStateCreateInfo raster_state{.lineWidth = 1.f};
 
+    auto render_pass = legacy_render_pass
+                           ? CreateLegacyBlitRenderPass(instance, key.attachment_format,
+                                                        ToSampleCount(key.num_samples), true)
+                           : vk::UniqueRenderPass{};
     const vk::GraphicsPipelineCreateInfo pipeline_info = {
-        .pNext = &pipeline_rendering_ci,
+        .pNext = legacy_render_pass ? nullptr : &pipeline_rendering_ci,
         .stageCount = static_cast<u32>(shader_stages.size()),
         .pStages = shader_stages.data(),
         .pVertexInputState = &vertex_input_info,
@@ -349,6 +424,7 @@ void BlitHelper::CreateColorToMSDepthPipeline(const MsPipelineKey& key) {
         .pColorBlendState = &color_blending,
         .pDynamicState = &dynamic_info,
         .layout = *single_texture_pl_layout,
+        .renderPass = legacy_render_pass ? *render_pass : vk::RenderPass{},
     };
 
     auto [pipeline_result, pipeline] =
@@ -372,8 +448,11 @@ void BlitHelper::CreateMsCopyPipeline(const MsPipelineKey& key) {
         .depthWriteEnable = false,
         .depthCompareOp = vk::CompareOp::eAlways,
     };
-    const std::array dynamic_states = {vk::DynamicState::eViewportWithCount,
-                                       vk::DynamicState::eScissorWithCount};
+    const bool legacy_render_pass = instance.UseLegacyRenderPass();
+    const std::array dynamic_states = {
+        legacy_render_pass ? vk::DynamicState::eViewport : vk::DynamicState::eViewportWithCount,
+        legacy_render_pass ? vk::DynamicState::eScissor : vk::DynamicState::eScissorWithCount,
+    };
     const vk::PipelineDynamicStateCreateInfo dynamic_info = {
         .dynamicStateCount = static_cast<u32>(dynamic_states.size()),
         .pDynamicStates = dynamic_states.data(),
@@ -410,12 +489,19 @@ void BlitHelper::CreateMsCopyPipeline(const MsPipelineKey& key) {
         .attachmentCount = 1u,
         .pAttachments = &attachment,
     };
-    const vk::PipelineViewportStateCreateInfo viewport_info{};
+    const vk::PipelineViewportStateCreateInfo viewport_info{
+        .viewportCount = legacy_render_pass ? 1u : 0u,
+        .scissorCount = legacy_render_pass ? 1u : 0u,
+    };
     const vk::PipelineVertexInputStateCreateInfo vertex_input_info{};
     const vk::PipelineRasterizationStateCreateInfo raster_state{.lineWidth = 1.f};
 
+    auto render_pass = legacy_render_pass
+                           ? CreateLegacyBlitRenderPass(instance, key.attachment_format,
+                                                        ToSampleCount(key.num_samples), false)
+                           : vk::UniqueRenderPass{};
     const vk::GraphicsPipelineCreateInfo pipeline_info = {
-        .pNext = &pipeline_rendering_ci,
+        .pNext = legacy_render_pass ? nullptr : &pipeline_rendering_ci,
         .stageCount = static_cast<u32>(shader_stages.size()),
         .pStages = shader_stages.data(),
         .pVertexInputState = &vertex_input_info,
@@ -427,6 +513,7 @@ void BlitHelper::CreateMsCopyPipeline(const MsPipelineKey& key) {
         .pColorBlendState = &color_blending,
         .pDynamicState = &dynamic_info,
         .layout = *single_texture_pl_layout,
+        .renderPass = legacy_render_pass ? *render_pass : vk::RenderPass{},
     };
 
     auto [pipeline_result, pipeline] =

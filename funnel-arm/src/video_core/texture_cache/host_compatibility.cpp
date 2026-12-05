@@ -4,7 +4,9 @@
 // Copyright © 2015-2023 Valve Corporation
 // Copyright © 2015-2023 LunarG, Inc.
 
+#include <algorithm>
 #include <unordered_map>
+#include <vector>
 #include "common/enum.h"
 #include "video_core/texture_cache/host_compatibility.h"
 
@@ -196,6 +198,28 @@ static const std::unordered_map<vk::Format, CompatibilityClass> FORMAT_TABLE = {
     {vk::Format::eUndefined, CompatibilityClass::NONE},
 };
 
+static const std::unordered_map<vk::Format, std::vector<vk::Format>> VIEW_FORMAT_TABLE = [] {
+    std::unordered_map<vk::Format, std::vector<vk::Format>> result;
+    result.reserve(FORMAT_TABLE.size());
+    for (const auto& [base_format, base_class] : FORMAT_TABLE) {
+        if (base_format == vk::Format::eUndefined) {
+            continue;
+        }
+        auto& compatible = result[base_format];
+        compatible.reserve(FORMAT_TABLE.size());
+        for (const auto& [view_format, view_class] : FORMAT_TABLE) {
+            if (view_format != vk::Format::eUndefined &&
+                (base_format == view_format || (base_class & view_class) == view_class)) {
+                compatible.push_back(view_format);
+            }
+        }
+        std::ranges::sort(compatible, {}, [](const vk::Format format) {
+            return static_cast<u32>(format);
+        });
+    }
+    return result;
+}();
+
 bool IsVulkanFormatCompatible(vk::Format base, vk::Format view) {
     if (base == view) {
         return true;
@@ -203,6 +227,14 @@ bool IsVulkanFormatCompatible(vk::Format base, vk::Format view) {
     const auto base_comp = FORMAT_TABLE.at(base);
     const auto view_comp = FORMAT_TABLE.at(view);
     return (base_comp & view_comp) == view_comp;
+}
+
+std::span<const vk::Format> VulkanCompatibleViewFormats(const vk::Format base) {
+    const auto it = VIEW_FORMAT_TABLE.find(base);
+    if (it == VIEW_FORMAT_TABLE.end()) {
+        return {};
+    }
+    return it->second;
 }
 
 }

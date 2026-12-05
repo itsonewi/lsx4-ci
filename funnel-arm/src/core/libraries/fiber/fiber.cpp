@@ -1,3 +1,8 @@
+#if defined(__APPLE__)
+#define LSX4_FIBER_ASM_LABEL(name)
+#else
+#define LSX4_FIBER_ASM_LABEL(name) asm(name)
+#endif
 // SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -8,7 +13,7 @@
 #include "core/libraries/fiber/fiber_error.h"
 #include "core/libraries/libs.h"
 #include "core/tls.h"
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 #include "executor/dynamic_translation/live_state_port.h"
 #include "executor/dynamic_translation/process_memory.h"
 #include "executor/dynamic_translation/stack_windows.h"
@@ -18,6 +23,8 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <thread>
+#include <chrono>
 #include <new>
 
 namespace Libraries::Fiber {
@@ -30,7 +37,7 @@ static constexpr u64 kFiberStackSizeCheck = 0xdeadbeefdeadbeef;
 
 static std::atomic<u32> context_size_check = false;
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 namespace {
 
 using Lsx4::Translation::CpuFrame;
@@ -78,12 +85,23 @@ struct AndroidFiberThreadRuntime {
 
 thread_local AndroidFiberThreadRuntime g_android_fiber_runtime{};
 
+bool AndroidFiberTransitionDiagnosticsEnabled() {
+    static const bool enabled = [] {
+        const char* const value = std::getenv("EXECUTOR_DIAG_FIBER_TRANSITIONS");
+        return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
+    }();
+    return enabled;
+}
+
 bool HasPersistentAndroidFiberContext(const OrbisFiber* fiber) {
     return fiber != nullptr && fiber->addr_context != nullptr && fiber->size_context != 0;
 }
 
 void TraceAndroidFiberTransition(const char* operation, const char* phase, const s32 result,
                                  const void* subject) {
+    if (!AndroidFiberTransitionDiagnosticsEnabled()) {
+        return;
+    }
     const auto machine = Lsx4::Translation::PublishedLiveState();
     const u64 guest_rsp = machine.Read(IntegerRegister::Stack);
     const u64 guest_rip = machine.ResumeAddress();
@@ -102,11 +120,6 @@ void TraceAndroidFiberTransition(const char* operation, const char* phase, const
             .guest_rsp = guest_rsp,
             .sequence = sequence,
         };
-    }
-
-    static const bool enabled = std::getenv("EXECUTOR_DIAG_FIBER_TRANSITIONS") != nullptr;
-    if (!enabled) {
-        return;
     }
 
     u64 traced_guest_rsp = guest_rsp;
@@ -405,7 +418,7 @@ s32 ReturnAndroidFiberToThread(const u64 arg_on_return, u64* arg_on_run) {
 }
 #endif
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 namespace {
 
 std::atomic<u32> g_android_fiber_trace_budget{96};
@@ -416,6 +429,12 @@ s32 TraceAndroidFiberResult(const char* operation, const s32 result, const void*
         result == ORBIS_FIBER_ERROR_PERMISSION &&
         operation != nullptr && std::strcmp(operation, "GetSelf") == 0;
     if (result != ORBIS_OK && !expected_get_self_probe) {
+        std::fprintf(stderr,
+                     "[LSX4_FIBER_API_ERROR] op=%s result=0x%08x subject=%p detail0=0x%llx "
+                     "detail1=0x%llx\n",
+                     operation, static_cast<u32>(result), subject,
+                     static_cast<unsigned long long>(detail0),
+                     static_cast<unsigned long long>(detail1));
         LOG_ERROR(Lib_Fiber,
                   "[LSX4_FIBER_API_ERROR] op={} result={:#x} subject={} detail0={:#x} "
                   "detail1={:#x}",
@@ -452,6 +471,9 @@ s32 TraceAndroidFiberResult(const char* operation, const s32 result, const void*
             std::fclose(trace);
         }
     }
+    if (!AndroidFiberTransitionDiagnosticsEnabled()) {
+        return result;
+    }
     u32 remaining = g_android_fiber_trace_budget.load(std::memory_order_relaxed);
     while (remaining != 0 &&
            !g_android_fiber_trace_budget.compare_exchange_weak(
@@ -472,11 +494,11 @@ OrbisFiberContext* GetFiberContext() {
     return Core::GetTcbBase()->tcb_fiber;
 }
 
-extern "C" s32 PS4_SYSV_ABI _sceFiberSetJmp(OrbisFiberContext* ctx) asm("_sceFiberSetJmp");
-extern "C" s32 PS4_SYSV_ABI _sceFiberLongJmp(OrbisFiberContext* ctx) asm("_sceFiberLongJmp");
+extern "C" s32 PS4_SYSV_ABI _sceFiberSetJmp(OrbisFiberContext* ctx) LSX4_FIBER_ASM_LABEL("_sceFiberSetJmp");
+extern "C" s32 PS4_SYSV_ABI _sceFiberLongJmp(OrbisFiberContext* ctx) LSX4_FIBER_ASM_LABEL("_sceFiberLongJmp");
 extern "C" void PS4_SYSV_ABI _sceFiberSwitchEntry(OrbisFiberData* data,
-                                                  bool set_fpu) asm("_sceFiberSwitchEntry");
-extern "C" void PS4_SYSV_ABI _sceFiberForceQuit(u64 ret) asm("_sceFiberForceQuit");
+                                                  bool set_fpu) LSX4_FIBER_ASM_LABEL("_sceFiberSwitchEntry");
+extern "C" void PS4_SYSV_ABI _sceFiberForceQuit(u64 ret) LSX4_FIBER_ASM_LABEL("_sceFiberForceQuit");
 
 extern "C" void PS4_SYSV_ABI _sceFiberForceQuit(u64 ret) {
     OrbisFiberContext* g_ctx = GetFiberContext();
@@ -697,11 +719,36 @@ s32 PS4_SYSV_ABI sceFiberFinalize(OrbisFiber* fiber) {
         return ORBIS_FIBER_ERROR_STATE;
     }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     DestroyAndroidContinuation(fiber);
 #endif
     return ORBIS_OK;
 }
+
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+namespace {
+
+// A fiber leaves Run inside the switch issued by the thread that ran it. A
+// guest scheduler that wakes the fiber from another thread can arrive while
+// that switch is still in flight, so give the owner a short window to finish.
+bool AcquireIdleFiberForRun(OrbisFiber* fiber) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{5};
+    for (u32 attempt = 0;; ++attempt) {
+        FiberState expected = FiberState::Idle;
+        if (fiber->state.compare_exchange_strong(expected, FiberState::Run)) {
+            return true;
+        }
+        if (expected != FiberState::Run || std::chrono::steady_clock::now() >= deadline) {
+            return false;
+        }
+        if (attempt >= 64) {
+            std::this_thread::yield();
+        }
+    }
+}
+
+} // namespace
+#endif
 
 s32 PS4_SYSV_ABI sceFiberRunImpl(OrbisFiber* fiber, void* addr_context, u64 size_context,
                                  u64 arg_on_run_to, u64* arg_on_return) {
@@ -727,12 +774,18 @@ s32 PS4_SYSV_ABI sceFiberRunImpl(OrbisFiber* fiber, void* addr_context, u64 size
         }
     }
 
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    if (!AcquireIdleFiberForRun(fiber)) {
+        return ORBIS_FIBER_ERROR_STATE;
+    }
+#else
     FiberState expected = FiberState::Idle;
     if (!fiber->state.compare_exchange_strong(expected, FiberState::Run)) {
         return ORBIS_FIBER_ERROR_STATE;
     }
+#endif
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     const s32 android_result = RunAndroidFiber(fiber, arg_on_run_to, arg_on_return);
     if (android_result != ORBIS_OK) {
         fiber->state = FiberState::Idle;
@@ -809,12 +862,18 @@ s32 PS4_SYSV_ABI sceFiberSwitchImpl(OrbisFiber* fiber, void* addr_context, u64 s
         }
     }
 
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    if (!AcquireIdleFiberForRun(fiber)) {
+        return ORBIS_FIBER_ERROR_STATE;
+    }
+#else
     FiberState expected = FiberState::Idle;
     if (!fiber->state.compare_exchange_strong(expected, FiberState::Run)) {
         return ORBIS_FIBER_ERROR_STATE;
     }
+#endif
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     const s32 android_result = SwitchAndroidFiber(fiber, arg_on_run_to, arg_on_run);
     if (android_result != ORBIS_OK) {
         fiber->state = FiberState::Idle;
@@ -855,7 +914,7 @@ s32 PS4_SYSV_ABI sceFiberGetSelf(OrbisFiber** fiber) {
         return ORBIS_FIBER_ERROR_NULL;
     }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     TraceAndroidFiberTransition("GetSelf", "enter", ORBIS_OK, nullptr);
     if (!g_android_fiber_runtime.active ||
         g_android_fiber_runtime.current_fiber == nullptr) {
@@ -878,7 +937,7 @@ s32 PS4_SYSV_ABI sceFiberGetSelf(OrbisFiber** fiber) {
 }
 
 s32 PS4_SYSV_ABI sceFiberReturnToThread(u64 arg_on_return, u64* arg_on_run) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     OrbisFiber* const returning_fiber = g_android_fiber_runtime.current_fiber;
     TraceAndroidFiberTransition("ReturnToThread", "enter", ORBIS_OK, returning_fiber);
     const s32 result = ReturnAndroidFiberToThread(arg_on_return, arg_on_run);
@@ -1002,7 +1061,7 @@ s32 PS4_SYSV_ABI sceFiberGetThreadFramePointerAddress(u64* addr_frame_pointer) {
         return ORBIS_FIBER_ERROR_NULL;
     }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (!g_android_fiber_runtime.active) {
         return ORBIS_FIBER_ERROR_PERMISSION;
     }
@@ -1026,7 +1085,7 @@ s32 PS4_SYSV_ABI sceFiberInitialize(OrbisFiber* fiber, const char* name, OrbisFi
     const s32 result =
         sceFiberInitializeImpl(fiber, name, entry, arg_on_initialize, addr_context, size_context,
                                opt_param, 0, build_ver);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     return TraceAndroidFiberResult("Initialize", result, fiber, size_context, build_ver);
 #else
     return result;
@@ -1034,11 +1093,11 @@ s32 PS4_SYSV_ABI sceFiberInitialize(OrbisFiber* fiber, const char* name, OrbisFi
 }
 
 s32 PS4_SYSV_ABI sceFiberRun(OrbisFiber* fiber, u64 arg_on_run_to, u64* arg_on_return) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     TraceAndroidFiberTransition("Run", "enter", ORBIS_OK, fiber);
 #endif
     const s32 result = sceFiberRunImpl(fiber, nullptr, 0, arg_on_run_to, arg_on_return);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     TraceAndroidFiberTransition("Run", "leave", result, fiber);
     return TraceAndroidFiberResult("Run", result, fiber, arg_on_run_to,
                                    reinterpret_cast<u64>(arg_on_return));
@@ -1048,11 +1107,11 @@ s32 PS4_SYSV_ABI sceFiberRun(OrbisFiber* fiber, u64 arg_on_run_to, u64* arg_on_r
 }
 
 s32 PS4_SYSV_ABI sceFiberSwitch(OrbisFiber* fiber, u64 arg_on_run_to, u64* arg_on_run) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     TraceAndroidFiberTransition("Switch", "enter", ORBIS_OK, fiber);
 #endif
     const s32 result = sceFiberSwitchImpl(fiber, nullptr, 0, arg_on_run_to, arg_on_run);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     TraceAndroidFiberTransition("Switch", "leave", result, fiber);
     return TraceAndroidFiberResult("Switch", result, fiber, arg_on_run_to,
                                    reinterpret_cast<u64>(arg_on_run));
@@ -1061,7 +1120,7 @@ s32 PS4_SYSV_ABI sceFiberSwitch(OrbisFiber* fiber, u64 arg_on_run_to, u64* arg_o
 #endif
 }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 s32 PS4_SYSV_ABI TraceFiberInitializeImpl(OrbisFiber* fiber, const char* name,
                                           OrbisFiberEntry entry, u64 arg_on_initialize,
                                           void* addr_context, u64 size_context,
@@ -1094,7 +1153,7 @@ s32 PS4_SYSV_ABI TraceFiberSwitchImpl(OrbisFiber* fiber, void* addr_context, u64
 
 void RegisterLib(Core::Loader::SymbolsResolver* sym) {
     LIB_FUNCTION("hVYD7Ou2pCQ", "libSceFiber", 1, "libSceFiber", sceFiberInitialize);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     LIB_FUNCTION("7+OJIpko9RY", "libSceFiber", 1, "libSceFiber",
                  TraceFiberInitializeImpl);
 #else
@@ -1109,7 +1168,7 @@ void RegisterLib(Core::Loader::SymbolsResolver* sym) {
     LIB_FUNCTION("p+zLIOg27zU", "libSceFiber", 1, "libSceFiber", sceFiberGetSelf);
     LIB_FUNCTION("B0ZX2hx9DMw", "libSceFiber", 1, "libSceFiber", sceFiberReturnToThread);
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     LIB_FUNCTION("avfGJ94g36Q", "libSceFiber", 1, "libSceFiber",
                  TraceFiberRunImpl);
     LIB_FUNCTION("ZqhZFuzKT6U", "libSceFiber", 1, "libSceFiber",

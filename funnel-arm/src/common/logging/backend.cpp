@@ -7,6 +7,11 @@
 #include <mutex>
 #include <thread>
 
+#if defined(LSX4_APPLE_RUNTIME)
+#include <cstdio>
+#include <unistd.h>
+#endif
+
 #include <fmt/format.h>
 
 #ifdef _WIN32
@@ -371,6 +376,24 @@ void SetAppend() {
 void FmtLogMessageImpl(Class log_class, Level log_level, const char* filename,
                        unsigned int line_num, const char* function, const char* format,
                        const fmt::format_args& args) {
+#if defined(LSX4_APPLE_RUNTIME)
+    // Keep fatal evidence even when normal game logging is disabled. No
+    // formatting, allocation or I/O is added to non-critical log messages.
+    if (log_level == Level::Critical) {
+        char message[2048];
+        const int prefix = std::snprintf(message, 256, "[APPLE_CRITICAL] %s:%u ", filename, line_num);
+        const std::size_t first = prefix > 0 ? std::min<std::size_t>(prefix, 255) : 0;
+        try {
+            const auto result = fmt::vformat_to_n(message + first, sizeof(message) - first - 1, format, args);
+            const auto bytes = first + std::min<std::size_t>(result.size, sizeof(message) - first - 1);
+            message[bytes] = '\n';
+            (void)::write(STDERR_FILENO, message, bytes + 1);
+        } catch (...) {
+            static constexpr char failed[] = "[APPLE_CRITICAL] fatal message formatting failed\n";
+            (void)::write(STDERR_FILENO, failed, sizeof(failed) - 1);
+        }
+    }
+#endif
     if (!initialization_in_progress_suppress_logging) [[likely]] {
         Impl::Instance().PushEntry(log_class, log_level, filename, line_num, function, format,
                                    args);

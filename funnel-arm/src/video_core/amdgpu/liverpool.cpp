@@ -1,3 +1,9 @@
+#if defined(LSX4_APPLE_RUNTIME)
+#include "AppleHostServices.h"
+#define LSX4_GPU_HOST_TID() Lsx4::Apple::HostThreadId()
+#else
+#define LSX4_GPU_HOST_TID() gettid()
+#endif
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -7,12 +13,33 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <cstdio>
+#include <ctime>
+#include <cstring>
+#include <pthread.h>
+#if defined(__APPLE__)
+#include <pthread/qos.h>
+#include <mach/mach.h>
+#include <mach/thread_policy.h>
+#ifndef THREAD_QOS_POLICY
+#define THREAD_QOS_POLICY 9
+struct thread_qos_policy {
+    integer_t qos_tier;
+    integer_t tier_importance;
+};
+typedef struct thread_qos_policy thread_qos_policy_data_t;
+#define THREAD_QOS_POLICY_COUNT     ((mach_msg_type_number_t)(sizeof(thread_qos_policy_data_t) / sizeof(integer_t)))
+#define THREAD_QOS_DEFAULT 4
+#define THREAD_QOS_USER_INTERACTIVE 6
+#endif
+#endif
 #include <cstring>
 #include <limits>
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 #include <cstdlib>
 #include <vector>
 #include <android/log.h>
+#include <unistd.h>
 #endif
 
 #include "common/assert.h"
@@ -22,6 +49,7 @@
 #include "common/polyfill_thread.h"
 #include "common/scope_exit.h"
 #include "common/thread.h"
+#include "common/title_scoped_optimization_marker.h"
 #include "core/debug_state.h"
 #include "core/libraries/gnmdriver/gnmdriver.h"
 #include "core/libraries/kernel/process.h"
@@ -29,18 +57,431 @@
 #include "core/memory.h"
 #include "core/platform.h"
 #include "video_core/amdgpu/liverpool.h"
+#include "video_core/mobile_gpu_optimization.h"
 #include "video_core/amdgpu/pm4_cmds.h"
+#include "video_core/amdgpu/pm4_diff_trace.h"
 #include "video_core/amdgpu/render_wave_trace.h"
 #include "video_core/renderdoc.h"
 #include "video_core/vulkan_driver_optimization.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 #include "video_core/page_manager.h"
 #include "video_core/readback_optimization.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
+#include <unordered_set>
+
+namespace {
+// Opt-in: depth-only prepass draws into the scene depth target are skipped when their
+// pixel stage neither kills nor exports depth; the later opaque colour draws of the same
+// index range write depth themselves (EQUAL becomes LESS_EQUAL). Prepasses with kill
+// (alpha-tested geometry) and all unmatched colour draws keep their original state.
+// Mode 1: skip kill-free prepasses and force only the paired colour draws.
+// Mode 2: force every opaque scene colour draw to LESS_EQUAL + depth write, no skipping.
+int ClaudeDepthPrepassMode() {
+    static const int mode = [] {
+        const char* value = std::getenv("EXECUTOR_CLAUDE_DEPTH_PREPASS_ELISION");
+        return value && value[0] >= '1' && value[0] <= '3' && value[1] == '\0' ? value[0] - '0'
+                                                                                : 0;
+    }();
+    return mode;
+}
+
+bool ClaudeDepthPrepassAbOffPhase() {
+    static const bool ab = [] {
+        const char* value = std::getenv("EXECUTOR_CLAUDE_PREPASS_AB");
+        return value && value[0] == '1' && value[1] == '\0';
+    }();
+    if (!ab) {
+        return false;
+    }
+    const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(
+                             std::chrono::system_clock::now().time_since_epoch())
+                             .count();
+    return ((seconds / 5) & 1) != 0;
+}
+
+bool ClaudeDepthPrepassDiagEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("EXECUTOR_CLAUDE_PREPASS_DIAG");
+        return value && value[0] == '1' && value[1] == '\0';
+    }();
+    return enabled;
+}
+
+struct ClaudeDepthPrepassState {
+    u64 scene_depth{};
+    std::array<u64, 4> scene_depths{};
+    u32 scene_depth_next{};
+    bool forced{};
+    AmdGpu::DepthControl game_control{};
+    AmdGpu::DepthControl forced_control{};
+    std::unordered_set<u64> skipped_keys;
+    u64 skipped{}, kept_kill{}, forced_draws{}, unpaired_equal{};
+    std::array<u32, 1024> categories{};
+    int last_phase{-1};
+    std::chrono::steady_clock::time_point window{};
+};
+thread_local ClaudeDepthPrepassState claude_depth_prepass;
+
+enum class ClaudeDepthPrepassAction { Draw, Skip, StateChanged };
+
+u64 ClaudeDrawGeometryKey(const AmdGpu::PM4ItOpcode opcode, const AmdGpu::PM4Header* header,
+                          const AmdGpu::Regs& regs) {
+    using AmdGpu::PM4ItOpcode;
+    u64 a = 0, b = 0, c = 0;
+    if (opcode == PM4ItOpcode::DrawIndex2) {
+        const auto* draw = reinterpret_cast<const AmdGpu::PM4CmdDrawIndex2*>(header);
+        a = 1;
+        b = (u64{draw->index_base_hi} << 32) | draw->index_base_lo;
+        c = draw->index_count;
+    } else if (opcode == PM4ItOpcode::DrawIndexOffset2) {
+        const auto* draw = reinterpret_cast<const AmdGpu::PM4CmdDrawIndexOffset2*>(header);
+        a = 2;
+        b = regs.index_base_address.Address() + (u64{draw->index_offset} << 2);
+        c = draw->index_count;
+    } else {
+        return 0;
+    }
+    u64 key = a * 0x9E3779B97F4A7C15ull;
+    key ^= b + 0x632BE59BD9B4E019ull + (key << 6) + (key >> 2);
+    key ^= c + 0x85EBCA77C2B2AE63ull + (key << 6) + (key >> 2);
+    return key | 1;
+}
+
+void ClaudeDepthPrepassLog(ClaudeDepthPrepassState& st) {
+    const auto now = std::chrono::steady_clock::now();
+    if (st.window.time_since_epoch().count() == 0) {
+        st.window = now;
+        return;
+    }
+    if (now - st.window < std::chrono::seconds{1}) {
+        return;
+    }
+    if (ClaudeDepthPrepassDiagEnabled()) {
+        char text[2048];
+        int used = 0;
+        for (size_t i = 0; i < st.categories.size(); ++i) {
+            if (st.categories[i] != 0 && used < static_cast<int>(sizeof(text)) - 40) {
+                used += std::snprintf(text + used, sizeof(text) - used, "%zx:%u,", i,
+                                      st.categories[i]);
+            }
+        }
+        text[used] = '\0';
+        std::fprintf(stderr, "[CLAUDE_PREPASS_CAT] %s\n", text);
+        st.categories.fill(0);
+    }
+    std::fprintf(stderr,
+                 "[CLAUDE_PREPASS] skipped=%llu keptKill=%llu forced=%llu unpairedEqual=%llu "
+                 "keys=%zu\n",
+                 static_cast<unsigned long long>(st.skipped),
+                 static_cast<unsigned long long>(st.kept_kill),
+                 static_cast<unsigned long long>(st.forced_draws),
+                 static_cast<unsigned long long>(st.unpaired_equal), st.skipped_keys.size());
+    st.skipped = st.kept_kill = st.forced_draws = st.unpaired_equal = 0;
+    st.window = now;
+}
+
+ClaudeDepthPrepassAction ClaudeApplyDepthPrepassElision(const AmdGpu::PM4ItOpcode opcode,
+                                                        const AmdGpu::PM4Header* header,
+                                                        AmdGpu::Regs& regs) {
+    using AmdGpu::PM4ItOpcode;
+    switch (opcode) {
+    case PM4ItOpcode::DrawIndex2:
+    case PM4ItOpcode::DrawIndexOffset2:
+    case PM4ItOpcode::DrawIndexAuto:
+    case PM4ItOpcode::DrawIndirect:
+    case PM4ItOpcode::DrawIndirectMulti:
+    case PM4ItOpcode::DrawIndexIndirect:
+    case PM4ItOpcode::DrawIndexIndirectMulti:
+    case PM4ItOpcode::DrawIndexIndirectCountMulti:
+        break;
+    default:
+        return ClaudeDepthPrepassAction::Draw;
+    }
+    const int configured_mode = ClaudeDepthPrepassMode();
+    if (configured_mode == 0 && !ClaudeDepthPrepassDiagEnabled()) {
+        return ClaudeDepthPrepassAction::Draw;
+    }
+    auto& st = claude_depth_prepass;
+    ClaudeDepthPrepassLog(st);
+    const bool off_phase = ClaudeDepthPrepassAbOffPhase();
+    const int mode = off_phase ? 0 : configured_mode;
+    if (static_cast<int>(off_phase) != st.last_phase) {
+        st.last_phase = static_cast<int>(off_phase);
+        std::fprintf(stderr, "[CLAUDE_PREPASS_AB] active=%d unix=%lld\n", off_phase ? 0 : 1,
+                     static_cast<long long>(std::chrono::duration_cast<std::chrono::seconds>(
+                                                std::chrono::system_clock::now().time_since_epoch())
+                                                .count()));
+    }
+    const bool was_forced = st.forced && std::bit_cast<u32>(regs.depth_control) ==
+                                             std::bit_cast<u32>(st.forced_control);
+    const AmdGpu::DepthControl game = was_forced ? st.game_control : regs.depth_control;
+    const auto& db = regs.depth_buffer;
+    bool any_color = false;
+    bool blended = false;
+    bool scene_color = false;
+    for (u32 i = 0; i < AmdGpu::NUM_COLOR_BUFFERS; ++i) {
+        if (regs.color_target_mask.GetMask(i) == 0 || !regs.color_buffers[i]) {
+            continue;
+        }
+        any_color = true;
+        blended |= regs.blend_control[i].enable != 0;
+        scene_color |= regs.color_buffers[i].Pitch() >= 1280 &&
+                       regs.color_buffers[i].Height() >= 704;
+    }
+    const bool depth_on = db.DepthValid() && game.depth_enable;
+    const u64 depth = depth_on ? db.DepthAddress() : 0;
+    const bool less = game.depth_func == AmdGpu::CompareFunc::Less ||
+                      game.depth_func == AmdGpu::CompareFunc::LessEqual;
+    bool force = false;
+    if (depth_on && any_color && scene_color) {
+        st.scene_depth = depth;
+        if (std::find(st.scene_depths.begin(), st.scene_depths.end(), depth) ==
+            st.scene_depths.end()) {
+            st.scene_depths[st.scene_depth_next++ % st.scene_depths.size()] = depth;
+        }
+    }
+    const bool in_scene = depth_on && std::find(st.scene_depths.begin(), st.scene_depths.end(),
+                                                depth) != st.scene_depths.end();
+    if (ClaudeDepthPrepassDiagEnabled()) {
+        const u32 category = (any_color ? 1u : 0u) | (game.depth_write_enable ? 2u : 0u) |
+                             ((static_cast<u32>(game.depth_func) & 7u) << 2) |
+                             ((depth_on && depth == st.scene_depth) ? 32u : 0u) |
+                             (regs.depth_shader_control.kill_enable ? 64u : 0u) |
+                             (game.stencil_enable ? 128u : 0u) | (blended ? 256u : 0u) |
+                             (in_scene ? 512u : 0u);
+        ++st.categories[category & 1023u];
+    }
+    if (mode == 0) {
+        if (was_forced) {
+            st.forced = false;
+            regs.depth_control = game;
+            return ClaudeDepthPrepassAction::StateChanged;
+        }
+        return ClaudeDepthPrepassAction::Draw;
+    }
+    if (in_scene) {
+        if (regs.depth_render_control.depth_clear_enable || st.skipped_keys.size() > 65536) {
+            st.skipped_keys.clear();
+        } else {
+            const u64 key = ClaudeDrawGeometryKey(opcode, header, regs);
+            if (!any_color && game.depth_write_enable && less) {
+                if ((mode == 1 || mode == 3) && key != 0 && !regs.depth_shader_control.kill_enable &&
+                    !regs.depth_shader_control.z_export_enable && (mode == 3 || !game.stencil_enable)) {
+                    st.skipped_keys.insert(key);
+                    ++st.skipped;
+                    return ClaudeDepthPrepassAction::Skip;
+                }
+                ++st.kept_kill;
+            } else if (any_color && !blended && !game.depth_write_enable &&
+                       !game.stencil_enable &&
+                       (less || game.depth_func == AmdGpu::CompareFunc::Equal)) {
+                force = mode == 2 || (key != 0 && st.skipped_keys.contains(key));
+                if (!force && game.depth_func == AmdGpu::CompareFunc::Equal) {
+                    ++st.unpaired_equal;
+                }
+            }
+        }
+    }
+    if (force) {
+        AmdGpu::DepthControl control = game;
+        control.depth_write_enable = 1;
+        if (control.depth_func == AmdGpu::CompareFunc::Equal) {
+            control.depth_func = AmdGpu::CompareFunc::LessEqual;
+        }
+        ++st.forced_draws;
+        if (was_forced && std::bit_cast<u32>(control) == std::bit_cast<u32>(st.forced_control)) {
+            return ClaudeDepthPrepassAction::Draw;
+        }
+        st.game_control = game;
+        st.forced_control = control;
+        st.forced = true;
+        regs.depth_control = control;
+        return ClaudeDepthPrepassAction::StateChanged;
+    }
+    if (was_forced) {
+        st.forced = false;
+        regs.depth_control = game;
+        return ClaudeDepthPrepassAction::StateChanged;
+    }
+    st.forced = false;
+    return ClaudeDepthPrepassAction::Draw;
+}
+} // namespace
 #endif
 
+extern std::atomic<bool> lsx4_claude_cc_barrier_pending;
+extern std::atomic<bool> lsx4_claude_cc_dispatched;
+extern std::atomic<unsigned long long> lsx4_claude_cc_barriers;
+namespace {
+// kind: 0 dispatch, 1 CS_PARTIAL_FLUSH, 2 ACQUIRE_MEM, 3 WAIT_REG_MEM, 4 RELEASE_MEM, 5 other EVENT_WRITE
+struct ClaudeSyncStats {
+    std::atomic<u64> counts[2][6]{};
+    std::atomic<u64> runs[2][7]{};
+    std::atomic<u64> run_len[2]{};
+    std::atomic<u64> event_types[2][64]{};
+    std::atomic<long long> window_ms{};
+};
+ClaudeSyncStats g_claude_sync;
+bool ClaudeSyncEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("EXECUTOR_CLAUDE_SYNC_STATS");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled;
+}
+void ClaudeSyncCloseRun(int queue) {
+    const u64 len = g_claude_sync.run_len[queue].exchange(0, std::memory_order_relaxed);
+    if (len == 0) return;
+    const int bin = len == 1 ? 0 : len == 2 ? 1 : len <= 4 ? 2 : len <= 8 ? 3 : len <= 16 ? 4
+                  : len <= 64 ? 5 : 6;
+    g_claude_sync.runs[queue][bin].fetch_add(1, std::memory_order_relaxed);
+}
+bool ClaudeConcurrentSyncEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("EXECUTOR_CLAUDE_CONCURRENT_SYNC");
+        const bool on = value != nullptr && value[0] == '1';
+        std::fprintf(stderr, "[CLAUDE_CONCURRENT_SYNC] enabled=%u\n", on ? 1u : 0u);
+        return on;
+    }();
+    return enabled;
+}
+void ClaudeSyncNote(int queue, int kind, u32 event_type = 0) {
+    if (ClaudeConcurrentSyncEnabled() && kind >= 1 && kind <= 3 &&
+        (kind != 1 || event_type == 7) &&
+        lsx4_claude_cc_dispatched.exchange(false, std::memory_order_relaxed)) {
+        lsx4_claude_cc_barrier_pending.store(true, std::memory_order_relaxed);
+    }
+    if (!ClaudeSyncEnabled()) return;
+    g_claude_sync.counts[queue][kind].fetch_add(1, std::memory_order_relaxed);
+    if (kind == 0) {
+        g_claude_sync.run_len[queue].fetch_add(1, std::memory_order_relaxed);
+    } else if (kind != 5) {
+        ClaudeSyncCloseRun(queue);
+    }
+    if (kind == 1 || kind == 5) {
+        g_claude_sync.event_types[queue][event_type & 63].fetch_add(1, std::memory_order_relaxed);
+    }
+    const long long now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now().time_since_epoch())
+                              .count();
+    long long start = g_claude_sync.window_ms.load(std::memory_order_relaxed);
+    if (start == 0) {
+        g_claude_sync.window_ms.compare_exchange_strong(start, now);
+        return;
+    }
+    if (now - start < 2000 || !g_claude_sync.window_ms.compare_exchange_strong(start, now)) return;
+    for (int q = 0; q < 2; ++q) {
+        u64 c[6], r[7];
+        for (int i = 0; i < 6; ++i) c[i] = g_claude_sync.counts[q][i].exchange(0);
+        for (int i = 0; i < 7; ++i) r[i] = g_claude_sync.runs[q][i].exchange(0);
+        char events[512]{};
+        int used = 0;
+        for (int e = 0; e < 64; ++e) {
+            const u64 n = g_claude_sync.event_types[q][e].exchange(0);
+            if (n != 0 && used < 480)
+                used += std::snprintf(events + used, sizeof(events) - used, " ev%d=%llu", e,
+                                      static_cast<unsigned long long>(n));
+        }
+        std::fprintf(stderr,
+                     "[CLAUDE_SYNC_STATS] queue=%s windowMs=%lld dispatch=%llu csFlush=%llu acquire=%llu "
+                     "waitRegMem=%llu releaseMem=%llu otherEvent=%llu ccBarriersTotal=%llu runs[1,2,3-4,5-8,9-16,17-64,65+]=%llu,%llu,%llu,%llu,%llu,%llu,%llu%s\n",
+                     q == 0 ? "gfx" : "acb", now - start,
+                     (unsigned long long)c[0], (unsigned long long)c[1], (unsigned long long)c[2],
+                     (unsigned long long)c[3], (unsigned long long)c[4], (unsigned long long)c[5],
+                     (unsigned long long)lsx4_claude_cc_barriers.load(std::memory_order_relaxed),
+                     (unsigned long long)r[0], (unsigned long long)r[1], (unsigned long long)r[2],
+                     (unsigned long long)r[3], (unsigned long long)r[4], (unsigned long long)r[5],
+                     (unsigned long long)r[6], events);
+    }
+}
+} // namespace
+
 namespace AmdGpu {
+// Labels written by GPU completions. A queue parked on a label must observe a
+// value that was published and then overwritten while it waited, as the
+// hardware queue polling that address would.
+struct ExecutorPublishedLabel {
+    u64 address;
+    u64 seq;
+    u64 time_ms;
+    u32 value;
+    bool taken;
+};
+static std::mutex g_executor_published_labels_mutex;
+static std::array<ExecutorPublishedLabel, 1024> g_executor_published_labels{};
+static u64 g_executor_published_label_seq = 0;
+static std::array<u64, 64> g_executor_parked_label_seq{};
+
+static void ExecutorNotePublishedLabel(const void* address, const u64 value) {
+    std::scoped_lock lock{g_executor_published_labels_mutex};
+    const u64 seq = ++g_executor_published_label_seq;
+    const u64 now_ms = static_cast<u64>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    g_executor_published_labels[seq & 1023] = {reinterpret_cast<u64>(address), seq, now_ms,
+                                               static_cast<u32>(value), false};
+}
+
+// The guest CPU runs far slower than the emulated GPU, so a label a compute
+// queue published can be reset by the CPU before the queue that waits for it
+// reaches its WAIT_REG_MEM; on the console that wait sees the value. When
+// every queue is stalled, a recent satisfying publication nobody took yet
+// stands in for the value the waiter missed.
+template <typename Satisfies>
+static bool ExecutorTakeRecentPublishedLabel(const u64 address, const u64 now_ms,
+                                             Satisfies&& satisfies) {
+    std::scoped_lock lock{g_executor_published_labels_mutex};
+    const u64 end = g_executor_published_label_seq;
+    for (u64 back = 0; back < 1024 && back < end; ++back) {
+        auto& record = g_executor_published_labels[(end - back) & 1023];
+        if (record.seq != end - back || now_ms - record.time_ms > 250) {
+            break;
+        }
+        if (record.address != address) {
+            continue;
+        }
+        if (!satisfies(record.value)) {
+            return false;
+        }
+        record.taken = true;
+        return true;
+    }
+    return false;
+}
+
+static u64 ExecutorPublishedLabelSeq() {
+    std::scoped_lock lock{g_executor_published_labels_mutex};
+    return g_executor_published_label_seq;
+}
+
+template <typename Satisfies>
+static bool ExecutorPublishedLabelSince(const u64 address, u64& since, Satisfies&& satisfies) {
+    std::scoped_lock lock{g_executor_published_labels_mutex};
+    const u64 end = g_executor_published_label_seq;
+    const u64 begin = end - since > 1024 ? end - 1024 : since;
+    since = end;
+    for (u64 seq = begin + 1; seq <= end; ++seq) {
+        const auto& record = g_executor_published_labels[seq & 1023];
+        if (record.seq == seq && record.address == address && satisfies(record.value)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Set while every GPU queue is parked on memory and none can run, so the GPU
+// is waiting on the guest CPU. Submit backpressure must not hold the CPU then:
+// the console has no such bound, and the CPU must submit the work that
+// releases the parked waits.
+static std::atomic<bool> g_executor_gpu_waits_on_cpu{false};
+
+static std::atomic<bool>& ExecutorForcedWaitPass(const u32 queue_id) {
+    static std::array<std::atomic<bool>, 64> forced{};
+    return forced[queue_id & 63];
+}
+
 
 static const char* dcb_task_name{"DCB_TASK"};
 static const char* ccb_task_name{"CCB_TASK"};
@@ -72,9 +513,69 @@ static const char* acb_task_name[] = NAME_ARRAY(ACB_TASK, MAX_NAMES);
 #define RESUME_ASC(task, id) RESUME(task, acb_task_name[id])
 
 std::array<u8, 48_KB> Liverpool::ConstantEngine::constants_heap;
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+thread_local const Liverpool* Liverpool::gpu_command_thread_owner = nullptr;
+#endif
 
 namespace {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+bool ExecutorGpuThreadTokenEnabled() noexcept {
+    static const bool enabled = [] {
+        const bool preserve_strong_bundle =
+            ::access("/data/data/app.lsx4.android/files/lsx4-home/"
+                     "run-preserve-bloodborne-snapdragon-strong-bundle",
+                     F_OK) == 0;
+        const bool preserve_render_bundle =
+            ::access("/data/data/app.lsx4.android/files/lsx4-home/"
+                     "run-preserve-bloodborne-snapdragon-render-bundle",
+                     F_OK) == 0;
+        if (preserve_strong_bundle || preserve_render_bundle) {
+            return false;
+        }
+        const bool requested = Common::TitleScopedOptimizationMarkerEnabled(
+            "run-enable-gpu-thread-token");
+        return requested || Common::IsSnapdragon8Gen3Host() ||
+               Common::IsSnapdragon8Gen5Host();
+    }();
+    return enabled;
+}
+
+uintptr_t ExecutorCurrentThreadToken() noexcept {
+    // Android/NDK builds use Clang. The platform thread pointer is stable
+    // across alternate signal stacks and avoids emulated-TLS lookup on every
+    // hot IsGpuThread() query.
+    return reinterpret_cast<uintptr_t>(__builtin_thread_pointer());
+}
+
+Pm4DiffTrace::Engine ExecutorPm4DiffEngine(const u8 engine) {
+    switch (engine) {
+    case 0:
+        return Pm4DiffTrace::Engine::Graphics;
+    case 1:
+        return Pm4DiffTrace::Engine::Constant;
+    case 2:
+        return Pm4DiffTrace::Engine::Compute;
+    }
+    return Pm4DiffTrace::Engine::Graphics;
+}
+
+u64 ExecutorPm4DiffAliasEpoch() noexcept {
+    const auto* memory = Core::Memory::Instance();
+    return memory != nullptr ? memory->DebugVmaGeneration() : 0;
+}
+
+u64 ExecutorPm4DiffWriteEpoch() noexcept {
+    return VideoCore::PageManager::DebugWriteFaultEpoch();
+}
+
+bool ExecutorTypedGpuCompletionBatchEnabled() noexcept {
+    static const bool enabled =
+        ::access("/data/data/app.lsx4.android/files/lsx4-home/"
+                 "run-enable-typed-gpu-completion-batch",
+                 F_OK) == 0;
+    return enabled;
+}
+
 void ExecutorPrepareGuestPm4Read(const std::span<const u32> words) {
     if (words.empty() ||
         words.size() > std::numeric_limits<u64>::max() / sizeof(u32)) {
@@ -101,7 +602,7 @@ void ExecutorPrepareGuestPm4Read(const std::span<const u32> words) {
 bool ExecutorSafeRegArrayWrite(u32* reg_array, u32 capacity, u32 reg_addr, const void* payload,
                                u32 words, const char* which) {
     if (reg_addr >= capacity) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         static std::atomic<u32> b{0};
         if (b.fetch_add(1, std::memory_order_relaxed) < 16)
             __android_log_print(ANDROID_LOG_WARN, "LSX4Native",
@@ -118,7 +619,7 @@ bool ExecutorSafeRegArrayWrite(u32* reg_array, u32 capacity, u32 reg_addr, const
     if (changed) {
         std::memcpy(reg_array + reg_addr, payload, bytes);
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (clamped != words) {
         static std::atomic<u32> b{0};
         if (b.fetch_add(1, std::memory_order_relaxed) < 16)
@@ -133,7 +634,7 @@ bool ExecutorSafeRegArrayWrite(u32* reg_array, u32 capacity, u32 reg_addr, const
     return changed;
 }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 u32 ExecutorGraphicsShDirtySources(const u32* reg_array, u32 capacity, u32 reg_addr,
                                    u32 sh_reg_offset, const u32* payload, u32 words) {
     if (reg_addr >= capacity) {
@@ -188,7 +689,7 @@ u32 ExecutorGraphicsShDirtySources(const u32* reg_array, u32 capacity, u32 reg_a
 #endif
 }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 namespace {
 bool ExecutorEnvFlag(const char* name) {
     const char* value = std::getenv(name);
@@ -226,6 +727,12 @@ bool ExecutorEopWaitBatchingV2() {
     static const bool enabled =
         !ExecutorEnvFlag("EXECUTOR_DISABLE_EOP_WAIT_BATCHING_V2");
     return enabled && Config::managedReadbackBatching();
+}
+
+bool ExecutorCpuSideCompletionLabels() {
+    static const bool enabled =
+        !ExecutorEnvFlag("EXECUTOR_DISABLE_CPU_SIDE_COMPLETION_LABELS");
+    return enabled && ExecutorEopWaitBatchingV2();
 }
 
 bool ExecutorShouldLogWaitYield(u32 yields) {
@@ -512,6 +1019,7 @@ void ExecutorEopTraceParserEnd(uintptr_t dcb, u32 dcb_dw) {
 
 bool ExecutorWriteFenceToCpuAddress(const char* op, void* address, u64 data, u32 num_bytes) {
     if (Libraries::VideoOut::ExecutorTryWriteVoLabelAlias(address, &data, num_bytes)) {
+        std::atomic_thread_fence(std::memory_order_release);
         if (ExecutorLiveGnmChecks()) {
             static u32 logged_alias_writes = 0;
             if (logged_alias_writes++ < 32) {
@@ -524,11 +1032,13 @@ bool ExecutorWriteFenceToCpuAddress(const char* op, void* address, u64 data, u32
                     num_bytes, static_cast<unsigned long long>(data));
             }
         }
+        ExecutorNotePublishedLabel(address, data);
         return true;
     }
 
     auto* memory = Core::Memory::Instance();
     if (memory && memory->TryWriteBacking(address, &data, num_bytes)) {
+        std::atomic_thread_fence(std::memory_order_release);
         if (ExecutorLiveGnmChecks()) {
             static u32 logged_backing_writes = 0;
             if (logged_backing_writes++ < 64) {
@@ -541,6 +1051,7 @@ bool ExecutorWriteFenceToCpuAddress(const char* op, void* address, u64 data, u32
                     num_bytes, static_cast<unsigned long long>(data));
             }
         }
+        ExecutorNotePublishedLabel(address, data);
         return true;
     }
 
@@ -561,6 +1072,7 @@ bool ExecutorWriteFenceToCpuAddress(const char* op, void* address, u64 data, u32
     }
 
     std::memcpy(address, &data, num_bytes);
+    std::atomic_thread_fence(std::memory_order_release);
     if (ExecutorLiveGnmChecks()) {
         static u32 logged_direct_writes = 0;
         if (logged_direct_writes++ < 32) {
@@ -572,6 +1084,7 @@ bool ExecutorWriteFenceToCpuAddress(const char* op, void* address, u64 data, u32
                 static_cast<unsigned long long>(data));
         }
     }
+    ExecutorNotePublishedLabel(address, data);
     return true;
 }
 
@@ -775,7 +1288,12 @@ void ExecutorEopTraceHleSubmit(std::span<const u32> dcb, std::span<const u32> cc
         const auto* header = reinterpret_cast<const PM4Header*>(remaining.data());
         const u32 type = header->type.Value();
         u32 advance = 1;
-        if (type == 3) {
+        if (type == 0) {
+            advance = header->type0.NumWords() + 1;
+            if (advance == 0 || advance > remaining.size()) {
+                break;
+            }
+        } else if (type == 3) {
             advance = header->type3.NumWords() + 1;
             if (advance == 0 || advance > remaining.size()) {
                 break;
@@ -882,7 +1400,7 @@ void ExecutorEopTraceSubmitDonePulse(u64 pulse) {
 }
 #endif
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 // Publication callbacks are issued by guest worker threads. Only wake the GPU
 // command processor while it has a memory wait parked; otherwise notify_one()
 // enters the bionic futex path for every guest memcpy without a consumer.
@@ -892,7 +1410,7 @@ static std::atomic<u32> executor_active_parked_waits{};
 #endif
 
 static bool Pm4DescriptorCacheEnabled() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     static const bool enabled =
         !ExecutorEnvFlag("EXECUTOR_DISABLE_PM4_DESCRIPTOR_CACHE") &&
         ::access("/data/data/app.lsx4.android/files/lsx4-home/"
@@ -932,6 +1450,11 @@ Liverpool::Pm4LayoutKey Liverpool::MakePm4LayoutKey(
     };
     const auto header_shape = [](const PM4Header& header) noexcept {
         const u32 type = header.type;
+        if (type == 0) {
+            return static_cast<u64>(type) |
+                   (static_cast<u64>(header.type0.base.Value()) << 8) |
+                   (static_cast<u64>(header.type0.NumWords()) << 24);
+        }
         if (type == 3) {
             return static_cast<u64>(type) | (static_cast<u64>(header.type3.opcode.Value()) << 8) |
                    (static_cast<u64>(header.type3.NumWords()) << 24);
@@ -947,7 +1470,10 @@ Liverpool::Pm4LayoutKey Liverpool::MakePm4LayoutKey(
         coarse ^= std::rotl(mix(header_shape(first)), 17);
 
         size_t second_offset = 1;
-        if (first.type == 3) {
+        if (first.type == 0) {
+            const size_t packet_words = static_cast<size_t>(first.type0.NumWords()) + 1;
+            second_offset = packet_words <= stream.size() ? packet_words : stream.size();
+        } else if (first.type == 3) {
             const size_t packet_words = static_cast<size_t>(first.type3.NumWords()) + 1;
             second_offset = packet_words <= stream.size() ? packet_words : stream.size();
         }
@@ -963,9 +1489,12 @@ Liverpool::Pm4LayoutKey Liverpool::MakePm4LayoutKey(
 }
 
 std::shared_ptr<const Liverpool::Pm4DescriptorPlan> Liverpool::BuildPm4DescriptorPlan(
-    const Pm4LayoutKey& key, std::span<const u32> stream) {
+    const Pm4LayoutKey& key, std::span<const u32> stream, bool* malformed) {
     constexpr u32 MaxCacheableWords = 64 * 1024;
     constexpr u32 MaxCacheablePackets = 4096;
+    if (malformed != nullptr) {
+        *malformed = false;
+    }
     if (stream.empty() || stream.size() != key.words ||
         stream.size() > MaxCacheableWords) {
         return {};
@@ -980,14 +1509,29 @@ std::shared_ptr<const Liverpool::Pm4DescriptorPlan> Liverpool::BuildPm4Descripto
         const u32 type = header->type;
         u32 packet_words = 1;
         u16 opcode = 0;
-        if (type == 3) {
+        if (type == 0) {
+            const u64 expanded_words = static_cast<u64>(header->type0.NumWords()) + 1;
+            if (expanded_words > stream.size() - offset) {
+                if (malformed != nullptr) {
+                    *malformed = true;
+                }
+                return {};
+            }
+            packet_words = static_cast<u32>(expanded_words);
+        } else if (type == 3) {
             const u64 expanded_words = static_cast<u64>(header->type3.NumWords()) + 1;
             if (expanded_words > stream.size() - offset) {
+                if (malformed != nullptr) {
+                    *malformed = true;
+                }
                 return {};
             }
             packet_words = static_cast<u32>(expanded_words);
             opcode = static_cast<u16>(static_cast<PM4ItOpcode>(header->type3.opcode));
         } else if (type != 2) {
+            if (malformed != nullptr) {
+                *malformed = true;
+            }
             return {};
         }
         if (plan->packets.size() == MaxCacheablePackets) {
@@ -1014,6 +1558,11 @@ bool Liverpool::ValidatePm4PacketDescriptor(
     if (type != descriptor.type) {
         return false;
     }
+    if (type == 0) {
+        const u64 expanded_words = static_cast<u64>(header->type0.NumWords()) + 1;
+        return expanded_words <= remaining_stream.size() &&
+               descriptor.packet_words == expanded_words && descriptor.opcode == 0;
+    }
     if (type == 2) {
         return descriptor.packet_words == 1 && descriptor.opcode == 0;
     }
@@ -1030,6 +1579,82 @@ bool Liverpool::ValidatePm4PacketDescriptor(
            static_cast<u16>(static_cast<PM4ItOpcode>(header->type3.opcode));
 }
 
+bool Liverpool::ValidatePm4DescriptorPlan(
+    const Pm4DescriptorPlan& plan, const std::span<const u32> stream) noexcept {
+    if (stream.empty() || plan.key.words != stream.size() || plan.packets.empty()) {
+        return false;
+    }
+
+    std::size_t offset_words = 0;
+    for (const auto& descriptor : plan.packets) {
+        if (offset_words >= stream.size() ||
+            !ValidatePm4PacketDescriptor(descriptor, offset_words,
+                                         stream.subspan(offset_words))) {
+            return false;
+        }
+        if (descriptor.packet_words > stream.size() - offset_words) {
+            return false;
+        }
+        offset_words += descriptor.packet_words;
+    }
+    return offset_words == stream.size();
+}
+
+std::shared_ptr<const Liverpool::Pm4DescriptorPlan> Liverpool::CapturePm4DescriptorPlan(
+    const Pm4LayoutKey& key, const std::span<const u32> stream, bool* malformed,
+    bool* layout_mismatch, const bool allow_layout_replacement) {
+    // Root submissions are captured by guest/HLE threads while the renderer
+    // can concurrently update its own descriptor cache. Keep this small cache
+    // thread-local: repeated layouts avoid allocation without a cross-thread
+    // lock or a data race with the renderer cache.
+    constexpr u32 CaptureCacheSets = 64;
+    constexpr u32 CaptureCacheWays = 2;
+    struct CaptureCache {
+        std::array<Pm4DescriptorCacheLine, CaptureCacheSets * CaptureCacheWays> lines{};
+        u64 clock{};
+    };
+    static thread_local CaptureCache cache{};
+
+    if (malformed != nullptr) {
+        *malformed = false;
+    }
+    if (layout_mismatch != nullptr) {
+        *layout_mismatch = false;
+    }
+    const u32 set = static_cast<u32>(key.coarse) & (CaptureCacheSets - 1);
+    const u32 first = set * CaptureCacheWays;
+    Pm4DescriptorCacheLine* victim = &cache.lines[first];
+    bool saw_layout_mismatch = false;
+    ++cache.clock;
+    for (u32 way = 0; way < CaptureCacheWays; ++way) {
+        auto& line = cache.lines[first + way];
+        if (line.plan && line.key == key && line.plan->key == key) {
+            if (ValidatePm4DescriptorPlan(*line.plan, stream)) {
+                line.last_use = cache.clock;
+                return line.plan;
+            }
+            saw_layout_mismatch = true;
+        }
+        if (!line.plan || line.last_use < victim->last_use) {
+            victim = &line;
+        }
+    }
+
+    if (layout_mismatch != nullptr) {
+        *layout_mismatch = saw_layout_mismatch;
+    }
+    auto plan = BuildPm4DescriptorPlan(key, stream, malformed);
+    // A colliding layout from the first snapshot is provisional. SubmitGfx
+    // recopies it immediately and only the structurally valid second snapshot
+    // may replace an older cache line.
+    if (plan && (!saw_layout_mismatch || allow_layout_replacement)) {
+        victim->key = key;
+        victim->plan = plan;
+        victim->last_use = cache.clock;
+    }
+    return plan;
+}
+
 std::shared_ptr<const Liverpool::Pm4DescriptorPlan> Liverpool::FindPm4DescriptorPlan(
     const Pm4LayoutKey& key, std::span<const u32> stream) {
     if (!VideoCore::IsManagedVulkanDriverOptimization()) {
@@ -1040,14 +1665,14 @@ std::shared_ptr<const Liverpool::Pm4DescriptorPlan> Liverpool::FindPm4Descriptor
     ++pm4_descriptor_cache_clock_;
     pm4_descriptor_cache_bytes_not_hashed_ += static_cast<u64>(stream.size_bytes());
     const auto log_metrics = [&] {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         const u64 lookups = pm4_descriptor_cache_hits_ + pm4_descriptor_cache_misses_;
         if ((lookups & 4095) == 0 && lookups != 0) {
             __android_log_print(
                 ANDROID_LOG_INFO, "LSX4Native",
-                "[EXECUTOR_PM4_DESCRIPTOR_CACHE] mode=layout-inline-v2 lookups=%llu "
-                "candidateHits=%llu misses=%llu inserts=%llu inlineMismatches=%llu "
-                "lookupBytes=%llu candidatePct=%.1f",
+                "[EXECUTOR_PM4_DESCRIPTOR_CACHE] mode=layout-prevalidated-v3 lookups=%llu "
+                "validatedHits=%llu misses=%llu inserts=%llu layoutRejects=%llu "
+                "lookupBytes=%llu hitPct=%.1f",
                 static_cast<unsigned long long>(lookups),
                 static_cast<unsigned long long>(pm4_descriptor_cache_hits_),
                 static_cast<unsigned long long>(pm4_descriptor_cache_misses_),
@@ -1064,10 +1689,14 @@ std::shared_ptr<const Liverpool::Pm4DescriptorPlan> Liverpool::FindPm4Descriptor
         if (!line.plan || line.key != key || line.plan->key != key) {
             continue;
         }
-        // The coarse key is only an O(1) candidate lookup. Its packet layout is
-        // intentionally not trusted here: each descriptor is checked against
-        // the actual immutable packet immediately before the cached metadata is
-        // consumed by the CE, graphics, or compute parser.
+        // The coarse key only selects a tiny candidate set. Validate the entire
+        // immutable stream before the parser can commit any register or memory
+        // side effect. Multiple layouts intentionally share a set/key, so a
+        // rejected way must not hide a later exact match.
+        if (!ValidatePm4DescriptorPlan(*line.plan, stream)) {
+            ++pm4_descriptor_cache_layout_mismatches_;
+            continue;
+        }
         line.last_use = pm4_descriptor_cache_clock_;
         ++pm4_descriptor_cache_hits_;
         VideoCore::RecordVulkanPm4Plan(true);
@@ -1135,7 +1764,8 @@ void Liverpool::RememberPm4DescriptorPlan(std::shared_ptr<const Pm4DescriptorPla
 
 bool Liverpool::CopyIndirectAtEncounter(Pm4Engine engine, VAddr address, u32 num_words,
                                         std::vector<u32>& owned,
-                                        const Pm4SubmissionStatePtr& state) const {
+                                        const Pm4SubmissionStatePtr& state,
+                                        const u32 depth) const {
     constexpr VAddr GpuAddressLimit = 1ULL << 40;
     constexpr u32 MaxIbWords = (1u << 20) - 1;
     constexpr u64 MaxSubmissionWords = 512_MB / sizeof(u32);
@@ -1159,7 +1789,7 @@ bool Liverpool::CopyIndirectAtEncounter(Pm4Engine engine, VAddr address, u32 num
         LOG_ERROR(Lib_GnmDriver,
                   "Rejecting nested PM4 IB: engine={}, reason={}, address={:#x}, words={}",
                   engine_name, reason, address, num_words);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         __android_log_print(ANDROID_LOG_ERROR, "LSX4Native",
                             "[EXECUTOR_PM4_IB_REJECTED] engine=%s reason=%s addr=0x%llx words=%u",
                             engine_name, reason, static_cast<unsigned long long>(address),
@@ -1185,6 +1815,13 @@ bool Liverpool::CopyIndirectAtEncounter(Pm4Engine engine, VAddr address, u32 num
     const bool gpu_modified = rasterizer && rasterizer->IsMemoryGpuModified(address, num_bytes);
     if (submit_snapshot != state->submit_snapshots.end() && !gpu_modified) {
         owned = submit_snapshot->second;
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        Pm4DiffTrace::Indirect("encounter-snapshot",
+                               ExecutorPm4DiffEngine(static_cast<u8>(engine)),
+                               state->diff_submit_sequence, depth, address, owned,
+                               gpu_modified, ExecutorPm4DiffAliasEpoch(),
+                               ExecutorPm4DiffWriteEpoch());
+#endif
         return true;
     }
     const bool already_accounted = submit_snapshot != state->submit_snapshots.end();
@@ -1204,6 +1841,13 @@ bool Liverpool::CopyIndirectAtEncounter(Pm4Engine engine, VAddr address, u32 num
     } else {
         submit_snapshot->second = owned;
     }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    Pm4DiffTrace::Indirect("encounter-copy",
+                           ExecutorPm4DiffEngine(static_cast<u8>(engine)),
+                           state->diff_submit_sequence, depth, address, owned,
+                           gpu_modified, ExecutorPm4DiffAliasEpoch(),
+                           ExecutorPm4DiffWriteEpoch());
+#endif
     return true;
 }
 
@@ -1236,19 +1880,22 @@ bool Liverpool::CopyGuestPm4Words(const VAddr address, const u32 num_words,
         gpu_modified && rasterizer->ReadMemory(address, num_bytes);
 
     owned.resize(num_words);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (memory->TryCopyBackingMemory(address, owned.data(), num_bytes)) {
-        static std::atomic<u64> backing_hits{0};
-        const u64 hits = backing_hits.fetch_add(1, std::memory_order_relaxed) + 1;
-        if ((hits & 4095u) == 0u) {
-            __android_log_print(
-                ANDROID_LOG_INFO, "LSX4Native",
-                "[EXECUTOR_PM4_BACKING_SNAPSHOT] hits=%llu addr=0x%llx bytes=%llu "
-                "gpuSynchronized=%u",
-                static_cast<unsigned long long>(hits),
-                static_cast<unsigned long long>(address),
-                static_cast<unsigned long long>(num_bytes),
-                gpu_backing_synchronized ? 1u : 0u);
+        if (!VideoCore::IsExecutorLiveQuiet()) {
+            static std::atomic<u64> backing_hits{0};
+            const u64 hits =
+                backing_hits.fetch_add(1, std::memory_order_relaxed) + 1;
+            if ((hits & 4095u) == 0u) {
+                __android_log_print(
+                    ANDROID_LOG_INFO, "LSX4Native",
+                    "[EXECUTOR_PM4_BACKING_SNAPSHOT] hits=%llu addr=0x%llx bytes=%llu "
+                    "gpuSynchronized=%u",
+                    static_cast<unsigned long long>(hits),
+                    static_cast<unsigned long long>(address),
+                    static_cast<unsigned long long>(num_bytes),
+                    gpu_backing_synchronized ? 1u : 0u);
+            }
         }
         return true;
     }
@@ -1268,9 +1915,25 @@ bool Liverpool::CopyGuestPm4Words(const VAddr address, const u32 num_words,
 }
 
 static bool TestWaitRegMemValue(const PM4CmdWaitRegMem& wait_reg_mem, u32 value);
-#ifdef __ANDROID__
-static const char* ExecutorReadWaitRegMemValue(const PM4CmdWaitRegMem& wait_reg_mem,
-                                               std::span<const u32> regs, u32* value);
+enum class ExecutorWaitValueSource : u8 {
+    Unresolved,
+    Always,
+    Register,
+    VoLabelAlias,
+    MemoryBacking,
+    MemoryReadable,
+};
+
+constexpr bool ExecutorWaitValueSourceIsManagedMemory(
+    const ExecutorWaitValueSource source) {
+    return source == ExecutorWaitValueSource::MemoryBacking ||
+           source == ExecutorWaitValueSource::MemoryReadable;
+}
+
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+static ExecutorWaitValueSource ExecutorReadWaitRegMemValue(
+    const PM4CmdWaitRegMem& wait_reg_mem, std::span<const u32> regs, u32* value);
+static const char* ExecutorWaitValueSourceName(ExecutorWaitValueSource source);
 #endif
 
 void Liverpool::InvalidateIndirectSnapshotsForWrite(const Pm4SubmissionStatePtr& state,
@@ -1294,7 +1957,7 @@ void Liverpool::InvalidateIndirectSnapshotsForWrite(const Pm4SubmissionStatePtr&
             ++it;
         }
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     // Completion writes are restricted to 4/8 bytes. Only buckets beginning
     // at most seven bytes before the modified range can overlap it.
     const VAddr earliest_completion =
@@ -1319,7 +1982,7 @@ void Liverpool::InvalidateIndirectSnapshotsForWrite(const Pm4SubmissionStatePtr&
 
 }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 void Liverpool::RecordCompletionWriteForExecutor(const Pm4SubmissionStatePtr& state,
                                                   Pm4Engine engine, VAddr address, u64 value,
                                                   u32 num_bytes, u64 gpu_tick) {
@@ -1330,28 +1993,41 @@ void Liverpool::RecordCompletionWriteForExecutor(const Pm4SubmissionStatePtr& st
     InvalidateIndirectSnapshotsForWrite(state, address, num_bytes);
     state->completion_writes[address].push_back(
         Pm4SubmissionState::CompletionWrite{address, value, gpu_tick, num_bytes, engine});
-    VideoCore::AccumulateReadbackOptimizationStats(
-        VideoCore::ReadbackOptimizationStats{.sidecar_labels = 1});
+    const bool collect_readback_stats = VideoCore::IsReadbackOptimizationStatsEnabled();
+    if (collect_readback_stats) {
+        VideoCore::AccumulateReadbackOptimizationStats(
+            VideoCore::ReadbackOptimizationStats{.sidecar_labels = 1});
+    }
     constexpr u64 PageSize = 4_KB;
+    const bool cpu_sidecar_only = ExecutorCpuSideCompletionLabels();
+    static std::atomic<bool> sidecar_mode_logged{false};
+    if (collect_readback_stats &&
+        !sidecar_mode_logged.exchange(true, std::memory_order_relaxed)) {
+        __android_log_print(
+            ANDROID_LOG_INFO, "LSX4Native",
+            "[EXECUTOR_COMPLETION_LABEL_SIDECAR] cpuOnly=%u pageProtection=%u",
+            cpu_sidecar_only ? 1u : 0u, cpu_sidecar_only ? 0u : 1u);
+    }
     {
         std::scoped_lock lock{executor_pending_completion_mutex};
-        ++executor_pending_completion_writes[ExecutorPendingCompletionWrite{
-            address, value, gpu_tick, num_bytes, engine}];
-        const VAddr first_page = Common::AlignDown(address, PageSize);
-        const VAddr last_page = Common::AlignDown(address + num_bytes - 1, PageSize);
-        for (VAddr page = first_page;; page += PageSize) {
-            if (rasterizer->IsMapped(page, PageSize)) {
-                auto& refs = executor_pending_completion_page_refs[page];
-                if (refs++ == 0) {
-                    // Publish the page protection while the sidecar reference
-                    // is still serialized. A fast GPU retirement must not be
-                    // able to untrack this page before the first track reaches
-                    // PageManager.
-                    rasterizer->TrackPendingCompletionRead(page, PageSize);
+        const ExecutorPendingCompletionWrite write{
+            address, value, gpu_tick, num_bytes, engine};
+        ++executor_pending_completion_writes[write];
+        if (!cpu_sidecar_only) {
+            ++executor_pending_completion_watched_writes[write];
+            const VAddr first_page = Common::AlignDown(address, PageSize);
+            const VAddr last_page =
+                Common::AlignDown(address + num_bytes - 1, PageSize);
+            for (VAddr page = first_page;; page += PageSize) {
+                if (rasterizer->IsMapped(page, PageSize)) {
+                    auto& refs = executor_pending_completion_page_refs[page];
+                    if (refs++ == 0) {
+                        rasterizer->TrackPendingCompletionRead(page, PageSize);
+                    }
                 }
-            }
-            if (page == last_page) {
-                break;
+                if (page == last_page) {
+                    break;
+                }
             }
         }
     }
@@ -1373,24 +2049,32 @@ void Liverpool::CompletePendingCompletionWriteForExecutor(VAddr address, u64 val
         const ExecutorPendingCompletionWrite key{address, value, gpu_tick, num_bytes, engine};
         const auto it = executor_pending_completion_writes.find(key);
         if (it != executor_pending_completion_writes.end()) {
-            const u32 completed_refs = it->second;
-            const VAddr first_page = Common::AlignDown(it->first.address, PageSize);
-            const VAddr last_page =
-                Common::AlignDown(it->first.address + it->first.num_bytes - 1, PageSize);
-            for (VAddr page = first_page;; page += PageSize) {
-                auto refs = executor_pending_completion_page_refs.find(page);
-                if (refs != executor_pending_completion_page_refs.end()) {
-                    ASSERT_MSG(refs->second >= completed_refs,
-                               "Pending completion page watcher underflow: refs={} completed={}",
-                               refs->second, completed_refs);
-                    refs->second -= completed_refs;
-                    if (refs->second == 0) {
-                        pages_to_untrack.push_back(page);
-                        executor_pending_completion_page_refs.erase(refs);
+            u32 watched_refs = 0;
+            if (const auto watched = executor_pending_completion_watched_writes.find(key);
+                watched != executor_pending_completion_watched_writes.end()) {
+                watched_refs = watched->second;
+                executor_pending_completion_watched_writes.erase(watched);
+            }
+            if (watched_refs != 0) {
+                const VAddr first_page = Common::AlignDown(it->first.address, PageSize);
+                const VAddr last_page = Common::AlignDown(
+                    it->first.address + it->first.num_bytes - 1, PageSize);
+                for (VAddr page = first_page;; page += PageSize) {
+                    auto refs = executor_pending_completion_page_refs.find(page);
+                    if (refs != executor_pending_completion_page_refs.end()) {
+                        ASSERT_MSG(
+                            refs->second >= watched_refs,
+                            "Pending completion page watcher underflow: refs={} completed={}",
+                            refs->second, watched_refs);
+                        refs->second -= watched_refs;
+                        if (refs->second == 0) {
+                            pages_to_untrack.push_back(page);
+                            executor_pending_completion_page_refs.erase(refs);
+                        }
                     }
-                }
-                if (page == last_page) {
-                    break;
+                    if (page == last_page) {
+                        break;
+                    }
                 }
             }
             executor_pending_completion_writes.erase(it);
@@ -1410,8 +2094,11 @@ u64 Liverpool::ConsumeCompletionWaitForExecutor(const Pm4SubmissionStatePtr& sta
         return 0;
     }
     const VAddr address = reinterpret_cast<VAddr>(wait.Address<u32*>());
-    if (auto bucket = state->completion_writes.find(address);
-        bucket != state->completion_writes.end()) {
+    const auto consume_submission_write = [&](const VAddr candidate) -> u64 {
+        auto bucket = state->completion_writes.find(candidate);
+        if (bucket == state->completion_writes.end()) {
+            return 0;
+        }
         auto& writes = bucket->second;
         for (auto it = writes.rbegin(); it != writes.rend(); ++it) {
             if (it->engine == engine &&
@@ -1424,23 +2111,69 @@ u64 Liverpool::ConsumeCompletionWaitForExecutor(const Pm4SubmissionStatePtr& sta
                 return tick;
             }
         }
-    }
+        return 0;
+    };
 
-    u64 dependency_tick = 0;
-    {
+    const auto find_pending_write = [&](const VAddr candidate) -> u64 {
+        u64 dependency_tick = 0;
         std::scoped_lock lock{executor_pending_completion_mutex};
         const ExecutorPendingCompletionWrite first{
-            address, 0, 0, 0, Pm4Engine::Graphics};
+            candidate, 0, 0, 0, Pm4Engine::Graphics};
         for (auto it = executor_pending_completion_writes.lower_bound(first);
-             it != executor_pending_completion_writes.end() && it->first.address == address;
+             it != executor_pending_completion_writes.end() &&
+             it->first.address == candidate;
              ++it) {
             const auto& pending = it->first;
             if (TestWaitRegMemValue(wait, static_cast<u32>(pending.value))) {
                 dependency_tick = std::max(dependency_tick, pending.gpu_tick);
             }
         }
+        return dependency_tick;
+    };
+
+    // Preserve the allocation-free exact-address path for normal packets.
+    if (const u64 tick = consume_submission_write(address); tick != 0) {
+        return tick;
     }
-    return dependency_tick;
+    if (const u64 tick = find_pending_write(address); tick != 0) {
+        return tick;
+    }
+
+    // Some PM4 producers use a mapped guest VA while the paired WAIT_REG_MEM
+    // names the same dmem object by physical address. Resolve that identity
+    // only after both exact sidecar lookups miss; no GPU readback or CPU wait
+    // is introduced.
+    auto* const memory = Core::Memory::Instance();
+    std::vector<VAddr> aliases;
+    if (memory == nullptr ||
+        !memory->FindMappedBackingAliases(address, sizeof(u32), aliases)) {
+        return 0;
+    }
+    for (const VAddr alias : aliases) {
+        if (alias == address) {
+            continue;
+        }
+        u64 tick = consume_submission_write(alias);
+        if (tick == 0) {
+            tick = find_pending_write(alias);
+        }
+        if (tick == 0) {
+            continue;
+        }
+        if (VideoCore::IsReadbackOptimizationStatsEnabled()) {
+            static std::atomic<u32> alias_hit_logs{0};
+            if (alias_hit_logs.fetch_add(1, std::memory_order_relaxed) < 16) {
+                __android_log_print(
+                    ANDROID_LOG_INFO, "LSX4Native",
+                    "[EXECUTOR_COMPLETION_ALIAS_HIT] physical=0x%llx alias=0x%llx tick=%llu",
+                    static_cast<unsigned long long>(address),
+                    static_cast<unsigned long long>(alias),
+                    static_cast<unsigned long long>(tick));
+            }
+        }
+        return tick;
+    }
+    return 0;
 }
 
 bool Liverpool::SynchronizeUntrackedMemoryWaitForExecutor(
@@ -1466,33 +2199,41 @@ bool Liverpool::SynchronizeUntrackedMemoryWaitForExecutor(
         rasterizer->ReadMemory(address, sizeof(value));
     }
 
-    const char* const source = ExecutorReadWaitRegMemValue(wait, regs.reg_array, &value);
+    const auto source = ExecutorReadWaitRegMemValue(wait, regs.reg_array, &value);
+    if (source == ExecutorWaitValueSource::Unresolved) {
+        return false;
+    }
     const bool resolved = TestWaitRegMemValue(wait, value);
-    static std::atomic<u32> log_budget{0};
-    const u32 ordinal = log_budget.fetch_add(1, std::memory_order_relaxed);
-    if (ordinal < 32 || (ordinal != 0 && (ordinal & (ordinal - 1)) == 0)) {
-        __android_log_print(
-            ANDROID_LOG_INFO, "LSX4Native",
-            "[EXECUTOR_UNTRACKED_MEMORY_WAIT_SYNC] n=%u addr=0x%llx value=0x%x ref=0x%x "
-            "mask=0x%x source=%s gpuModified=%u resolved=%u",
-            ordinal + 1, static_cast<unsigned long long>(address), value, wait.ref, wait.mask,
-            source, gpu_modified ? 1u : 0u, resolved ? 1u : 0u);
+    if (VideoCore::IsReadbackOptimizationStatsEnabled()) {
+        static std::atomic<u32> log_budget{0};
+        const u32 ordinal = log_budget.fetch_add(1, std::memory_order_relaxed);
+        if (ordinal < 32 || (ordinal != 0 && (ordinal & (ordinal - 1)) == 0)) {
+            __android_log_print(
+                ANDROID_LOG_INFO, "LSX4Native",
+                "[EXECUTOR_UNTRACKED_MEMORY_WAIT_SYNC] n=%u addr=0x%llx value=0x%x ref=0x%x "
+                "mask=0x%x source=%s gpuModified=%u resolved=%u",
+                ordinal + 1, static_cast<unsigned long long>(address), value, wait.ref, wait.mask,
+                ExecutorWaitValueSourceName(source), gpu_modified ? 1u : 0u,
+                resolved ? 1u : 0u);
+        }
     }
     return resolved;
 }
 #endif
 
 bool Liverpool::ResolvePendingCompletionReadForExecutor(VAddr address, u64 size) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (size == 0 ||
         address > std::numeric_limits<VAddr>::max() - size) {
         return false;
     }
 
     constexpr u64 PageSize = 4_KB;
+    const VAddr read_end = address + size;
     const VAddr first_read_page = Common::AlignDown(address, PageSize);
-    const VAddr last_read_page = Common::AlignDown(address + size - 1, PageSize);
+    const VAddr last_read_page = Common::AlignDown(read_end - 1, PageSize);
     u64 dependency_tick = 0;
+    u64 page_dependency_tick = 0;
     {
         std::scoped_lock lock{executor_pending_completion_mutex};
         for (const auto& [write, refs] : executor_pending_completion_writes) {
@@ -1500,50 +2241,77 @@ bool Liverpool::ResolvePendingCompletionReadForExecutor(VAddr address, u64 size)
             if (write.address > std::numeric_limits<VAddr>::max() - write.num_bytes) {
                 continue;
             }
-            const VAddr first_write_page = Common::AlignDown(write.address, PageSize);
-            const VAddr last_write_page =
-                Common::AlignDown(write.address + write.num_bytes - 1, PageSize);
-            if (first_read_page <= last_write_page &&
-                first_write_page <= last_read_page) {
+            const VAddr write_end = write.address + write.num_bytes;
+            if (address < write_end && write.address < read_end) {
                 dependency_tick = std::max(dependency_tick, write.gpu_tick);
             }
+            const VAddr first_write_page = Common::AlignDown(write.address, PageSize);
+            const VAddr last_write_page =
+                Common::AlignDown(write_end - 1, PageSize);
+            if (first_read_page <= last_write_page &&
+                first_write_page <= last_read_page) {
+                page_dependency_tick =
+                    std::max(page_dependency_tick, write.gpu_tick);
+            }
+        }
+    }
+    const bool collect_readback_stats = VideoCore::IsReadbackOptimizationStatsEnabled();
+    if (collect_readback_stats && dependency_tick == 0 && page_dependency_tick != 0 &&
+        size < PageSize) {
+        static std::atomic<u64> precise_waits_avoided{0};
+        const u64 avoided =
+            precise_waits_avoided.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (avoided <= 32 || (avoided & (avoided - 1)) == 0) {
+            __android_log_print(
+                ANDROID_LOG_INFO, "LSX4Native",
+                "[EXECUTOR_PENDING_COMPLETION_PRECISE] avoided=%llu "
+                "addr=0x%llx bytes=%llu pageTick=%llu",
+                static_cast<unsigned long long>(avoided),
+                static_cast<unsigned long long>(address),
+                static_cast<unsigned long long>(size),
+                static_cast<unsigned long long>(page_dependency_tick));
         }
     }
     if (dependency_tick == 0 || rasterizer == nullptr || IsRendererTerminal()) {
         return false;
     }
 
-    SendCommand<true>([this, dependency_tick] {
+    SendCommand<true>([this, dependency_tick, collect_readback_stats] {
         if (rasterizer == nullptr || IsRendererTerminal()) {
             return;
         }
         auto& scheduler = rasterizer->GetScheduler();
         FlushGpuCompletionBatchForExecutor(true, true);
-        const auto wait_start = std::chrono::steady_clock::now();
+        const auto wait_start = collect_readback_stats ? std::chrono::steady_clock::now()
+                                                       : std::chrono::steady_clock::time_point{};
         // The retirement runner performs the only Vulkan timeline wait and
         // publishes the CPU-side label before this condition is released.
         scheduler.WaitRetirement(dependency_tick);
-        const u64 wait_ns = static_cast<u64>(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now() - wait_start)
-                .count());
-        VideoCore::AccumulateReadbackOptimizationStats(
-            VideoCore::ReadbackOptimizationStats{
-                .cpu_wait_ns = wait_ns,
-                .sidecar_waits = 1,
-            });
+        if (collect_readback_stats) {
+            const u64 wait_ns = static_cast<u64>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - wait_start)
+                    .count());
+            VideoCore::AccumulateReadbackOptimizationStats(
+                VideoCore::ReadbackOptimizationStats{
+                    .cpu_wait_ns = wait_ns,
+                    .sidecar_waits = 1,
+                });
+        }
     });
-    const u64 read_flush_ordinal =
-        executor_pending_read_flushes.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (read_flush_ordinal <= 32 ||
-        (read_flush_ordinal & (read_flush_ordinal - 1)) == 0) {
-        __android_log_print(
-            ANDROID_LOG_INFO, "LSX4Native",
-            "[EXECUTOR_PENDING_COMPLETION_READ] n=%llu addr=0x%llx bytes=%llu tick=%llu "
-            "action=flush_wait_retirement",
-            static_cast<unsigned long long>(read_flush_ordinal),
-            static_cast<unsigned long long>(address), static_cast<unsigned long long>(size),
-            static_cast<unsigned long long>(dependency_tick));
+    if (collect_readback_stats) {
+        const u64 read_flush_ordinal =
+            executor_pending_read_flushes.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (read_flush_ordinal <= 32 ||
+            (read_flush_ordinal & (read_flush_ordinal - 1)) == 0) {
+            __android_log_print(
+                ANDROID_LOG_INFO, "LSX4Native",
+                "[EXECUTOR_PENDING_COMPLETION_READ] n=%llu addr=0x%llx bytes=%llu tick=%llu "
+                "action=flush_wait_retirement",
+                static_cast<unsigned long long>(read_flush_ordinal),
+                static_cast<unsigned long long>(address), static_cast<unsigned long long>(size),
+                static_cast<unsigned long long>(dependency_tick));
+        }
     }
     return true;
 #else
@@ -1552,7 +2320,7 @@ bool Liverpool::ResolvePendingCompletionReadForExecutor(VAddr address, u64 size)
 }
 
 void Liverpool::NotifyMemoryPublicationForExecutor(VAddr address, u64 size) noexcept {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     (void)address;
     if (size == 0 || executor_active_parked_waits.load(std::memory_order_acquire) == 0) {
         return;
@@ -1619,6 +2387,14 @@ void Liverpool::SnapshotCpuIndirectGraph(Pm4Engine engine, std::span<const u32> 
                     state->copied_words <= MaxSnapshotWords - num_words) {
                     std::vector<u32> child;
                     if (CopyGuestPm4Words(address, num_words, child)) {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+                        Pm4DiffTrace::Indirect(
+                            "submit-snapshot",
+                            ExecutorPm4DiffEngine(static_cast<u8>(engine)),
+                            state->diff_submit_sequence, depth + 1, address, child,
+                            gpu_modified_at_submit, ExecutorPm4DiffAliasEpoch(),
+                            ExecutorPm4DiffWriteEpoch());
+#endif
                         state->copied_words += num_words;
                         ++state->copied_nodes;
                         auto [it, inserted] =
@@ -1660,8 +2436,24 @@ static bool TestWaitRegMemValue(const PM4CmdWaitRegMem& wait_reg_mem, u32 value)
     }
 }
 
+static bool ValidateWaitRegMemPacket(const PM4CmdWaitRegMem& wait_reg_mem,
+                                     const size_t packet_words, const size_t register_count,
+                                     const bool require_me_engine) {
+    if (packet_words != sizeof(PM4CmdWaitRegMem) / sizeof(u32) ||
+        wait_reg_mem.function.Value() == PM4CmdWaitRegMem::Function::Reserved ||
+        (require_me_engine &&
+         wait_reg_mem.engine.Value() != PM4CmdWaitRegMem::Engine::Me)) {
+        return false;
+    }
+    if (wait_reg_mem.function.Value() == PM4CmdWaitRegMem::Function::Always ||
+        wait_reg_mem.mem_space.Value() == PM4CmdWaitRegMem::MemSpace::Memory) {
+        return true;
+    }
+    return wait_reg_mem.Reg() < register_count;
+}
+
 static bool LooksLikeAndroidHostPointer(const void* address) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     const uintptr_t raw = reinterpret_cast<uintptr_t>(address);
     return (raw >> 56) != 0 || raw >= (1ull << 48);
 #else
@@ -1669,49 +2461,73 @@ static bool LooksLikeAndroidHostPointer(const void* address) {
 #endif
 }
 
-#ifdef __ANDROID__
-static const char* ExecutorReadWaitRegMemValue(const PM4CmdWaitRegMem& wait_reg_mem,
-                                               std::span<const u32> regs, u32* value) {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+static const char* ExecutorWaitValueSourceName(const ExecutorWaitValueSource source) {
+    switch (source) {
+    case ExecutorWaitValueSource::Always:
+        return "always";
+    case ExecutorWaitValueSource::Register:
+        return "register";
+    case ExecutorWaitValueSource::VoLabelAlias:
+        return "vo_label_alias";
+    case ExecutorWaitValueSource::MemoryBacking:
+        return "memory_backing";
+    case ExecutorWaitValueSource::MemoryReadable:
+        return "memory_readable";
+    case ExecutorWaitValueSource::Unresolved:
+    default:
+        return "unresolved";
+    }
+}
+
+static ExecutorWaitValueSource ExecutorReadManagedWaitValue(const VAddr address, u32* value) {
+    if (address == 0 || value == nullptr) {
+        return ExecutorWaitValueSource::Unresolved;
+    }
+
+    auto* memory = Core::Memory::Instance();
+    if (memory == nullptr) {
+        return ExecutorWaitValueSource::Unresolved;
+    }
+    const auto guard = memory->AcquireSnapshotReadGuard();
+    if (memory->TryCopyBackingMemory(guard, address, value, sizeof(*value))) {
+        return ExecutorWaitValueSource::MemoryBacking;
+    }
+    if (memory->TryCopyReadableMemory(guard, address, value, sizeof(*value))) {
+        return ExecutorWaitValueSource::MemoryReadable;
+    }
+    return ExecutorWaitValueSource::Unresolved;
+}
+
+static ExecutorWaitValueSource ExecutorReadWaitRegMemValue(
+    const PM4CmdWaitRegMem& wait_reg_mem, std::span<const u32> regs, u32* value) {
     if (!value) {
-        return "invalid";
+        return ExecutorWaitValueSource::Unresolved;
+    }
+
+    if (wait_reg_mem.function.Value() == PM4CmdWaitRegMem::Function::Reserved) {
+        return ExecutorWaitValueSource::Unresolved;
+    }
+    if (wait_reg_mem.function.Value() == PM4CmdWaitRegMem::Function::Always) {
+        *value = 0;
+        return ExecutorWaitValueSource::Always;
     }
 
     if (wait_reg_mem.mem_space.Value() == PM4CmdWaitRegMem::MemSpace::Register) {
+        if (wait_reg_mem.Reg() >= regs.size()) {
+            return ExecutorWaitValueSource::Unresolved;
+        }
         *value = regs[wait_reg_mem.Reg()];
-        return "register";
+        return ExecutorWaitValueSource::Register;
     }
 
     const u64* wait_addr = wait_reg_mem.Address<u64*>();
     if (Libraries::VideoOut::ExecutorTryReadVoLabelAlias(wait_addr, value)) {
-        return "vo_label_alias";
+        return ExecutorWaitValueSource::VoLabelAlias;
     }
 
     const VAddr addr = reinterpret_cast<VAddr>(wait_addr);
-    auto* memory = Core::Memory::Instance();
-    if (memory && memory->IsValidMapping(addr, sizeof(u32))) {
-        memory->CopySparseMemory(addr, reinterpret_cast<u8*>(value), sizeof(u32));
-        return "memory_backing";
-    }
-
-    if (!LooksLikeAndroidHostPointer(wait_addr)) {
-        std::memcpy(value, wait_addr, sizeof(u32));
-        return "direct";
-    }
-
-    return "unresolved";
-}
-
-static u32 ExecutorReadMappedWaitValueFast(const u64* wait_addr) {
-    const auto raw = reinterpret_cast<uintptr_t>(wait_addr);
-    if ((raw & (alignof(u32) - 1)) != 0) {
-        u32 value{};
-        std::memcpy(&value, wait_addr, sizeof(value));
-        return value;
-    }
-
-    auto* const value_ptr =
-        reinterpret_cast<u32*>(const_cast<u64*>(wait_addr));
-    return std::atomic_ref<u32>{*value_ptr}.load(std::memory_order_acquire);
+    return ExecutorReadManagedWaitValue(addr, value);
 }
 #else
 bool ExecutorWriteFenceToCpuAddress(const char*, void* address, u64 data, u32 num_bytes) {
@@ -1735,6 +2551,15 @@ static const char* ExecutorReadWaitRegMemValue(const PM4CmdWaitRegMem& wait_reg_
 
 Liverpool::Liverpool() {
     num_counter_pairs = Libraries::Kernel::sceKernelIsNeoMode() ? 16 : 8;
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    // Compute queue initialization can complete before the first patched flip.
+    // Poll diagnostic requests before starting the consumer so those ASC
+    // submissions are observable too.
+    Pm4DiffTrace::PollRequestedResourceWriteWatchMarker();
+    if (Pm4DiffTrace::ConsumeArmMarker()) {
+        Pm4DiffTrace::Arm(Pm4DiffTrace::NextEpoch());
+    }
+#endif
     process_thread = std::jthread{std::bind_front(&Liverpool::Process, this)};
 }
 
@@ -1742,7 +2567,7 @@ Liverpool::~Liverpool() {
     process_thread.request_stop();
     submit_cv.notify_all();
     process_thread.join();
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ClearParkedMemoryWaitsForExecutor();
 #endif
 }
@@ -1758,7 +2583,7 @@ void Liverpool::MarkRendererTerminal(const char* where) noexcept {
     NotifyMemoryPublicationForExecutor(0, 1);
 }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 u64 Liverpool::ArmGpuCompletionTickForExecutor() {
     auto& scheduler = rasterizer->GetScheduler();
     const u64 current_tick = scheduler.CurrentTick();
@@ -1784,7 +2609,161 @@ void Liverpool::QueueGpuCompletionForExecutor(
     executor_completion_batch.emplace_back(std::move(completion));
 }
 
+void Liverpool::QueueTypedGpuCompletionForExecutor(
+    ExecutorGpuCompletionRecord completion) {
+    ASSERT_MSG(ExecutorTypedGpuCompletionBatchEnabled(),
+               "Typed GPU completion queued while candidate is disabled");
+    if (completion.gpu_tick == 0) {
+        ExecuteTypedGpuCompletionForExecutor(completion);
+        return;
+    }
+    if (executor_completion_batch_tick != 0 &&
+        executor_completion_batch_tick != completion.gpu_tick) {
+        PublishGpuCompletionBatchForExecutor();
+    }
+    executor_completion_batch_tick = completion.gpu_tick;
+    executor_typed_completion_batch.emplace_back(std::move(completion));
+
+    static std::atomic<bool> proof_logged{};
+    if (!proof_logged.exchange(true, std::memory_order_relaxed)) {
+        __android_log_print(
+            ANDROID_LOG_INFO, "LSX4Native",
+            "[EXECUTOR_TYPED_GPU_COMPLETION] active=1 recordBytes=%zu uniqueFunctionBytes=%zu",
+            sizeof(ExecutorGpuCompletionRecord), sizeof(Common::UniqueFunction<void>));
+    }
+}
+
+void Liverpool::ExecuteTypedGpuCompletionForExecutor(
+    const ExecutorGpuCompletionRecord& completion) {
+    const auto write_completion = [&](const char* source, const Pm4Engine engine) {
+        void* const address = reinterpret_cast<void*>(
+            static_cast<uintptr_t>(completion.address));
+        u64 value = completion.value;
+        u32 num_bytes = 0;
+        switch (static_cast<DataSelect>(completion.data_select)) {
+        case DataSelect::None:
+            return;
+        case DataSelect::Data32Low:
+            num_bytes = sizeof(u32);
+            value = static_cast<u32>(value);
+            break;
+        case DataSelect::Data64:
+            num_bytes = sizeof(u64);
+            break;
+        case DataSelect::GpuClock64:
+            num_bytes = sizeof(u64);
+            value = GetGpuClock64();
+            break;
+        case DataSelect::PerfCounter:
+            num_bytes = sizeof(u64);
+            value = GetGpuPerfCounter();
+            break;
+        default:
+            UNREACHABLE_MSG("Typed GPU completion has unsupported data selector {}",
+                            completion.data_select);
+        }
+        if (!ExecutorWriteFenceToCpuAddress(source, address, value, num_bytes)) {
+            return;
+        }
+        if (completion.invalidate_snapshot && completion.state) {
+            InvalidateIndirectSnapshotsForWrite(
+                completion.state, completion.address, num_bytes);
+        }
+        CompletePendingCompletionWriteForExecutor(
+            completion.address, value, engine, num_bytes,
+            completion.gpu_tick);
+    };
+
+    switch (completion.kind) {
+    case ExecutorGpuCompletionKind::GraphicsEos:
+        write_completion("eos", Pm4Engine::Graphics);
+        return;
+    case ExecutorGpuCompletionKind::GraphicsEop: {
+        write_completion("eop", Pm4Engine::Graphics);
+        switch (static_cast<InterruptSelect>(completion.interrupt_select)) {
+        case InterruptSelect::None:
+            return;
+        case InterruptSelect::IrqOnly:
+            ASSERT(completion.data_select == static_cast<u32>(DataSelect::None));
+            [[fallthrough]];
+        case InterruptSelect::IrqWhenWriteConfirm:
+            ExecutorEopTraceIrqSignal(
+                completion.trace_dcb, completion.trace_dcb_dw,
+                completion.trace_offset_dw, completion.interrupt_select,
+                completion.data_select, completion.address);
+            Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxEop);
+            return;
+        default:
+            UNREACHABLE_MSG("Typed EOP completion has unsupported interrupt selector {}",
+                            completion.interrupt_select);
+        }
+    }
+    case ExecutorGpuCompletionKind::ComputeRelease:
+        write_completion("release_mem", Pm4Engine::Compute);
+        [[fallthrough]];
+    case ExecutorGpuCompletionKind::ComputeIrq:
+        switch (static_cast<InterruptSelect>(completion.interrupt_select)) {
+        case InterruptSelect::None:
+            return;
+        case InterruptSelect::IrqUndocumented:
+        case InterruptSelect::IrqWhenWriteConfirm:
+            Platform::IrqC::Instance()->Signal(
+                static_cast<Platform::InterruptId>(completion.pipe_id));
+            return;
+        default:
+            UNREACHABLE_MSG("Typed RELEASE_MEM completion has unsupported interrupt selector {}",
+                            completion.interrupt_select);
+        }
+    }
+    UNREACHABLE();
+}
+
+void Liverpool::PublishTypedGpuCompletionBatchForExecutor() {
+    if ((executor_typed_completion_batch.empty() &&
+         executor_completion_batch.empty()) ||
+        rasterizer == nullptr) {
+        return;
+    }
+    const u64 gpu_tick = executor_completion_batch_tick;
+    auto completions = std::move(executor_typed_completion_batch);
+    executor_typed_completion_batch.clear();
+    // Keep a fail-safe for any future completion producer that has not yet
+    // been converted to the closed typed set.
+    auto fallback_completions = std::move(executor_completion_batch);
+    executor_completion_batch.clear();
+    executor_completion_batch_tick = 0;
+    const bool collect_readback_stats = VideoCore::IsReadbackOptimizationStatsEnabled();
+    const auto queued_at = collect_readback_stats ? std::chrono::steady_clock::now()
+                                                  : std::chrono::steady_clock::time_point{};
+    rasterizer->GetScheduler().DeferPriorityOperationAt(
+        gpu_tick,
+        [this, gpu_tick, queued_at, collect_readback_stats,
+         completions = std::move(completions),
+         fallback_completions = std::move(fallback_completions)]() mutable {
+            if (collect_readback_stats) {
+                VideoCore::RecordReadbackTimelineRetirement(gpu_tick);
+                VideoCore::AccumulateReadbackOptimizationStats(
+                    VideoCore::ReadbackOptimizationStats{
+                        .gpu_completion_ns = static_cast<u64>(
+                            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now() - queued_at)
+                                .count()),
+                    });
+            }
+            for (const auto& completion : completions) {
+                ExecuteTypedGpuCompletionForExecutor(completion);
+            }
+            for (auto& completion : fallback_completions) {
+                completion();
+            }
+        });
+}
+
 void Liverpool::PublishGpuCompletionBatchForExecutor() {
+    if (ExecutorTypedGpuCompletionBatchEnabled()) {
+        PublishTypedGpuCompletionBatchForExecutor();
+        return;
+    }
     if (executor_completion_batch.empty() || rasterizer == nullptr) {
         return;
     }
@@ -1792,17 +2771,22 @@ void Liverpool::PublishGpuCompletionBatchForExecutor() {
     auto completions = std::move(executor_completion_batch);
     executor_completion_batch.clear();
     executor_completion_batch_tick = 0;
-    const auto queued_at = std::chrono::steady_clock::now();
+    const bool collect_readback_stats = VideoCore::IsReadbackOptimizationStatsEnabled();
+    const auto queued_at = collect_readback_stats ? std::chrono::steady_clock::now()
+                                                  : std::chrono::steady_clock::time_point{};
     rasterizer->GetScheduler().DeferPriorityOperationAt(
-        gpu_tick, [gpu_tick, queued_at, completions = std::move(completions)]() mutable {
-            VideoCore::RecordReadbackTimelineRetirement(gpu_tick);
-            VideoCore::AccumulateReadbackOptimizationStats(
-                VideoCore::ReadbackOptimizationStats{
-                    .gpu_completion_ns = static_cast<u64>(
-                        std::chrono::duration_cast<std::chrono::nanoseconds>(
-                            std::chrono::steady_clock::now() - queued_at)
-                            .count()),
-                });
+        gpu_tick, [gpu_tick, queued_at, collect_readback_stats,
+                   completions = std::move(completions)]() mutable {
+            if (collect_readback_stats) {
+                VideoCore::RecordReadbackTimelineRetirement(gpu_tick);
+                VideoCore::AccumulateReadbackOptimizationStats(
+                    VideoCore::ReadbackOptimizationStats{
+                        .gpu_completion_ns = static_cast<u64>(
+                            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now() - queued_at)
+                                .count()),
+                    });
+            }
             for (auto& completion : completions) {
                 completion();
             }
@@ -1814,6 +2798,34 @@ void Liverpool::OrderGpuWorkAfterCompletionForExecutor(const u64 gpu_tick) {
         return;
     }
     rasterizer->CompletionWaitBarrier(gpu_tick);
+}
+
+bool Liverpool::IsGpuThread() const noexcept {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    const uintptr_t command_thread_token =
+        gpu_command_thread_token.load(std::memory_order_acquire);
+    if (command_thread_token != 0 &&
+        command_thread_token == ExecutorCurrentThreadToken()) {
+        if (!executor_gpu_thread_token_first_hit) {
+            executor_gpu_thread_token_first_hit = true;
+            __android_log_print(
+                ANDROID_LOG_INFO, "LSX4Native",
+                "[EXECUTOR_GPU_THREAD_TOKEN] firstHit=1 ownerIdentity=1 "
+                "signalAltStackStable=1 emulatedTlsLookup=0");
+        }
+        return true;
+    }
+    // The owner marker survives entry into the alternate signal stack without
+    // confusing independent Liverpool instances. It remains the byte-for-byte
+    // OFF control and fallback for callers outside the token-owned interval.
+    if (gpu_command_thread_owner == this) {
+        return true;
+    }
+    const int tid = gpu_command_tid.load(std::memory_order_acquire);
+    return tid != 0 && tid == static_cast<int>(LSX4_GPU_HOST_TID());
+#else
+    return std::this_thread::get_id() == gpu_id;
+#endif
 }
 
 void Liverpool::FlushGpuCompletionBatchForExecutor(bool force, bool synchronization_wait) {
@@ -1842,7 +2854,7 @@ void Liverpool::FlushGpuCompletionBatchForExecutor(bool force, bool synchronizat
 #endif
 
 void Liverpool::FlushForPresentationForExecutor() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     SendCommand<true>([this] {
         if (rasterizer == nullptr || IsRendererTerminal()) {
             return;
@@ -1890,18 +2902,28 @@ void Liverpool::WaitRasterizerIdleForExecutor() {
 void Liverpool::ProcessCommands() {
     while (num_commands) {
         Common::UniqueFunction<void> callback{};
+        u64 command_epoch{};
         {
             std::scoped_lock lk{submit_mutex};
-            callback = std::move(command_queue.front());
+            command_epoch = command_queue.front().first;
+            callback = std::move(command_queue.front().second);
             command_queue.pop();
             --num_commands;
         }
-#ifdef __ANDROID__
-        if (rasterizer) {
+        // Adaptive CPU/GPU synchronization can wait for bounded queue
+        // backpressure. Wake producers after every retirement; notifying
+        // only when the whole queue drains would make Adaptive serialize a
+        // steady stream almost as strongly as Accurate.
+        if (Common::GetCpuTuningPolicy().cpu_gpu_sync == 1) {
+            submit_cv.notify_all();
+        }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        if (rasterizer && !IsRendererTerminal()) {
             rasterizer->FlushPendingGnmDmaTransfers();
         }
 #endif
         callback();
+        completed_command_epoch = command_epoch;
     }
 }
 
@@ -1916,7 +2938,7 @@ bool Liverpool::PublishSubmit(u32 qid, Task::Handle handle, u32* published_submi
         }
 
         auto& queue = mapped_queues[qid];
-        queue.submits.emplace(handle);
+        queue.submits.emplace(handle, published_command_epoch);
         submit_ready_mask.fetch_or(u64{1} << qid, std::memory_order_release);
 
         const u32 required_queue_count = qid + 1;
@@ -1933,7 +2955,7 @@ bool Liverpool::PublishSubmit(u32 qid, Task::Handle handle, u32* published_submi
     return true;
 }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 void Liverpool::ParkMemoryWaitForExecutor(const u32 queue_id,
                                           const PM4CmdWaitRegMem& wait,
                                           const bool gpu_publication_deferred) {
@@ -1946,6 +2968,7 @@ void Liverpool::ParkMemoryWaitForExecutor(const u32 queue_id,
     if (!parked.active) {
         ++executor_parked_wait_count;
         executor_active_parked_waits.fetch_add(1, std::memory_order_release);
+        g_executor_parked_label_seq[queue_id & 63] = ExecutorPublishedLabelSeq();
     }
     if (rasterizer != nullptr) {
         rasterizer->TrackMemoryWaitWrite(address, sizeof(u32));
@@ -2015,10 +3038,24 @@ void Liverpool::RefreshParkedMemoryWaitsForExecutor() {
         if (rasterizer != nullptr) {
             rasterizer->TrackMemoryWaitWrite(parked.address, sizeof(u32));
         }
-        const u32 value = ExecutorReadMappedWaitValueFast(
-            reinterpret_cast<const u64*>(parked.address));
-        const u32 masked_value = value & parked.mask;
-        const bool satisfied = [&] {
+        u32 value{};
+        const auto source = ExecutorReadManagedWaitValue(parked.address, &value);
+        if (source == ExecutorWaitValueSource::Unresolved) {
+            static std::atomic<u32> unresolved_parked_logs{0};
+            if (unresolved_parked_logs.fetch_add(1, std::memory_order_relaxed) < 16) {
+                __android_log_print(
+                    ANDROID_LOG_ERROR, "LSX4Native",
+                    "[EXECUTOR_PM4_WAIT_UNMAPPED] engine=parked queue=%u addr=0x%llx",
+                    queue_id, static_cast<unsigned long long>(parked.address));
+            }
+            // Wake the owning coroutine. Its safe refresh will abort only this
+            // stale submission instead of leaving the queue parked forever.
+            ReleaseParkedMemoryWaitForExecutor(queue_id);
+            submit_ready_mask.fetch_or(queue_bit, std::memory_order_release);
+            continue;
+        }
+        const auto satisfied_by = [&parked](const u32 sample) {
+            const u32 masked_value = sample & parked.mask;
             switch (static_cast<PM4CmdWaitRegMem::Function>(parked.function)) {
             case PM4CmdWaitRegMem::Function::Always:
                 return true;
@@ -2038,13 +3075,169 @@ void Liverpool::RefreshParkedMemoryWaitsForExecutor() {
             default:
                 return false;
             }
-        }();
+        };
+        bool satisfied = satisfied_by(value);
         if (!satisfied) {
-            continue;
+            // A label another queue released is recorded at packet time but only
+            // reaches memory when the GPU retires it. The waiting queue's own
+            // sidecar lookup orders its work after that completion on the GPU.
+            std::scoped_lock pending_lock{executor_pending_completion_mutex};
+            const ExecutorPendingCompletionWrite first{parked.address, 0, 0, 0,
+                                                       Pm4Engine::Graphics};
+            for (auto it = executor_pending_completion_writes.lower_bound(first);
+                 it != executor_pending_completion_writes.end() &&
+                 it->first.address == parked.address;
+                 ++it) {
+                if (satisfied_by(static_cast<u32>(it->first.value))) {
+                    satisfied = true;
+                    break;
+                }
+            }
+        }
+        if (!satisfied &&
+            ExecutorPublishedLabelSince(parked.address, g_executor_parked_label_seq[queue_id & 63],
+                                        satisfied_by)) {
+            static std::atomic<u32> latched_logs{0};
+            if (latched_logs.fetch_add(1, std::memory_order_relaxed) < 32) {
+                std::fprintf(stderr,
+                             "[LSX4_PARKED_WAIT_LATCHED] queue=%u addr=0x%llx ref=0x%x value=0x%x\n",
+                             queue_id, static_cast<unsigned long long>(parked.address),
+                             parked.reference, value);
+            }
+            satisfied = true;
+            ExecutorForcedWaitPass(queue_id).store(true, std::memory_order_release);
+        }
+        if (!satisfied) {
+            // Every queue parked on memory that never changes is a deadlock the
+            // real GPU cannot reach (its queues run independently). Release the
+            // wait after a bound so the frame continues instead of freezing.
+            static std::array<u64, NumTotalQueues> parked_since_ms{};
+            static std::array<VAddr, NumTotalQueues> parked_since_address{};
+            static std::atomic<u32> forced_release_logs{0};
+            static std::array<bool, NumTotalQueues> parked_flushed{};
+            static std::array<u64, NumTotalQueues> parked_unlocked_ms{};
+            static std::array<std::pair<VAddr, u64>, 16> recent_forced{};
+            static std::atomic<u32> parked_unlock_logs{0};
+            static std::atomic<u64> parked_flush_count{0};
+            const u64 now_ms = static_cast<u64>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch())
+                    .count());
+            if (parked_since_address[queue_id] != parked.address ||
+                parked_since_ms[queue_id] == 0) {
+                parked_since_address[queue_id] = parked.address;
+                parked_since_ms[queue_id] = now_ms;
+                parked_flushed[queue_id] = false;
+                parked_unlocked_ms[queue_id] = 0;
+                continue;
+            }
+            const u64 runnable = submit_ready_mask.load(std::memory_order_acquire) &
+                                 ~executor_parked_memory_wait_mask;
+            if (runnable != 0) {
+                g_executor_gpu_waits_on_cpu.store(false, std::memory_order_release);
+                continue;
+            }
+            const u64 parked_ms = now_ms - parked_since_ms[queue_id];
+            // Labels the other queue already released can still sit in an
+            // unsubmitted command buffer; submit it before treating the wait as stuck.
+            if (!parked_flushed[queue_id] && parked_ms >= 2) {
+                parked_flushed[queue_id] = true;
+                parked_flush_count.fetch_add(1, std::memory_order_relaxed);
+                FlushGpuCompletionBatchForExecutor(true, true);
+                continue;
+            }
+            if (parked_ms >= 4 &&
+                ExecutorTakeRecentPublishedLabel(parked.address, now_ms, satisfied_by)) {
+                static std::atomic<u32> pulse_logs{0};
+                if (pulse_logs.fetch_add(1, std::memory_order_relaxed) < 32) {
+                    std::fprintf(stderr,
+                                 "[LSX4_PARKED_WAIT_PULSE] queue=%u addr=0x%llx ref=0x%x "
+                                 "value=0x%x parkedMs=%llu\n",
+                                 queue_id, static_cast<unsigned long long>(parked.address),
+                                 parked.reference, value,
+                                 static_cast<unsigned long long>(parked_ms));
+                }
+                parked_since_ms[queue_id] = 0;
+                parked_since_address[queue_id] = 0;
+                parked_flushed[queue_id] = false;
+                parked_unlocked_ms[queue_id] = 0;
+                ExecutorForcedWaitPass(queue_id).store(true, std::memory_order_release);
+                ReleaseParkedMemoryWaitForExecutor(queue_id);
+                submit_ready_mask.fetch_or(queue_bit, std::memory_order_release);
+                ++executor_parked_wait_wake_count;
+                g_executor_gpu_waits_on_cpu.store(false, std::memory_order_release);
+                continue;
+            }
+            // No queue can move, so the GPU waits on the CPU. The submission lock
+            // set by sceGnmSubmitDone would hold that CPU thread until the GPU goes
+            // idle, which a real PS4 never does; signal idle so the guest can
+            // submit the work that releases this wait.
+            if (parked_ms >= 3 && now_ms - parked_unlocked_ms[queue_id] >= 3) {
+                if (parked_unlocked_ms[queue_id] == 0 &&
+                    parked_unlock_logs.fetch_add(1, std::memory_order_relaxed) < 32) {
+                    std::fprintf(stderr,
+                                 "[LSX4_PARKED_GPU_UNLOCK] queue=%u addr=0x%llx ref=0x%x "
+                                 "value=0x%x parkedMs=%llu\n",
+                                 queue_id, static_cast<unsigned long long>(parked.address),
+                                 parked.reference, value,
+                                 static_cast<unsigned long long>(parked_ms));
+                }
+                parked_unlocked_ms[queue_id] = now_ms;
+                Platform::IrqC::Instance()->Signal(Platform::InterruptId::GpuIdle);
+                if (!g_executor_gpu_waits_on_cpu.exchange(true, std::memory_order_acq_rel)) {
+                    submit_cv.notify_all();
+                }
+            }
+            const bool repeat_release = std::ranges::any_of(
+                recent_forced, [&](const std::pair<VAddr, u64>& entry) {
+                    return entry.first == parked.address && now_ms - entry.second < 2000;
+                });
+            if (parked_ms < (repeat_release ? 8u : 100u)) {
+                continue;
+            }
+            {
+                auto* slot = &recent_forced[0];
+                for (auto& entry : recent_forced) {
+                    if (entry.first == parked.address) {
+                        slot = &entry;
+                        break;
+                    }
+                    if (entry.second < slot->second) {
+                        slot = &entry;
+                    }
+                }
+                *slot = {parked.address, now_ms};
+            }
+            if (forced_release_logs.fetch_add(1, std::memory_order_relaxed) < 32) {
+                std::fprintf(stderr,
+                             "[LSX4_PARKED_WAIT_FORCED] queue=%u addr=0x%llx func=%u ref=0x%x "
+                             "mask=0x%x value=0x%x parkedMs=%llu submits=%u flushes=%llu\n",
+                             queue_id, static_cast<unsigned long long>(parked.address),
+                             parked.function, parked.reference, parked.mask, value,
+                             static_cast<unsigned long long>(now_ms - parked_since_ms[queue_id]),
+                             num_submits.load(std::memory_order_acquire),
+                             static_cast<unsigned long long>(
+                                 parked_flush_count.load(std::memory_order_relaxed)));
+            }
+            parked_since_ms[queue_id] = 0;
+            parked_since_address[queue_id] = 0;
+            parked_flushed[queue_id] = false;
+            parked_unlocked_ms[queue_id] = 0;
+            // The released queue may produce what the others wait for; give them
+            // a full bound again instead of releasing them in the same stall.
+            for (u32 other = 0; other < NumTotalQueues; ++other) {
+                if (other != queue_id && parked_since_ms[other] != 0) {
+                    parked_since_ms[other] = now_ms;
+                    parked_flushed[other] = false;
+                    parked_unlocked_ms[other] = 0;
+                }
+            }
+            ExecutorForcedWaitPass(queue_id).store(true, std::memory_order_release);
         }
         ReleaseParkedMemoryWaitForExecutor(queue_id);
         submit_ready_mask.fetch_or(queue_bit, std::memory_order_release);
         ++executor_parked_wait_wake_count;
+        g_executor_gpu_waits_on_cpu.store(false, std::memory_order_release);
     }
 }
 #endif
@@ -2059,7 +3252,7 @@ u32 Liverpool::RecountQueuedSubmits() {
         const u32 queued = static_cast<u32>(queue.submits.size());
         actual_submits += queued;
         if (queued != 0
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             && (executor_parked_memory_wait_mask & (u64{1} << qid)) == 0
 #endif
         ) {
@@ -2069,7 +3262,7 @@ u32 Liverpool::RecountQueuedSubmits() {
 
     submit_ready_mask.store(actual_ready_mask, std::memory_order_release);
     const u32 reported_submits = num_submits.exchange(actual_submits, std::memory_order_release);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (reported_submits != actual_submits && (ExecutorTracePm4() || ExecutorLiveGnmChecks())) {
         __android_log_print(ANDROID_LOG_WARN, "EXECUTOR",
                             "[EXECUTOR_GNM_THREAD] submit_invariant_recount reported=%u actual=%u "
@@ -2083,32 +3276,187 @@ u32 Liverpool::RecountQueuedSubmits() {
     return actual_submits;
 }
 
+namespace {
+#if defined(__APPLE__)
+// Apply a QoS tier to the game's own threads (named by the guest) so the
+// scheduler prefers performance cores for them.
+int ClaudeApplyGuestThreadQos(bool interactive) {
+    thread_act_array_t threads = nullptr;
+    mach_msg_type_number_t count = 0;
+    if (task_threads(mach_task_self(), &threads, &count) != KERN_SUCCESS) return -1;
+    int applied = 0;
+    for (mach_msg_type_number_t i = 0; i < count; ++i) {
+        pthread_t pthread = pthread_from_mach_thread_np(threads[i]);
+        char name[64]{};
+        if (pthread != nullptr) pthread_getname_np(pthread, name, sizeof(name));
+        const bool game = (std::strncmp(name, "Thread", 6) == 0 && name[6] >= '0' && name[6] <= '9') ||
+                          std::strcmp(name, "Frame Submission") == 0 ||
+                          std::strcmp(name, "Game:Main") == 0;
+        if (game) {
+            thread_qos_policy_data_t policy{};
+            policy.qos_tier = interactive ? THREAD_QOS_USER_INTERACTIVE : THREAD_QOS_DEFAULT;
+            policy.tier_importance = 0;
+            if (thread_policy_set(threads[i], THREAD_QOS_POLICY,
+                                  reinterpret_cast<thread_policy_t>(&policy),
+                                  THREAD_QOS_POLICY_COUNT) == KERN_SUCCESS) {
+                ++applied;
+            }
+        }
+        mach_port_deallocate(mach_task_self(), threads[i]);
+    }
+    vm_deallocate(mach_task_self(), reinterpret_cast<vm_address_t>(threads),
+                  count * sizeof(thread_act_t));
+    return applied;
+}
+#endif
+struct ClaudeGpuCommStats {
+    bool enabled = [] {
+        const char* value = std::getenv("EXECUTOR_CLAUDE_GPUCOMM_STATS");
+        return value && value[0] == '1';
+    }();
+    std::chrono::steady_clock::time_point window = std::chrono::steady_clock::now();
+    u64 idle_ns{}, commands_ns{}, queues_ns{}, admission_ns{}, loops{}, command_calls{};
+    u64 last_admission_ns{}, last_completion_ns{}, last_untracked_ns{}, last_parked_ns{};
+    u64 last_guest_submits{}, last_tick{};
+    u64 last_cpu_ns{};
+};
+u64 ClaudeThreadCpuNs() {
+    timespec ts{};
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+    return static_cast<u64>(ts.tv_sec) * 1'000'000'000ull + static_cast<u64>(ts.tv_nsec);
+}
+u64 ClaudeNs(std::chrono::steady_clock::time_point begin) {
+    return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now() - begin)
+                                .count());
+}
+} // namespace
+
 void Liverpool::Process(std::stop_token stoken) {
     Common::SetCurrentThreadName("shadPS4:GpuCommandProcessor");
-#ifdef __ANDROID__
-    (void)Common::ApplyCurrentThreadAffinity(
+    ClaudeGpuCommStats claude_stats;
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    bool executor_graphics_affinity_exact = Common::ApplyCurrentThreadAffinity(
         Common::ThreadAffinityClass::GraphicsDriver);
+    auto executor_graphics_affinity_retry_at =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds{250};
+    auto executor_graphics_affinity_retry_delay = std::chrono::milliseconds{250};
+    u32 executor_graphics_affinity_retry_count = 0;
 #endif
     gpu_id = std::this_thread::get_id();
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    const Liverpool* const previous_gpu_command_thread_owner =
+        gpu_command_thread_owner;
+    gpu_command_thread_owner = this;
+    SCOPE_EXIT {
+        gpu_command_thread_owner = previous_gpu_command_thread_owner;
+    };
+    const bool executor_gpu_thread_token_enabled =
+        ExecutorGpuThreadTokenEnabled();
+    const uintptr_t previous_gpu_command_thread_token =
+        executor_gpu_thread_token_enabled
+            ? gpu_command_thread_token.exchange(
+                  ExecutorCurrentThreadToken(), std::memory_order_acq_rel)
+            : 0;
+    SCOPE_EXIT {
+        if (executor_gpu_thread_token_enabled) {
+            gpu_command_thread_token.store(previous_gpu_command_thread_token,
+                                           std::memory_order_release);
+        }
+    };
+    gpu_command_tid.store(static_cast<int>(LSX4_GPU_HOST_TID()),
+                          std::memory_order_release);
+    SCOPE_EXIT {
+        gpu_command_tid.store(0, std::memory_order_release);
+    };
+#endif
     std::array<Task::Handle, NumTotalQueues> active_tasks{};
-#ifdef __ANDROID__
-    u32 terminal_poll_counter = 0;
+    std::array<u64, NumTotalQueues> active_task_command_epochs{};
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     u64 processed_wait_generation =
         executor_wait_event_generation.load(std::memory_order_acquire);
 #endif
 
     while (!stoken.stop_requested()) {
+#if defined(LSX4_APPLE_RUNTIME)
+        // iOS rejects GPU work committed from the background and reports the
+        // device lost. The lifecycle pause stops guest threads; hold the command
+        // processor as well until the app is active again.
+        if (DebugState.IsGuestThreadsPaused()) {
+            static std::atomic<u32> lifecycle_hold_logs{0};
+            if (lifecycle_hold_logs.fetch_add(1, std::memory_order_relaxed) < 16) {
+                std::fprintf(stderr, "[LSX4_GPU_LIFECYCLE_HOLD] engine=command_processor\n");
+            }
+            while (DebugState.IsGuestThreadsPaused() && !stoken.stop_requested() &&
+                   !IsRendererTerminal()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds{5});
+            }
+        }
+#endif
+        if (claude_stats.enabled) {
+            const auto now = std::chrono::steady_clock::now();
+            const u64 window_ns = ClaudeNs(claude_stats.window);
+            if (window_ns >= 2'000'000'000ull) {
+                const u64 tick = rasterizer ? rasterizer->GetScheduler().CurrentTick() : 0;
+                std::fprintf(stderr,
+                    "[CLAUDE_GPUCOMM] windowMs=%.0f idle=%.1f%% commands=%.1f%% queues=%.1f%% "
+                    "admissionWait=%.1f%% completionWaitMs=%.1f untrackedWaitMs=%.1f "
+                    "parkedSleepMs=%.1f loops=%llu commandCalls=%llu guestSubmits=%llu hostTicks=%llu cpu=%.1f%%\n",
+                    window_ns / 1e6, 100.0 * claude_stats.idle_ns / window_ns,
+                    100.0 * claude_stats.commands_ns / window_ns,
+                    100.0 * claude_stats.queues_ns / window_ns,
+                    100.0 * (executor_admission_wait_ns - claude_stats.last_admission_ns) / window_ns,
+                    (executor_completion_wait_stall_ns - claude_stats.last_completion_ns) / 1e6,
+                    (executor_untracked_wait_stall_ns - claude_stats.last_untracked_ns) / 1e6,
+                    (executor_parked_event_sleep_ns - claude_stats.last_parked_ns) / 1e6,
+                    static_cast<unsigned long long>(claude_stats.loops),
+                    static_cast<unsigned long long>(claude_stats.command_calls),
+                    static_cast<unsigned long long>(executor_guest_submit_count -
+                                                    claude_stats.last_guest_submits),
+                    static_cast<unsigned long long>(tick - claude_stats.last_tick),
+                    100.0 * (ClaudeThreadCpuNs() - claude_stats.last_cpu_ns) / window_ns);
+                claude_stats.last_cpu_ns = ClaudeThreadCpuNs();
+                claude_stats.window = now;
+                claude_stats.idle_ns = claude_stats.commands_ns = claude_stats.queues_ns = 0;
+                claude_stats.loops = claude_stats.command_calls = 0;
+                claude_stats.last_admission_ns = executor_admission_wait_ns;
+                claude_stats.last_completion_ns = executor_completion_wait_stall_ns;
+                claude_stats.last_untracked_ns = executor_untracked_wait_stall_ns;
+                claude_stats.last_parked_ns = executor_parked_event_sleep_ns;
+                claude_stats.last_guest_submits = executor_guest_submit_count;
+                claude_stats.last_tick = tick;
+            }
+        }
         {
+            const auto idle_begin = std::chrono::steady_clock::now();
             std::unique_lock lk{submit_mutex};
             Common::CondvarWait(submit_cv, lk, stoken,
                                 [this] { return num_commands || num_submits || submit_done; });
+            if (claude_stats.enabled) claude_stats.idle_ns += ClaudeNs(idle_begin);
         }
         if (stoken.stop_requested()) {
             break;
         }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        if (!executor_graphics_affinity_exact &&
+            executor_graphics_affinity_retry_count < 8) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= executor_graphics_affinity_retry_at) {
+                executor_graphics_affinity_exact =
+                    Common::ApplyCurrentThreadAffinity(
+                        Common::ThreadAffinityClass::GraphicsDriver);
+                ++executor_graphics_affinity_retry_count;
+                executor_graphics_affinity_retry_delay = std::min(
+                    executor_graphics_affinity_retry_delay * 2,
+                    std::chrono::milliseconds{4000});
+                executor_graphics_affinity_retry_at =
+                    now + executor_graphics_affinity_retry_delay;
+            }
+        }
+#endif
 
         SCOPE_EXIT {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             if (rasterizer && ExecutorBoundedRasterizerPipeline()) {
                 auto& scheduler = rasterizer->GetScheduler();
                 const auto retire_front = [this] {
@@ -2144,11 +3492,66 @@ void Liverpool::Process(std::stop_token stoken) {
         curr_qid = -1;
 
         while (num_submits || num_commands) {
-            ProcessCommands();
+            ++claude_stats.loops;
+#if defined(__APPLE__)
+            {
+                static const int qos_mode = [] {
+                    const char* value = std::getenv("EXECUTOR_CLAUDE_GPUCOMM_QOS");
+                    return value ? std::atoi(value) : 0;
+                }();
+                static int qos_applied = -1;
+                if (qos_mode != 0) {
+                    if (qos_applied < 0) {
+                        std::fprintf(stderr, "[CLAUDE_GPUCOMM_QOS] initial=0x%x mode=%d\n",
+                                     static_cast<unsigned>(qos_class_self()), qos_mode);
+                    }
+                    const int want = qos_mode == 1 ||
+                                     (static_cast<long long>(std::time(nullptr)) / 5) % 2 == 0;
+                    if (want != qos_applied) {
+                        pthread_set_qos_class_self_np(
+                            want ? QOS_CLASS_USER_INTERACTIVE : QOS_CLASS_DEFAULT, 0);
+                        qos_applied = want;
+                    }
+                }
+                static const int guest_qos_mode = [] {
+                    const char* value = std::getenv("EXECUTOR_CLAUDE_GUEST_QOS");
+                    return value ? std::atoi(value) : 0;
+                }();
+                static int guest_qos_applied = -1;
+                static long long guest_qos_second = 0;
+                if (guest_qos_mode != 0) {
+                    const long long now_second = static_cast<long long>(std::time(nullptr));
+                    const int want = guest_qos_mode == 1 || (now_second / 5) % 2 == 0;
+                    // Re-apply every 5 s too: the game creates threads after boot.
+                    if (want != guest_qos_applied || now_second - guest_qos_second >= 5) {
+                        const int applied = ClaudeApplyGuestThreadQos(want != 0);
+                        if (guest_qos_applied < 0) {
+                            std::fprintf(stderr, "[CLAUDE_GUEST_QOS] mode=%d applied=%d\n",
+                                         guest_qos_mode, applied);
+                        }
+                        guest_qos_applied = want;
+                        guest_qos_second = now_second;
+                    }
+                }
+            }
+#endif
+            {
+                const auto commands_begin = std::chrono::steady_clock::now();
+                const bool had_commands = num_commands.load(std::memory_order_acquire) != 0;
+                ProcessCommands();
+                if (claude_stats.enabled && had_commands) {
+                    claude_stats.commands_ns += ClaudeNs(commands_begin);
+                    ++claude_stats.command_calls;
+                }
+            }
             if (num_submits.load(std::memory_order_acquire) == 0) {
                 break;
             }
-#ifdef __ANDROID__
+            const auto queues_begin = std::chrono::steady_clock::now();
+            SCOPE_EXIT {
+                if (claude_stats.enabled) claude_stats.queues_ns += ClaudeNs(queues_begin);
+            };
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             const u64 current_wait_generation =
                 executor_wait_event_generation.load(std::memory_order_acquire);
             if (executor_parked_memory_wait_mask != 0 &&
@@ -2158,12 +3561,7 @@ void Liverpool::Process(std::stop_token stoken) {
             }
 #endif
 
-#ifdef __ANDROID__
-            const bool renderer_terminal =
-                ((terminal_poll_counter++ & 63u) == 0u) && IsRendererTerminal();
-#else
             const bool renderer_terminal = IsRendererTerminal();
-#endif
             if (renderer_terminal) {
                 {
                     std::unique_lock submit_lock{submit_mutex};
@@ -2179,10 +3577,11 @@ void Liverpool::Process(std::stop_token stoken) {
                             }
                         }
                         active_tasks[qid] = {};
+                        active_task_command_epochs[qid] = 0;
                     }
                     num_submits.store(0, std::memory_order_release);
                     submit_ready_mask.store(0, std::memory_order_release);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                     executor_completion_flush_pending = false;
                     ClearParkedMemoryWaitsForExecutor();
 #endif
@@ -2197,12 +3596,12 @@ void Liverpool::Process(std::stop_token stoken) {
             const u64 valid_queue_mask = (u64{1} << queue_count) - 1;
             u64 ready_mask =
                 submit_ready_mask.load(std::memory_order_acquire) & valid_queue_mask
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                 & ~executor_parked_memory_wait_mask
 #endif
                 ;
             if (ready_mask == 0) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                 if (executor_parked_memory_wait_mask != 0) {
                     const u64 observed_wait_generation =
                         executor_wait_event_generation.load(std::memory_order_acquire);
@@ -2216,7 +3615,10 @@ void Liverpool::Process(std::stop_token stoken) {
                     if (ready_mask == 0) {
                         const auto sleep_begin = std::chrono::steady_clock::now();
                         std::unique_lock wait_lock{submit_mutex};
-                        submit_cv.wait(wait_lock, [this, observed_wait_generation, &stoken] {
+                        // Timed so the parked-wait watchdog in
+                        // RefreshParkedMemoryWaitsForExecutor keeps running.
+                        submit_cv.wait_for(wait_lock, std::chrono::milliseconds{5},
+                                           [this, observed_wait_generation, &stoken] {
                             return stoken.stop_requested() ||
                                    executor_wait_event_generation.load(
                                        std::memory_order_acquire) !=
@@ -2241,7 +3643,7 @@ void Liverpool::Process(std::stop_token stoken) {
             if (ready_mask == 0) {
                 const u32 reported_submits = num_submits.load(std::memory_order_acquire);
                 const u32 actual_submits = RecountQueuedSubmits();
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                 if ((ExecutorTracePm4() || ExecutorLiveGnmChecks()) &&
                     reported_submits == actual_submits && actual_submits != 0) {
                     __android_log_print(
@@ -2256,7 +3658,7 @@ void Liverpool::Process(std::stop_token stoken) {
                 }
                 ready_mask =
                     submit_ready_mask.load(std::memory_order_acquire) & valid_queue_mask
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                     & ~executor_parked_memory_wait_mask
 #endif
                     ;
@@ -2274,7 +3676,7 @@ void Liverpool::Process(std::stop_token stoken) {
                                                              ? ready_at_or_after
                                                              : ready_mask));
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             const u64 selected_queue_bit = u64{1} << curr_qid;
             if ((executor_parked_memory_wait_mask & selected_queue_bit) != 0) {
                 submit_ready_mask.fetch_and(~selected_queue_bit, std::memory_order_acq_rel);
@@ -2294,22 +3696,34 @@ void Liverpool::Process(std::stop_token stoken) {
                     if (task) {
                         submit_ready_mask.fetch_or(queue_bit, std::memory_order_release);
                         active_tasks[curr_qid] = task;
+                        active_task_command_epochs[curr_qid] =
+                            queue.submits.front_required_command_epoch();
                     } else {
                         continue;
                     }
                 } else {
                     active_tasks[curr_qid] = task;
+                    active_task_command_epochs[curr_qid] =
+                        queue.submits.front_required_command_epoch();
                 }
             }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             if (ExecutorTracePm4()) {
                 __android_log_print(ANDROID_LOG_INFO, "EXECUTOR",
                                     "[EXECUTOR_GNM_THREAD] before_task_resume q=%d submits=%u commands=%u",
                                     curr_qid, num_submits.load(), num_commands.load());
             }
 #endif
+            // A command can be queued after ProcessCommands() while this loop
+            // is selecting a submit. Commands published before a submit are
+            // ordering barriers for that submit, so restart at the loop head
+            // instead of allowing the task to overtake them.
+            if (completed_command_epoch < active_task_command_epochs[curr_qid] ||
+                num_commands.load(std::memory_order_acquire) != 0) {
+                continue;
+            }
             task.resume();
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             if (ExecutorTracePm4()) {
                 __android_log_print(ANDROID_LOG_INFO, "EXECUTOR",
                                     "[EXECUTOR_GNM_THREAD] after_task_resume q=%d done=%u submits=%u commands=%u",
@@ -2319,7 +3733,7 @@ void Liverpool::Process(std::stop_token stoken) {
 #endif
 
             if (task.done()) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                 if (ExecutorTracePm4()) {
                     __android_log_print(ANDROID_LOG_INFO, "EXECUTOR",
                                         "[EXECUTOR_GNM_THREAD] before_task_destroy q=%d submits=%u",
@@ -2327,11 +3741,12 @@ void Liverpool::Process(std::stop_token stoken) {
                 }
 #endif
                 active_tasks[curr_qid] = {};
-#ifdef __ANDROID__
+                active_task_command_epochs[curr_qid] = 0;
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                 ReleaseParkedMemoryWaitForExecutor(curr_qid);
 #endif
                 task.destroy();
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                 ++executor_guest_submit_count;
                 if (ExecutorTracePm4()) {
                     __android_log_print(ANDROID_LOG_INFO, "EXECUTOR",
@@ -2356,7 +3771,7 @@ void Liverpool::Process(std::stop_token stoken) {
                                "Liverpool submit counter underflow");
                     remaining_submits =
                         num_submits.fetch_sub(1, std::memory_order_release) - 1;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                     if (ExecutorTracePm4()) {
                         __android_log_print(ANDROID_LOG_INFO, "EXECUTOR",
                                             "[EXECUTOR_GNM_THREAD] after_submit_decrement q=%d submits=%u commands=%u submit_done=%u",
@@ -2365,8 +3780,11 @@ void Liverpool::Process(std::stop_token stoken) {
                     }
 #endif
                 }
+                if (Common::GetCpuTuningPolicy().cpu_gpu_sync == 1) {
+                    submit_cv.notify_all();
+                }
                 if (remaining_submits == 0) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                     if (!submit_done) {
                         FlushGpuCompletionBatchForExecutor(false, false);
                     }
@@ -2378,7 +3796,7 @@ void Liverpool::Process(std::stop_token stoken) {
         }
 
         if (submit_done) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             if (ExecutorTracePm4()) {
                 __android_log_print(ANDROID_LOG_INFO, "EXECUTOR",
                                     "[EXECUTOR_GNM_THREAD] before_submit_done_tail rasterizer=%u",
@@ -2387,11 +3805,11 @@ void Liverpool::Process(std::stop_token stoken) {
 #endif
             VideoCore::EndCapture();
             if (rasterizer && !IsRendererTerminal()) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                 PublishGpuCompletionBatchForExecutor();
 #endif
                 rasterizer->OnSubmit();
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                 if (ExecutorBoundedRasterizerPipeline()) {
                     // A guest GNM submit is not a Vulkan publication boundary.
                     // Keep the current command buffer/render scope alive until
@@ -2404,21 +3822,22 @@ void Liverpool::Process(std::stop_token stoken) {
                     // the same primary command buffer so a 10-15-submit frame
                     // no longer incurs an extra vkEnd/vkBegin/queue-submit in
                     // its middle.
-                    constexpr u32 MaxDeferredSubmitBoundaries = 64;
+                    const u32 max_deferred_submit_boundaries =
+                        rasterizer->MaximumDeferredGuestSubmitBoundaries();
                     ++executor_deferred_submit_boundaries;
                     if (executor_deferred_submit_boundaries >=
-                        MaxDeferredSubmitBoundaries) {
+                        max_deferred_submit_boundaries) {
                         FlushGpuCompletionBatchForExecutor(true, false);
                     }
                 } else {
                     FlushGpuCompletionBatchForExecutor(true, false);
                 }
 #endif
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                 const bool bounded_pipeline = ExecutorBoundedRasterizerPipeline();
                 auto& scheduler = rasterizer->GetScheduler();
 #endif
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                 if (bounded_pipeline) {
                     const u64 current_tick = scheduler.CurrentTick();
                     const u64 latest_submitted_tick = current_tick > 1 ? current_tick - 1 : 0;
@@ -2437,7 +3856,7 @@ void Liverpool::Process(std::stop_token stoken) {
                 }
 #endif
             }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             if (ExecutorTracePm4()) {
                 __android_log_print(ANDROID_LOG_INFO, "EXECUTOR",
                                     "[EXECUTOR_GNM_THREAD] after_submit_done_tail");
@@ -2448,9 +3867,10 @@ void Liverpool::Process(std::stop_token stoken) {
                 submit_done = false;
                 submit_cv.notify_all();
             }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             ++executor_submit_done_frame_count;
-            if ((executor_submit_done_frame_count & 15u) == 0u && rasterizer != nullptr) {
+            if ((executor_submit_done_frame_count & 15u) == 0u && rasterizer != nullptr &&
+                !VideoCore::IsExecutorLiveQuiet()) {
                 const u64 scheduler_tick = rasterizer->GetScheduler().CurrentTick();
                 const u64 guest_delta =
                     executor_guest_submit_count - executor_metrics_last_guest_submits;
@@ -2566,7 +3986,7 @@ void Liverpool::Process(std::stop_token stoken) {
             }
 #endif
         } else {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             if (!ExecutorEopWaitBatchingV2()) {
                 FlushGpuCompletionBatchForExecutor(false, false);
             }
@@ -2628,13 +4048,23 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb,
                    descriptor_plan->packets[descriptor_cursor].offset_words < offset_words) {
                 ++descriptor_cursor;
             }
-            if (descriptor_cursor < descriptor_plan->packets.size() &&
-                ValidatePm4PacketDescriptor(descriptor_plan->packets[descriptor_cursor],
-                                            offset_words, ccb)) {
-                cached_descriptor = &descriptor_plan->packets[descriptor_cursor];
-            } else {
+            if (descriptor_cursor < descriptor_plan->packets.size()) {
+                const auto& descriptor = descriptor_plan->packets[descriptor_cursor];
+                if (descriptor.offset_words == offset_words &&
+                    descriptor.packet_words <= ccb.size()) {
+                    cached_descriptor = &descriptor;
+                }
+            }
+            if (cached_descriptor == nullptr) {
+                // The immutable stream was fully checked before parsing. Do
+                // not reinterpret a payload word as a header if control flow
+                // lands anywhere other than a proven packet boundary.
                 ++pm4_descriptor_cache_layout_mismatches_;
-                descriptor_plan.reset();
+                state->abort = true;
+                LOG_ERROR(Lib_GnmDriver,
+                          "Validated CE PM4 plan lost packet boundary at dword {}",
+                          offset_words);
+                break;
             }
         }
         const u32 type = cached_descriptor ? cached_descriptor->type : header->type;
@@ -2657,6 +4087,20 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb,
         const PM4ItOpcode opcode = cached_descriptor
                                        ? static_cast<PM4ItOpcode>(cached_descriptor->opcode)
                                        : header->type3.opcode;
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        if (Pm4DiffTrace::Active()) {
+            const auto packet = ccb.first(packet_words);
+            const u64 packet_hash = Pm4DiffTrace::HashWords(packet, 0x5041434b4554ull);
+            state->diff_packet_prefix = Pm4DiffTrace::ExtendPrefix(
+                state->diff_packet_prefix, packet_hash, 3u, static_cast<u32>(opcode),
+                static_cast<u32>(packet_words));
+            Pm4DiffTrace::Packet(
+                Pm4DiffTrace::Engine::Constant, state->diff_submit_sequence, ib_depth,
+                ++state->diff_semantic_sequence, 3u, static_cast<u32>(opcode), packet,
+                state->diff_packet_prefix, ExecutorPm4DiffAliasEpoch(),
+                ExecutorPm4DiffWriteEpoch());
+        }
+#endif
         const auto* it_body = reinterpret_cast<const u32*>(header) + 1;
         switch (opcode) {
         case PM4ItOpcode::Nop: {
@@ -2694,9 +4138,32 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb,
             if (off < heap_size) {
                 const u32 clamped = std::min(sz, heap_size - off);
                 void* const destination = dump_const->Address<void*>();
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+                Pm4DiffTrace::CeDump(
+                    state->diff_submit_sequence,
+                    reinterpret_cast<VAddr>(destination), off, clamped,
+                    cblock.constants_heap.data() + off,
+                    ExecutorPm4DiffAliasEpoch(), ExecutorPm4DiffWriteEpoch());
+                // CE writes guest-visible memory from GpuComm. Preflight the
+                // entire contiguous range once, before bionic memcpy touches
+                // watched PTEs page by page. This preserves buffer/texture
+                // cache coherence while avoiding a signal + recursive cache
+                // invalidation for every 4 KiB of every frame.
+                VideoCore::PageManager::PrepareBulkGuestWrite(
+                    reinterpret_cast<VAddr>(destination), clamped);
+                VideoCore::PageManager::EnterBulkGuestWrite(
+                    reinterpret_cast<VAddr>(destination), clamped);
+                VideoCore::BeginBulkGuestWrite(
+                    reinterpret_cast<VAddr>(destination), clamped);
+#endif
                 memcpy(destination, cblock.constants_heap.data() + off, clamped);
                 InvalidateIndirectSnapshotsForWrite(
                     state, reinterpret_cast<VAddr>(destination), clamped);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+                VideoCore::PageManager::LeaveBulkGuestWrite(
+                    reinterpret_cast<VAddr>(destination), clamped);
+                VideoCore::EndBulkGuestWrite();
+#endif
             }
             break;
         }
@@ -2724,7 +4191,8 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb,
             const u32 num_words = indirect_buffer->ib_size.Value();
             const bool chain = indirect_buffer->chain.Value() != 0;
             std::vector<u32> child;
-            if (!CopyIndirectAtEncounter(Pm4Engine::Constant, address, num_words, child, state)) {
+            if (!CopyIndirectAtEncounter(Pm4Engine::Constant, address, num_words, child, state,
+                                         ib_depth + 1)) {
                 break;
             }
             if (chain) {
@@ -2774,7 +4242,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                                            std::vector<u32> owned_dcb,
                                            std::vector<u32> owned_ccb,
                                            Pm4SubmissionStatePtr state, u32 ib_depth,
-                                           Task* inherited_ce_task, VAddr logical_dcb_base) {
+                                           Task* inherited_ce_task, VAddr logical_dcb_base,
+                                           std::shared_ptr<const Pm4DescriptorPlan>
+                                               captured_root_plan) {
     if (!owned_dcb.empty()) {
         dcb = std::span<const u32>{owned_dcb};
     }
@@ -2796,8 +4266,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
     }
     u32 chain_hops = 0;
 
-#ifdef __ANDROID__
-    static const bool kTracePm4 = std::getenv("EXECUTOR_TRACE_PM4") != nullptr;
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    const bool kTracePm4 = ExecutorTracePm4();
     const bool kLiveChecks = ExecutorLiveGnmChecks();
     ExecutorPm4LiveSummary exec_live_summary{};
     if (kTracePm4) {
@@ -2833,6 +4303,17 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
     }
     const bool host_markers_enabled = rasterizer && Config::getVkHostMarkersEnabled();
     const bool guest_markers_enabled = rasterizer && Config::getVkGuestMarkersEnabled();
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    const auto trace_pm4_diff_draw = [&](const PM4ItOpcode draw_opcode) {
+        Pm4DiffTrace::ProbeRequestedResourceWriteWatch(regs);
+        Pm4DiffTrace::Draw(
+            state->diff_submit_sequence, ib_depth, state->diff_semantic_sequence,
+            static_cast<u32>(draw_opcode), regs, state->diff_packet_prefix,
+            GraphicsStateGeneration(), GraphicsShaderProgramGeneration(),
+            GraphicsShaderUserDataGeneration(),
+            ExecutorPm4DiffAliasEpoch(), ExecutorPm4DiffWriteEpoch());
+    };
+#endif
 
     auto base_addr = reinterpret_cast<uintptr_t>(dcb.data());
     std::shared_ptr<const Pm4DescriptorPlan> descriptor_plan;
@@ -2844,25 +4325,53 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
         descriptor_cursor = 0;
         const bool immutable_stream = !owned_dcb.empty() && dcb.data() == owned_dcb.data() &&
                                       dcb.size() == owned_dcb.size();
+        if (captured_root_plan) {
+            // SubmitGfx built or fully matched this plan against the exact
+            // owned vector before the guest could reuse its DCB. Moving the
+            // vector into the coroutine preserves both bytes and allocation,
+            // so consuming that plan needs no second packet scan here.
+            if (immutable_stream && captured_root_plan->key.engine == Pm4Engine::Graphics &&
+                captured_root_plan->key.words == dcb.size()) {
+                descriptor_plan = std::move(captured_root_plan);
+                return;
+            }
+            captured_root_plan.reset();
+        }
         if (!VideoCore::IsManagedVulkanDriverOptimization() ||
             !Pm4DescriptorCacheEnabled() || !immutable_stream || dcb.empty() ||
             dcb.size() > std::numeric_limits<u32>::max()) {
             return;
         }
+        bool malformed = false;
         const auto layout_key = MakePm4LayoutKey(Pm4Engine::Graphics, dcb);
         descriptor_plan = FindPm4DescriptorPlan(layout_key, dcb);
-        if (!descriptor_plan && AdmitPm4DescriptorPlanBuild(layout_key)) {
-            descriptor_candidate = BuildPm4DescriptorPlan(layout_key, dcb);
+        if (!descriptor_plan) {
+            descriptor_candidate = BuildPm4DescriptorPlan(layout_key, dcb, &malformed);
+            // A cache miss is rare, and the builder has already validated
+            // every packet boundary. Use that immutable plan for this
+            // submission rather than parsing the same stream unchecked.
+            descriptor_plan = descriptor_candidate;
+        }
+        if (malformed) {
+            state->abort = true;
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+            __android_log_print(
+                ANDROID_LOG_ERROR, "LSX4Native",
+                "[EXECUTOR_PM4_SNAPSHOT_REJECTED] engine=graphics addr=0x%llx words=%u "
+                "reason=malformed-immutable-snapshot",
+                static_cast<unsigned long long>(logical_dcb_base),
+                static_cast<u32>(dcb.size()));
+#endif
         }
     };
     bind_descriptor_plan();
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     bool gnm_dma_batch_open = false;
     const auto flush_gnm_dma_batch = [&] {
         if (!gnm_dma_batch_open) {
             return;
         }
-        if (rasterizer) {
+        if (rasterizer && !IsRendererTerminal()) {
             rasterizer->FlushPendingGnmDmaTransfers();
         }
         gnm_dma_batch_open = false;
@@ -2870,7 +4379,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
     u32 eop_trace_dcb_dw = static_cast<u32>(dcb.size());
     ExecutorEopTraceParserBegin(base_addr, eop_trace_dcb_dw);
 #endif
-    while (!dcb.empty() && !state->abort) {
+    while (!dcb.empty() && !state->abort && !IsRendererTerminal()) {
         ProcessCommands();
 
         const auto* header = reinterpret_cast<const PM4Header*>(dcb.data());
@@ -2882,18 +4391,36 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                    descriptor_plan->packets[descriptor_cursor].offset_words < offset_words) {
                 ++descriptor_cursor;
             }
-            if (descriptor_cursor < descriptor_plan->packets.size() &&
-                ValidatePm4PacketDescriptor(descriptor_plan->packets[descriptor_cursor],
-                                            offset_words, dcb)) {
-                cached_descriptor = &descriptor_plan->packets[descriptor_cursor];
-            } else {
+            if (descriptor_cursor < descriptor_plan->packets.size()) {
+                const auto& descriptor = descriptor_plan->packets[descriptor_cursor];
+                if (descriptor.offset_words == offset_words &&
+                    descriptor.packet_words <= dcb.size()) {
+                    cached_descriptor = &descriptor;
+                }
+            }
+            if (cached_descriptor == nullptr) {
                 ++pm4_descriptor_cache_layout_mismatches_;
-                descriptor_plan.reset();
+                state->abort = true;
+                LOG_ERROR(Lib_GnmDriver,
+                          "Validated graphics PM4 plan lost packet boundary at dword {}",
+                          offset_words);
+                break;
             }
         }
         const u32 type = cached_descriptor ? cached_descriptor->type : header->type;
         size_t packet_words = 1;
-        if (type == 3) {
+        if (type == 0) {
+            packet_words = cached_descriptor
+                               ? cached_descriptor->packet_words
+                               : static_cast<size_t>(header->type0.NumWords()) + 1;
+            if (packet_words > dcb.size()) {
+                state->abort = true;
+                LOG_ERROR(Lib_GnmDriver,
+                          "Truncated graphics PM4 type-0 packet: packet words={}, remaining words={}",
+                          packet_words, dcb.size());
+                break;
+            }
+        } else if (type == 3) {
             packet_words = cached_descriptor
                                ? cached_descriptor->packet_words
                                : static_cast<size_t>(header->type3.NumWords()) + 1;
@@ -2908,7 +4435,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
 
         switch (type) {
         default:
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             {
                 const auto* const base = reinterpret_cast<const u32*>(base_addr);
                 const auto* const current = dcb.data();
@@ -2932,19 +4459,27 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             LOG_ERROR(Lib_GnmDriver, "Wrong PM4 type {}", type);
             break;
         case 0:
-#ifdef __ANDROID__
-            __android_log_print(ANDROID_LOG_ERROR, "LSX4Native",
-                                "[EXECUTOR_PM4_TYPE0_REJECTED] base=0x%x words=%u "
-                                "remainingDw=%zu next=%08x",
-                                header->type0.base.Value(), header->type0.NumWords(), dcb.size(),
-                                dcb.size() > 1 ? dcb[1] : 0u);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+            {
+                static std::atomic<u32> type0_logs{0};
+                if (type0_logs.fetch_add(1, std::memory_order_relaxed) < 16) {
+                    __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
+                                        "[EXECUTOR_PM4_TYPE0] base=0x%x words=%u "
+                                        "remainingDw=%zu value0=%08x",
+                                        header->type0.base.Value(), header->type0.NumWords(),
+                                        dcb.size(), dcb.size() > 1 ? dcb[1] : 0u);
+                }
+            }
 #endif
-            state->abort = true;
-            LOG_ERROR(Lib_GnmDriver, "Unimplemented PM4 type 0, base reg: {}, size: {}",
-                      header->type0.base.Value(), header->type0.NumWords());
-            break;
+            if (ExecutorSafeRegArrayWrite(
+                    regs.reg_array.data(), Regs::NumRegs, header->type0.base.Value(), header + 1,
+                    header->type0.NumWords(), "type0")) {
+                NotifyGraphicsStateChanged();
+            }
+            dcb = NextPacket(dcb, packet_words);
+            continue;
         case 2:
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             flush_gnm_dma_batch();
 #endif
             dcb = NextPacket(dcb, 1);
@@ -2954,7 +4489,30 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             const PM4ItOpcode opcode = cached_descriptor
                                            ? static_cast<PM4ItOpcode>(cached_descriptor->opcode)
                                            : header->type3.opcode;
-#ifdef __ANDROID__
+            switch (ClaudeApplyDepthPrepassElision(opcode, header, regs)) {
+            case ClaudeDepthPrepassAction::Skip:
+                dcb = NextPacket(dcb, packet_words);
+                continue;
+            case ClaudeDepthPrepassAction::StateChanged:
+                NotifyGraphicsStateChanged();
+                break;
+            case ClaudeDepthPrepassAction::Draw:
+                break;
+            }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+            if (Pm4DiffTrace::Active()) {
+                const auto packet = dcb.first(packet_words);
+                const u64 packet_hash =
+                    Pm4DiffTrace::HashWords(packet, 0x5041434b4554ull);
+                state->diff_packet_prefix = Pm4DiffTrace::ExtendPrefix(
+                    state->diff_packet_prefix, packet_hash, 3u,
+                    static_cast<u32>(opcode), static_cast<u32>(packet_words));
+                Pm4DiffTrace::Packet(
+                    Pm4DiffTrace::Engine::Graphics, state->diff_submit_sequence,
+                    ib_depth, ++state->diff_semantic_sequence, 3u,
+                    static_cast<u32>(opcode), packet, state->diff_packet_prefix,
+                    ExecutorPm4DiffAliasEpoch(), ExecutorPm4DiffWriteEpoch());
+            }
             if (opcode == PM4ItOpcode::DmaData) {
                 gnm_dma_batch_open = true;
             } else {
@@ -3011,7 +4569,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                                                         reinterpret_cast<const u32*>(base_addr)));
             }
 #endif
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             if (RenderWaveTrace::Enabled()) {
                 const bool is_draw = [opcode] {
                     switch (opcode) {
@@ -3045,7 +4603,16 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
 
                 switch (nop->data_block[0]) {
                 case PM4CmdNop::PayloadType::PatchedFlip: {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+                    state->graphics_gpu_work_recorded = true;
+                    if (!VideoCore::IsExecutorLiveQuiet()) {
+                        Pm4DiffTrace::PollRequestedResourceWriteWatchMarker();
+                        if (Pm4DiffTrace::ConsumeArmMarker()) {
+                            Pm4DiffTrace::Arm(Pm4DiffTrace::NextEpoch());
+                        } else if (Pm4DiffTrace::Active()) {
+                            Pm4DiffTrace::Finish(Pm4DiffTrace::CurrentEpoch());
+                        }
+                    }
                     if (RenderWaveTrace::ConsumeLateFrameArmMarker()) {
                         const u64 epoch = RenderWaveTrace::ArmLateFrameCapture();
                         Vulkan::ExecutorVkJournalArmFrameCapture(epoch);
@@ -3067,15 +4634,15 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                                                 reinterpret_cast<const u32*>(base_addr)),
                             nop->header.count.Value());
                     }
-                    if (std::getenv("EXECUTOR_TRACE_PM4") != nullptr) {
+                    if (kTracePm4) {
                         __android_log_print(ANDROID_LOG_INFO, "EXECUTOR",
                                             "[EXECUTOR_PM4_NOP] patched_flip before_signal count=%u",
                                             nop->header.count.Value());
                     }
 #endif
                     Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxFlip);
-#ifdef __ANDROID__
-                    if (std::getenv("EXECUTOR_TRACE_PM4") != nullptr) {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+                    if (kTracePm4) {
                         __android_log_print(ANDROID_LOG_INFO, "EXECUTOR",
                                             "[EXECUTOR_PM4_NOP] patched_flip after_signal");
                     }
@@ -3212,7 +4779,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                                  (set_data->reg_offset - 0x200);
                     std::memcpy(addr, header + 2, set_size);
                 } else {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                     const u32 dirty_sources = ExecutorGraphicsShDirtySources(
                         regs.reg_array.data(), Regs::NumRegs,
                         Regs::ShRegWordOffset + set_data->reg_offset, set_data->reg_offset,
@@ -3222,14 +4789,14 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                             regs.reg_array.data(), Regs::NumRegs,
                             Regs::ShRegWordOffset + set_data->reg_offset, header + 2, count - 1,
                             "sh")) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                         NotifyGraphicsStateChanged(dirty_sources);
 #else
                         NotifyGraphicsStateChanged();
 #endif
                     }
                 }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                 if (RenderWaveTrace::Enabled()) {
                     struct StageRegister {
                         u32 offset;
@@ -3282,7 +4849,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             }
             case PM4ItOpcode::DrawIndex2: {
                 const auto* draw_index = reinterpret_cast<const PM4CmdDrawIndex2*>(header);
-                #ifdef __ANDROID__
+                #if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                 if (kLiveChecks) {
                     ++exec_live_summary.draws;
                     if (exec_live_summary.draws <= 32) {
@@ -3301,10 +4868,16 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 regs.index_base_address.base_addr_hi = draw_index->index_base_hi;
                 regs.num_indices = draw_index->index_count;
                 regs.draw_initiator = draw_index->draw_initiator;
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+                trace_pm4_diff_draw(opcode);
+#endif
                 if (DebugState.DumpingCurrentReg()) {
                     DebugState.PushRegsDump(base_addr, reinterpret_cast<uintptr_t>(header), regs);
                 }
                 if (rasterizer) {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+                    state->graphics_gpu_work_recorded = true;
+#endif
                     const auto cmd_address = reinterpret_cast<const void*>(header);
                     if (host_markers_enabled) {
                         rasterizer->ScopeMarkerBegin(fmt::format("gfx:{}:DrawIndex2", cmd_address));
@@ -3319,7 +4892,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             case PM4ItOpcode::DrawIndexOffset2: {
                 const auto* draw_index_off =
                     reinterpret_cast<const PM4CmdDrawIndexOffset2*>(header);
-                #ifdef __ANDROID__
+                #if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                 if (kLiveChecks) {
                     ++exec_live_summary.draws;
                     if (exec_live_summary.draws <= 32) {
@@ -3336,10 +4909,16 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 regs.max_index_size = draw_index_off->max_size;
                 regs.num_indices = draw_index_off->index_count;
                 regs.draw_initiator = draw_index_off->draw_initiator;
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+                trace_pm4_diff_draw(opcode);
+#endif
                 if (DebugState.DumpingCurrentReg()) {
                     DebugState.PushRegsDump(base_addr, reinterpret_cast<uintptr_t>(header), regs);
                 }
                 if (rasterizer) {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+                    state->graphics_gpu_work_recorded = true;
+#endif
                     const auto cmd_address = reinterpret_cast<const void*>(header);
                     if (host_markers_enabled) {
                         rasterizer->ScopeMarkerBegin(
@@ -3354,7 +4933,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             }
             case PM4ItOpcode::DrawIndexAuto: {
                 const auto* draw_index = reinterpret_cast<const PM4CmdDrawIndexAuto*>(header);
-                #ifdef __ANDROID__
+                #if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                 if (kLiveChecks) {
                     ++exec_live_summary.draws;
                     if (exec_live_summary.draws <= 32) {
@@ -3368,10 +4947,16 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 #endif
                 regs.num_indices = draw_index->index_count;
                 regs.draw_initiator = draw_index->draw_initiator;
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+                trace_pm4_diff_draw(opcode);
+#endif
                 if (DebugState.DumpingCurrentReg()) {
                     DebugState.PushRegsDump(base_addr, reinterpret_cast<uintptr_t>(header), regs);
                 }
                 if (rasterizer) {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+                    state->graphics_gpu_work_recorded = true;
+#endif
                     const auto cmd_address = reinterpret_cast<const void*>(header);
                     if (host_markers_enabled) {
                         rasterizer->ScopeMarkerBegin(
@@ -3386,7 +4971,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             }
             case PM4ItOpcode::DrawIndirect: {
                 const auto* draw_indirect = reinterpret_cast<const PM4CmdDrawIndirect*>(header);
-                #ifdef __ANDROID__
+                #if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                 if (kLiveChecks) {
                     ++exec_live_summary.draws;
                     if (exec_live_summary.draws <= 32) {
@@ -3400,10 +4985,16 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 #endif
                 const auto offset = draw_indirect->data_offset;
                 const auto stride = sizeof(DrawIndirectArgs);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+                trace_pm4_diff_draw(opcode);
+#endif
                 if (DebugState.DumpingCurrentReg()) {
                     DebugState.PushRegsDump(base_addr, reinterpret_cast<uintptr_t>(header), regs);
                 }
                 if (rasterizer) {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+                    state->graphics_gpu_work_recorded = true;
+#endif
                     const auto cmd_address = reinterpret_cast<const void*>(header);
                     if (host_markers_enabled) {
                         rasterizer->ScopeMarkerBegin(
@@ -3419,7 +5010,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             case PM4ItOpcode::DrawIndirectMulti: {
                 const auto* draw_indirect =
                     reinterpret_cast<const PM4CmdDrawIndirectMulti*>(header);
-                #ifdef __ANDROID__
+                #if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                 if (kLiveChecks) {
                     ++exec_live_summary.draws;
                     if (exec_live_summary.draws <= 32) {
@@ -3433,10 +5024,16 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 }
                 #endif
                 const auto offset = draw_indirect->data_offset;
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+                trace_pm4_diff_draw(opcode);
+#endif
                 if (DebugState.DumpingCurrentReg()) {
                     DebugState.PushRegsDump(base_addr, reinterpret_cast<uintptr_t>(header), regs);
                 }
                 if (rasterizer) {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+                    state->graphics_gpu_work_recorded = true;
+#endif
                     const auto cmd_address = reinterpret_cast<const void*>(header);
                     if (host_markers_enabled) {
                         rasterizer->ScopeMarkerBegin(
@@ -3454,7 +5051,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             case PM4ItOpcode::DrawIndexIndirect: {
                 const auto* draw_index_indirect =
                     reinterpret_cast<const PM4CmdDrawIndexIndirect*>(header);
-                #ifdef __ANDROID__
+                #if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                 if (kLiveChecks) {
                     ++exec_live_summary.draws;
                     if (exec_live_summary.draws <= 32) {
@@ -3468,10 +5065,16 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 #endif
                 const auto offset = draw_index_indirect->data_offset;
                 const auto stride = sizeof(DrawIndexedIndirectArgs);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+                trace_pm4_diff_draw(opcode);
+#endif
                 if (DebugState.DumpingCurrentReg()) {
                     DebugState.PushRegsDump(base_addr, reinterpret_cast<uintptr_t>(header), regs);
                 }
                 if (rasterizer) {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+                    state->graphics_gpu_work_recorded = true;
+#endif
                     const auto cmd_address = reinterpret_cast<const void*>(header);
                     if (host_markers_enabled) {
                         rasterizer->ScopeMarkerBegin(
@@ -3487,7 +5090,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             case PM4ItOpcode::DrawIndexIndirectMulti: {
                 const auto* draw_index_indirect =
                     reinterpret_cast<const PM4CmdDrawIndexIndirectMulti*>(header);
-                #ifdef __ANDROID__
+                #if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                 if (kLiveChecks) {
                     ++exec_live_summary.draws;
                     if (exec_live_summary.draws <= 32) {
@@ -3501,10 +5104,16 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 }
                 #endif
                 const auto offset = draw_index_indirect->data_offset;
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+                trace_pm4_diff_draw(opcode);
+#endif
                 if (DebugState.DumpingCurrentReg()) {
                     DebugState.PushRegsDump(base_addr, reinterpret_cast<uintptr_t>(header), regs);
                 }
                 if (rasterizer) {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+                    state->graphics_gpu_work_recorded = true;
+#endif
                     const auto cmd_address = reinterpret_cast<const void*>(header);
                     if (host_markers_enabled) {
                         rasterizer->ScopeMarkerBegin(
@@ -3524,7 +5133,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             case PM4ItOpcode::DrawIndexIndirectCountMulti: {
                 const auto* draw_index_indirect =
                     reinterpret_cast<const PM4CmdDrawIndexIndirectCountMulti*>(header);
-                #ifdef __ANDROID__
+                #if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                 if (kLiveChecks) {
                     ++exec_live_summary.draws;
                     if (exec_live_summary.draws <= 32) {
@@ -3540,10 +5149,16 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 }
                 #endif
                 const auto offset = draw_index_indirect->data_offset;
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+                trace_pm4_diff_draw(opcode);
+#endif
                 if (DebugState.DumpingCurrentReg()) {
                     DebugState.PushRegsDump(base_addr, reinterpret_cast<uintptr_t>(header), regs);
                 }
                 if (rasterizer) {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+                    state->graphics_gpu_work_recorded = true;
+#endif
                     const auto cmd_address = reinterpret_cast<const void*>(header);
                     if (host_markers_enabled) {
                         rasterizer->ScopeMarkerBegin(
@@ -3567,6 +5182,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 break;
             }
             case PM4ItOpcode::DispatchDirect: {
+                ClaudeSyncNote(0, 0);
                 const auto* dispatch_direct = reinterpret_cast<const PM4CmdDispatchDirect*>(header);
                 auto& cs_program = GetCsRegs();
                 cs_program.dim_x = dispatch_direct->dim_x;
@@ -3578,6 +5194,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                                                    cs_program);
                 }
                 if (rasterizer && (cs_program.dispatch_initiator & 1)) {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+                    state->graphics_gpu_work_recorded = true;
+#endif
                     const auto cmd_address = reinterpret_cast<const void*>(header);
                     if (host_markers_enabled) {
                         rasterizer->ScopeMarkerBegin(
@@ -3591,6 +5210,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 break;
             }
             case PM4ItOpcode::DispatchIndirect: {
+                ClaudeSyncNote(0, 0);
                 const auto* dispatch_indirect =
                     reinterpret_cast<const PM4CmdDispatchIndirect*>(header);
                 auto& cs_program = GetCsRegs();
@@ -3601,6 +5221,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                                                    cs_program);
                 }
                 if (rasterizer && (cs_program.dispatch_initiator & 1)) {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+                    state->graphics_gpu_work_recorded = true;
+#endif
                     const auto cmd_address = reinterpret_cast<const void*>(header);
                     if (host_markers_enabled) {
                         rasterizer->ScopeMarkerBegin(
@@ -3637,6 +5260,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             }
             case PM4ItOpcode::EventWrite: {
                 const auto* event = reinterpret_cast<const PM4CmdEventWrite*>(header);
+                ClaudeSyncNote(0, event->event_type.Value() == EventType::CsPartialFlush ? 1 : 5,
+                               static_cast<u32>(event->event_type.Value()));
                 LOG_DEBUG(Render, "Encountered EventWrite: event_type = {}, event_index = {}",
                           magic_enum::enum_name(event->event_type.Value()),
                           magic_enum::enum_name(event->event_index.Value()));
@@ -3679,7 +5304,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     }
                 } else {
                     const bool defer_completion =
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                         rasterizer && ExecutorBoundedRasterizerPipeline();
 #else
                         false;
@@ -3688,7 +5313,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                         InvalidateIndirectSnapshotsForWrite(
                             state, reinterpret_cast<VAddr>(event_eos->Address()), sizeof(u32));
                     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                     const u64 completion_tick =
                         defer_completion ? ArmGpuCompletionTickForExecutor() : 0;
 #else
@@ -3706,7 +5331,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                                         InvalidateIndirectSnapshotsForWrite(
                                             state, reinterpret_cast<VAddr>(address), num_bytes);
                                     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                                     CompletePendingCompletionWriteForExecutor(
                                         reinterpret_cast<VAddr>(address), data,
                                         Pm4Engine::Graphics, num_bytes, completion_tick);
@@ -3714,15 +5339,27 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                                 }
                             });
                     };
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                     if (defer_completion) {
                         if (completion_tick != 0) {
                             RecordCompletionWriteForExecutor(
                                 state, Pm4Engine::Graphics,
                                 reinterpret_cast<VAddr>(event_eos->Address()),
                                 event_eos->DataDWord(), sizeof(u32), completion_tick);
-                            QueueGpuCompletionForExecutor(completion_tick,
-                                                         std::move(signal_eos));
+                            if (ExecutorTypedGpuCompletionBatchEnabled()) {
+                                QueueTypedGpuCompletionForExecutor({
+                                    .state = state,
+                                    .address = reinterpret_cast<VAddr>(event_eos->Address()),
+                                    .value = event_eos->DataDWord(),
+                                    .gpu_tick = completion_tick,
+                                    .data_select = static_cast<u32>(DataSelect::Data32Low),
+                                    .kind = ExecutorGpuCompletionKind::GraphicsEos,
+                                    .invalidate_snapshot = !defer_completion,
+                                });
+                            } else {
+                                QueueGpuCompletionForExecutor(completion_tick,
+                                                             std::move(signal_eos));
+                            }
                         } else {
                             signal_eos();
                         }
@@ -3739,7 +5376,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 if (rasterizer) {
                     rasterizer->ProcessDownloadImages();
                 }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                 const u32 eop_offset_dw = static_cast<u32>(
                     reinterpret_cast<const u32*>(header) - reinterpret_cast<const u32*>(base_addr));
                 const u32 eop_int_sel = static_cast<u32>(event_eop->int_sel.Value());
@@ -3811,8 +5448,28 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                                 reinterpret_cast<VAddr>(event_eop->Address<u32>()),
                                 event_eop->DataQWord(), sizeof(u64), completion_tick);
                         }
-                        QueueGpuCompletionForExecutor(completion_tick,
-                                                     std::move(signal_eop));
+                        if (ExecutorTypedGpuCompletionBatchEnabled()) {
+                            QueueTypedGpuCompletionForExecutor({
+                                .state = state,
+                                .address = eop_address,
+                                .value = event_eop->DataQWord(),
+                                .gpu_tick = completion_tick,
+                                .trace_dcb = reinterpret_cast<uintptr_t>(base_addr),
+                                .trace_dcb_dw = eop_trace_dcb_dw,
+                                .trace_offset_dw = eop_offset_dw,
+                                .data_select = eop_data_sel,
+                                .interrupt_select = eop_int_sel,
+                                .kind = ExecutorGpuCompletionKind::GraphicsEop,
+                                .invalidate_snapshot = !defer_completion,
+                            });
+                        } else {
+                            QueueGpuCompletionForExecutor(completion_tick,
+                                                         std::move(signal_eop));
+                        }
+                        if (event_eop->data_sel.Value() == DataSelect::Data32Low ||
+                            event_eop->data_sel.Value() == DataSelect::Data64) {
+                            state->cpu_visible_graphics_eop_queued = true;
+                        }
                     } else {
                         signal_eop();
                     }
@@ -3833,7 +5490,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
             }
             case PM4ItOpcode::DmaData: {
                 const auto* dma_data = reinterpret_cast<const PM4DmaData*>(header);
-#ifdef __ANDROID__
+                const bool accurate_dma_timing =
+                    Common::GetCpuTuningPolicy().accurate_dma_timing != 0;
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                 const bool cpu_mirrored = ExecutorMirrorDmaDataToCpuBacking(*dma_data, "gfx");
                 const char* dma_decision = "exec";
                 if (dma_data->dst_addr_lo == 0x3022C) {
@@ -3848,6 +5507,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 if (dma_data->dst_addr_lo == 0x3022C || !rasterizer) {
                     break;
                 }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+                state->graphics_gpu_work_recorded = true;
+#endif
                 if (dma_data->src_sel == DmaDataSrc::Data && dma_data->dst_sel == DmaDataDst::Gds) {
                     rasterizer->FillBuffer(dma_data->dst_addr_lo, dma_data->NumBytes(),
                                            dma_data->data, true);
@@ -3855,7 +5517,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                             dma_data->src_sel == DmaDataSrc::MemoryUsingL2) &&
                            dma_data->dst_sel == DmaDataDst::Gds) {
                     rasterizer->CopyBuffer(dma_data->dst_addr_lo, dma_data->SrcAddress<VAddr>(),
-                                           dma_data->NumBytes(), true, false, true);
+                                           dma_data->NumBytes(), true, false,
+                                           !accurate_dma_timing);
                 } else if (dma_data->src_sel == DmaDataSrc::Data &&
                            (dma_data->dst_sel == DmaDataDst::Memory ||
                             dma_data->dst_sel == DmaDataDst::MemoryUsingL2)) {
@@ -3865,17 +5528,22 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                            (dma_data->dst_sel == DmaDataDst::Memory ||
                             dma_data->dst_sel == DmaDataDst::MemoryUsingL2)) {
                     rasterizer->CopyBuffer(dma_data->DstAddress<VAddr>(), dma_data->src_addr_lo,
-                                           dma_data->NumBytes(), false, true, true);
+                                           dma_data->NumBytes(), false, true,
+                                           !accurate_dma_timing);
                 } else if ((dma_data->src_sel == DmaDataSrc::Memory ||
                             dma_data->src_sel == DmaDataSrc::MemoryUsingL2) &&
                            (dma_data->dst_sel == DmaDataDst::Memory ||
                             dma_data->dst_sel == DmaDataDst::MemoryUsingL2)) {
                     rasterizer->CopyBuffer(dma_data->DstAddress<VAddr>(),
                                            dma_data->SrcAddress<VAddr>(), dma_data->NumBytes(),
-                                           false, false, true);
+                                           false, false, !accurate_dma_timing);
                 } else {
                     UNREACHABLE_MSG("WriteData src_sel = {}, dst_sel = {}",
                                     u32(dma_data->src_sel.Value()), u32(dma_data->dst_sel.Value()));
+                }
+                if (accurate_dma_timing) {
+                    rasterizer->FlushPendingGnmDmaTransfers();
+                    Common::NoteCpuTuningEvent(Common::CpuTuningEvent::DmaDelays);
                 }
                 break;
             }
@@ -3885,8 +5553,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 const u32 data_size = (header->type3.count.Value() - 2) * 4;
                 void* address = write_data->Address<void*>();
                 if (!write_data->wr_one_addr.Value()) {
-#ifdef __ANDROID__
-                    if (std::getenv("EXECUTOR_TRACE_PM4") != nullptr) {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+                    if (kTracePm4) {
                         const uintptr_t raw_addr = reinterpret_cast<uintptr_t>(address);
                         const uintptr_t canonical_addr =
                             Libraries::VideoOut::VideoOutPort::CanonicalLabelAddress(raw_addr);
@@ -3909,9 +5577,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
 #endif
                     bool is_vo_label =
                         vo_port && vo_port->IsVoLabel(static_cast<const u64*>(address));
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                     if (!is_vo_label && LooksLikeAndroidHostPointer(address)) {
-                        if (std::getenv("EXECUTOR_TRACE_PM4") != nullptr) {
+                        if (kTracePm4) {
                             __android_log_print(ANDROID_LOG_INFO, "EXECUTOR",
                                                 "[EXECUTOR_PM4_WRITEDATA] skip_unowned_host_write_pre_alias raw=0x%llx size=%u data0=0x%08x",
                                                 static_cast<unsigned long long>(
@@ -3923,16 +5591,16 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     }
 #endif
                     bool wrote_alias = false;
-#ifdef __ANDROID__
-                    if (std::getenv("EXECUTOR_TRACE_PM4") != nullptr) {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+                    if (kTracePm4) {
                         __android_log_print(ANDROID_LOG_INFO, "EXECUTOR",
                                             "[EXECUTOR_PM4_WRITEDATA] before_alias");
                     }
 #endif
                     wrote_alias = Libraries::VideoOut::ExecutorTryWriteVoLabelAlias(
                         address, write_data->data, data_size);
-#ifdef __ANDROID__
-                    if (std::getenv("EXECUTOR_TRACE_PM4") != nullptr) {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+                    if (kTracePm4) {
                         __android_log_print(ANDROID_LOG_INFO, "EXECUTOR",
                                             "[EXECUTOR_PM4_WRITEDATA] after_alias hit=%u",
                                             wrote_alias ? 1u : 0u);
@@ -3941,29 +5609,29 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     if (wrote_alias) {
                         break;
                     }
-#ifdef __ANDROID__
-                    if (std::getenv("EXECUTOR_TRACE_PM4") != nullptr) {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+                    if (kTracePm4) {
                         __android_log_print(ANDROID_LOG_INFO, "EXECUTOR",
                                             "[EXECUTOR_PM4_WRITEDATA] before_port_label_check");
                     }
 #endif
-#ifdef __ANDROID__
-                    if (std::getenv("EXECUTOR_TRACE_PM4") != nullptr) {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+                    if (kTracePm4) {
                         __android_log_print(ANDROID_LOG_INFO, "EXECUTOR",
                                             "[EXECUTOR_PM4_WRITEDATA] after_port_label_check hit=%u",
                                             is_vo_label ? 1u : 0u);
                     }
 #endif
                     if (is_vo_label) {
-#ifdef __ANDROID__
-                        if (std::getenv("EXECUTOR_TRACE_PM4") != nullptr) {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+                        if (kTracePm4) {
                             __android_log_print(ANDROID_LOG_INFO, "EXECUTOR",
                                                 "[EXECUTOR_PM4_WRITEDATA] before_vo_label_write");
                         }
 #endif
                         if (vo_port->TryWriteVoLabel(address, write_data->data, data_size)) {
-#ifdef __ANDROID__
-                            if (std::getenv("EXECUTOR_TRACE_PM4") != nullptr) {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+                            if (kTracePm4) {
                                 __android_log_print(ANDROID_LOG_INFO, "EXECUTOR",
                                                     "[EXECUTOR_PM4_WRITEDATA] after_vo_label_write");
                             }
@@ -3971,13 +5639,13 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                             break;
                         }
                     }
-#ifdef __ANDROID__
-                    if (std::getenv("EXECUTOR_TRACE_PM4") != nullptr) {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+                    if (kTracePm4) {
                         __android_log_print(ANDROID_LOG_INFO, "EXECUTOR",
                                             "[EXECUTOR_PM4_WRITEDATA] before_hostptr_filter");
                     }
                     if (LooksLikeAndroidHostPointer(address)) {
-                        if (std::getenv("EXECUTOR_TRACE_PM4") != nullptr) {
+                        if (kTracePm4) {
                             __android_log_print(ANDROID_LOG_INFO, "EXECUTOR",
                                                 "[EXECUTOR_PM4_WRITEDATA] skip_unowned_host_write raw=0x%llx size=%u data0=0x%08x",
                                                 static_cast<unsigned long long>(
@@ -3989,8 +5657,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     }
 #endif
                     auto* memory = Core::Memory::Instance();
-#ifdef __ANDROID__
-                    if (std::getenv("EXECUTOR_TRACE_PM4") != nullptr) {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+                    if (kTracePm4) {
                         __android_log_print(ANDROID_LOG_INFO, "EXECUTOR",
                                             "[EXECUTOR_PM4_WRITEDATA] before_try_backing");
                     }
@@ -4001,7 +5669,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                         InvalidateIndirectSnapshotsForWrite(
                             state, reinterpret_cast<VAddr>(address), data_size);
                     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                     if (ExecutorLiveGnmChecks()) {
                         static u32 logged_write_data = 0;
                         if (logged_write_data++ < 64) {
@@ -4018,8 +5686,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     }
 #endif
                     if (!wrote_backing) {
-#ifdef __ANDROID__
-                        if (std::getenv("EXECUTOR_TRACE_PM4") != nullptr) {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+                        if (kTracePm4) {
                             __android_log_print(ANDROID_LOG_INFO, "EXECUTOR",
                                                 "[EXECUTOR_PM4_WRITEDATA] skip_unowned_host_write raw=0x%llx size=%u data0=0x%08x",
                                                 static_cast<unsigned long long>(
@@ -4066,6 +5734,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 break;
             }
             case PM4ItOpcode::AcquireMem: {
+                ClaudeSyncNote(0, 2);
                 break;
             }
             case PM4ItOpcode::Rewind: {
@@ -4079,9 +5748,33 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 break;
             }
             case PM4ItOpcode::WaitRegMem: {
+                ClaudeSyncNote(0, 3);
+                constexpr size_t WaitPacketWords =
+                    sizeof(PM4CmdWaitRegMem) / sizeof(u32);
+                if (packet_words != WaitPacketWords) {
+                    state->abort = true;
+                    LOG_ERROR(Lib_GnmDriver,
+                              "Malformed graphics WAIT_REG_MEM packet size: words={}",
+                              packet_words);
+                    break;
+                }
                 const auto* wait_reg_mem = reinterpret_cast<const PM4CmdWaitRegMem*>(header);
+                if (!ValidateWaitRegMemPacket(*wait_reg_mem, packet_words,
+                                              regs.reg_array.size(), false)) {
+                    state->abort = true;
+                    LOG_ERROR(Lib_GnmDriver,
+                              "Malformed graphics WAIT_REG_MEM packet: words={}, function={}, "
+                              "mem_space={}, reg={:#x}",
+                              packet_words, static_cast<u32>(wait_reg_mem->function.Value()),
+                              static_cast<u32>(wait_reg_mem->mem_space.Value()),
+                              wait_reg_mem->Reg());
+                    break;
+                }
+                if (wait_reg_mem->function.Value() == PM4CmdWaitRegMem::Function::Always) {
+                    break;
+                }
                 const u64* wait_addr = wait_reg_mem->Address<u64*>();
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                 if (kLiveChecks && exec_live_summary.waits <= 32) {
                     __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
                                         "[EXECUTOR_LIVE_PM4_WAIT] off=%zu memSpace=%u func=%u "
@@ -4105,26 +5798,42 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 }
 #endif
                 u32 wait_value{};
-#ifdef __ANDROID__
-                const char* wait_source =
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+                auto wait_source =
                     ExecutorReadWaitRegMemValue(*wait_reg_mem, regs.reg_array, &wait_value);
+                if (wait_source == ExecutorWaitValueSource::Unresolved) {
+                    static std::atomic<u32> unresolved_wait_logs{0};
+                    if (unresolved_wait_logs.fetch_add(1, std::memory_order_relaxed) < 16) {
+                        __android_log_print(
+                            ANDROID_LOG_ERROR, "LSX4Native",
+                            "[EXECUTOR_PM4_WAIT_UNMAPPED] engine=gfx addr=0x%llx "
+                            "function=%u ref=0x%x mask=0x%x",
+                            static_cast<unsigned long long>(
+                                reinterpret_cast<uintptr_t>(wait_addr)),
+                            static_cast<u32>(wait_reg_mem->function.Value()), wait_reg_mem->ref,
+                            wait_reg_mem->mask);
+                    }
+                    state->abort = true;
+                    break;
+                }
                 if (kLiveChecks && exec_live_summary.waits <= 32) {
                     __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
                                         "[EXECUTOR_LIVE_PM4_WAIT_VALUE] off=%zu src=%s "
                                         "value=0x%x pass=%u",
-                                        exec_live_summary.last_off_dw, wait_source, wait_value,
+                                        exec_live_summary.last_off_dw,
+                                        ExecutorWaitValueSourceName(wait_source), wait_value,
                                         TestWaitRegMemValue(*wait_reg_mem, wait_value) ? 1u : 0u);
                 }
 #else
-                const char* wait_source = "";
+                const auto wait_source = ExecutorWaitValueSource::Unresolved;
 #endif
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                 const bool untracked_wait_pending =
                     !TestWaitRegMemValue(*wait_reg_mem, wait_value);
                 bool untracked_gpu_publication_deferred = false;
                 const bool untracked_gpu_publication_managed =
                     untracked_wait_pending &&
-                    std::strcmp(wait_source, "memory_backing") == 0;
+                    ExecutorWaitValueSourceIsManagedMemory(wait_source);
                 const auto untracked_wait_start =
                     untracked_wait_pending ? std::chrono::steady_clock::now()
                                            : std::chrono::steady_clock::time_point{};
@@ -4143,7 +5852,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 if (untracked_wait_pending &&
                     SynchronizeUntrackedMemoryWaitForExecutor(
                         *wait_reg_mem, wait_value,
-                        std::strcmp(wait_source, "memory_backing") == 0,
+                        ExecutorWaitValueSourceIsManagedMemory(wait_source),
                         untracked_gpu_publication_deferred)) {
                     ++executor_logical_wait_count;
                     break;
@@ -4177,7 +5886,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 }
 #endif
                 if (wait_reg_mem->mem_space.Value() == PM4CmdWaitRegMem::MemSpace::Memory &&
-                    std::strcmp(wait_source, "vo_label_alias") == 0) {
+                    wait_source == ExecutorWaitValueSource::VoLabelAlias) {
                     bool can_park_gpu_thread = false;
                     if (vo_port != nullptr) {
                         auto& gfx_queue = mapped_queues[GfxQueueId];
@@ -4198,7 +5907,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                                                                               &wait_value) ||
                             !TestWaitRegMemValue(*wait_reg_mem, wait_value)) &&
                            !state->abort) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                         ++exec_live_summary.wait_yields;
                         ++local_yields;
                         if (kLiveChecks && ExecutorShouldLogWaitYield(local_yields)) {
@@ -4216,28 +5925,46 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     break;
                 }
                 if (wait_reg_mem->mem_space.Value() == PM4CmdWaitRegMem::MemSpace::Memory &&
-                    std::strcmp(wait_source, "memory_backing") == 0) {
+                    ExecutorWaitValueSourceIsManagedMemory(wait_source)) {
                     u32 local_yields = 0;
+                    ExecutorForcedWaitPass(GfxQueueId).store(false, std::memory_order_relaxed);
                     while (!state->abort &&
-                           !TestWaitRegMemValue(*wait_reg_mem, wait_value)) {
-#ifdef __ANDROID__
+                           !TestWaitRegMemValue(*wait_reg_mem, wait_value) &&
+                           !ExecutorForcedWaitPass(GfxQueueId).exchange(false)) {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                         ++exec_live_summary.wait_yields;
                         ++local_yields;
                         if (kLiveChecks && ExecutorShouldLogWaitYield(local_yields)) {
                             __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
-                                                "[EXECUTOR_LIVE_PM4_WAIT_YIELD] kind=memory_backing "
+                                                "[EXECUTOR_LIVE_PM4_WAIT_YIELD] kind=managed_memory "
                                                 "off=%zu yields=%u value=0x%x ref=0x%x mask=0x%x",
                                                 exec_live_summary.last_off_dw, local_yields,
                                                 wait_value, wait_reg_mem->ref,
                                                 wait_reg_mem->mask);
                         }
 #endif
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                         ParkMemoryWaitForExecutor(GfxQueueId, *wait_reg_mem,
                                                   untracked_gpu_publication_deferred);
 #endif
                         YIELD_GFX();
-                        wait_value = ExecutorReadMappedWaitValueFast(wait_addr);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+                        wait_source = ExecutorReadWaitRegMemValue(
+                            *wait_reg_mem, regs.reg_array, &wait_value);
+                        if (!ExecutorWaitValueSourceIsManagedMemory(wait_source)) {
+                            state->abort = true;
+                            break;
+                        }
+                        if (!TestWaitRegMemValue(*wait_reg_mem, wait_value)) {
+                            const u64 parked_dependency_tick = ConsumeCompletionWaitForExecutor(
+                                state, Pm4Engine::Graphics, *wait_reg_mem);
+                            if (parked_dependency_tick != 0) {
+                                OrderGpuWorkAfterCompletionForExecutor(parked_dependency_tick);
+                                ++executor_logical_wait_count;
+                                break;
+                            }
+                        }
+#endif
                     }
                     record_completion_wait();
                     break;
@@ -4260,25 +5987,32 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     }
                 }
                 u32 local_yields = 0;
-                while (!wait_reg_mem->Test(regs.reg_array) && !state->abort) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+                while (!TestWaitRegMemValue(*wait_reg_mem, wait_value) && !state->abort) {
                     ++exec_live_summary.wait_yields;
                     ++local_yields;
                     if (kLiveChecks && ExecutorShouldLogWaitYield(local_yields)) {
-                        u32 current_value{};
-                        const char* current_source =
-                            ExecutorReadWaitRegMemValue(*wait_reg_mem, regs.reg_array,
-                                                        &current_value);
                         __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
                                             "[EXECUTOR_LIVE_PM4_WAIT_YIELD] kind=generic off=%zu "
                                             "yields=%u src=%s value=0x%x ref=0x%x mask=0x%x",
                                             exec_live_summary.last_off_dw, local_yields,
-                                            current_source, current_value, wait_reg_mem->ref,
-                                            wait_reg_mem->mask);
+                                            ExecutorWaitValueSourceName(wait_source), wait_value,
+                                            wait_reg_mem->ref, wait_reg_mem->mask);
                     }
-#endif
+                    YIELD_GFX();
+                    wait_source = ExecutorReadWaitRegMemValue(
+                        *wait_reg_mem, regs.reg_array, &wait_value);
+                    if (wait_source == ExecutorWaitValueSource::Unresolved) {
+                        state->abort = true;
+                        break;
+                    }
+                }
+#else
+                while (!wait_reg_mem->Test(regs.reg_array) && !state->abort) {
+                    ++local_yields;
                     YIELD_GFX();
                 }
+#endif
                 record_completion_wait();
                 break;
             }
@@ -4295,7 +6029,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 const u32 num_words = indirect_buffer->ib_size.Value();
                 const bool chain = indirect_buffer->chain.Value() != 0;
                 std::vector<u32> child;
-                if (!CopyIndirectAtEncounter(Pm4Engine::Graphics, address, num_words, child, state)) {
+                if (!CopyIndirectAtEncounter(Pm4Engine::Graphics, address, num_words, child, state,
+                                             ib_depth + 1)) {
                     break;
                 }
                 if (chain) {
@@ -4311,7 +6046,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                     base_addr = reinterpret_cast<uintptr_t>(dcb.data());
                     logical_dcb_base = address;
                     bind_descriptor_plan();
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                     eop_trace_dcb_dw = static_cast<u32>(dcb.size());
 #endif
                     continue;
@@ -4345,7 +6080,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 u32 local_yields = 0;
                 while (cblock.ce_count <= cblock.de_count && !ce_task.handle.done() &&
                        !state->abort) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                     ++exec_live_summary.wait_yields;
                     ++local_yields;
                     if (kLiveChecks &&
@@ -4388,8 +6123,17 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
                 }
                 const auto skip = *cond_exec->Address() == false;
                 if (skip) {
-                    dcb = NextPacket(dcb,
-                                     header->type3.NumWords() + 1 + cond_exec->exec_count.Value());
+                    const u64 skip_words =
+                        static_cast<u64>(packet_words) + cond_exec->exec_count.Value();
+                    if (skip_words > dcb.size()) [[unlikely]] {
+                        state->abort = true;
+                        LOG_ERROR(Lib_GnmDriver,
+                                  "COND_EXEC skips past graphics PM4 stream: skip words={}, "
+                                  "remaining words={}",
+                                  skip_words, dcb.size());
+                        break;
+                    }
+                    dcb = NextPacket(dcb, static_cast<std::size_t>(skip_words));
                     continue;
                 }
                 break;
@@ -4406,11 +6150,11 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
         }
     }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     flush_gnm_dma_batch();
 #endif
     if (owns_ce_context && ce_task.handle && !ce_task.handle.done()) {
-        while (!ce_task.handle.done() && !state->abort) {
+        while (!ce_task.handle.done() && !state->abort && !IsRendererTerminal()) {
             RESUME_GFX(ce_task);
         }
     }
@@ -4418,9 +6162,20 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
         RememberPm4DescriptorPlan(std::move(descriptor_candidate));
     }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    // A root graphics submission which only publishes a CPU-visible EOP is an
+    // explicit guest synchronization submit. Deferring it until a later
+    // draw/present deadlocks a guest which immediately polls the label. The
+    // state is shared with indirect buffers, so every real draw, dispatch, DMA,
+    // or flip in the full submission keeps the normal bounded batching path.
+    const bool completion_only_eop_submit =
+        ib_depth == 0 && !state->abort && state->cpu_visible_graphics_eop_queued &&
+        !state->graphics_gpu_work_recorded;
+    if (completion_only_eop_submit) {
+        FlushGpuCompletionBatchForExecutor(true, false);
+    }
     ExecutorEopTraceParserEnd(base_addr, eop_trace_dcb_dw);
-    if (std::getenv("EXECUTOR_TRACE_PM4") != nullptr) {
+    if (kTracePm4) {
         __android_log_print(ANDROID_LOG_INFO, "EXECUTOR",
                             "[EXECUTOR_PM4_TRACE] ProcessGraphics exit");
     }
@@ -4470,7 +6225,11 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid,
         FIBER_EXIT;
         co_return;
     }
+    bool claude_dispatched = false;
     u32 chain_hops = 0;
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    const bool kTracePm4 = ExecutorTracePm4();
+#endif
     auto& queue = asc_queues[{vqid}];
     const bool host_markers_enabled = rasterizer && Config::getVkHostMarkersEnabled();
     bool advances_ring = !is_indirect;
@@ -4507,19 +6266,19 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid,
         }
     };
     bind_descriptor_plan();
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     bool gnm_dma_batch_open = false;
     const auto flush_gnm_dma_batch = [&] {
         if (!gnm_dma_batch_open) {
             return;
         }
-        if (rasterizer) {
+        if (rasterizer && !IsRendererTerminal()) {
             rasterizer->FlushPendingGnmDmaTransfers();
         }
         gnm_dma_batch_open = false;
     };
 #endif
-    while (!acb.empty() && !state->abort) {
+    while (!acb.empty() && !state->abort && !IsRendererTerminal()) {
         ProcessCommands();
 
         auto* header = reinterpret_cast<const PM4Header*>(acb.data());
@@ -4532,13 +6291,20 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid,
                    descriptor_plan->packets[descriptor_cursor].offset_words < offset_words) {
                 ++descriptor_cursor;
             }
-            if (descriptor_cursor < descriptor_plan->packets.size() &&
-                ValidatePm4PacketDescriptor(descriptor_plan->packets[descriptor_cursor],
-                                            offset_words, acb)) {
-                cached_descriptor = &descriptor_plan->packets[descriptor_cursor];
-            } else {
+            if (descriptor_cursor < descriptor_plan->packets.size()) {
+                const auto& descriptor = descriptor_plan->packets[descriptor_cursor];
+                if (descriptor.offset_words == offset_words &&
+                    descriptor.packet_words <= acb.size()) {
+                    cached_descriptor = &descriptor;
+                }
+            }
+            if (cached_descriptor == nullptr) {
                 ++pm4_descriptor_cache_layout_mismatches_;
-                descriptor_plan.reset();
+                state->abort = true;
+                LOG_ERROR(Lib_GnmDriver,
+                          "Validated compute PM4 plan lost packet boundary at dword {}",
+                          offset_words);
+                break;
             }
         }
         const u32 packet_type = cached_descriptor ? cached_descriptor->type : header->type.Value();
@@ -4576,7 +6342,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid,
                         next_dw_off * sizeof(u32));
             queue.tmp_dwords = 0;
         } else if (packet_type == 2) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             flush_gnm_dma_batch();
 #endif
             acb = NextPacket(acb, next_dw_off);
@@ -4611,7 +6377,21 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid,
                                        ? static_cast<PM4ItOpcode>(cached_descriptor->opcode)
                                        : header->type3.opcode;
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        if (Pm4DiffTrace::Active()) {
+            const std::span<const u32> packet{
+                reinterpret_cast<const u32*>(header), packet_total_words};
+            const u64 packet_hash =
+                Pm4DiffTrace::HashWords(packet, 0x5041434b4554ull);
+            state->diff_packet_prefix = Pm4DiffTrace::ExtendPrefix(
+                state->diff_packet_prefix, packet_hash, 3u,
+                static_cast<u32>(opcode), packet_total_words);
+            Pm4DiffTrace::Packet(
+                Pm4DiffTrace::Engine::Compute, state->diff_submit_sequence,
+                ib_depth, ++state->diff_semantic_sequence, 3u,
+                static_cast<u32>(opcode), packet, state->diff_packet_prefix,
+                ExecutorPm4DiffAliasEpoch(), ExecutorPm4DiffWriteEpoch());
+        }
         if (opcode == PM4ItOpcode::DmaData) {
             gnm_dma_batch_open = true;
         } else {
@@ -4637,7 +6417,8 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid,
             const u32 num_words = indirect_buffer->ib_size.Value();
             const bool chain = indirect_buffer->chain.Value() != 0;
             std::vector<u32> child;
-            if (!CopyIndirectAtEncounter(Pm4Engine::Compute, address, num_words, child, state)) {
+            if (!CopyIndirectAtEncounter(Pm4Engine::Compute, address, num_words, child, state,
+                                         ib_depth + 1)) {
                 break;
             }
             if (chain) {
@@ -4679,7 +6460,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid,
         }
         case PM4ItOpcode::DmaData: {
             const auto* dma_data = reinterpret_cast<const PM4DmaData*>(header);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             const bool cpu_mirrored = ExecutorMirrorDmaDataToCpuBacking(*dma_data, "asc");
             const char* dma_decision = "exec";
             if (dma_data->dst_addr_lo == 0x3022C) {
@@ -4747,6 +6528,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid,
             break;
         }
         case PM4ItOpcode::AcquireMem: {
+            ClaudeSyncNote(1, 2);
             break;
         }
         case PM4ItOpcode::Rewind: {
@@ -4783,6 +6565,8 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid,
             break;
         }
         case PM4ItOpcode::DispatchDirect: {
+            ClaudeSyncNote(1, 0);
+            claude_dispatched = true;
             const auto* dispatch_direct = reinterpret_cast<const PM4CmdDispatchDirect*>(header);
             if (auto it = std::ranges::find(indirect_patches, header, &IndirectPatch::header);
                 it != indirect_patches.end()) {
@@ -4813,6 +6597,8 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid,
             break;
         }
         case PM4ItOpcode::DispatchIndirect: {
+            ClaudeSyncNote(1, 0);
+            claude_dispatched = true;
             const auto* dispatch_indirect =
                 reinterpret_cast<const PM4CmdDispatchIndirectMec*>(header);
             auto& cs_program = GetCsRegs();
@@ -4848,9 +6634,9 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid,
                 if (vo_port && vo_port->TryWriteVoLabel(address, write_data->data, data_size)) {
                     break;
                 }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                 if (LooksLikeAndroidHostPointer(address)) {
-                    if (std::getenv("EXECUTOR_TRACE_PM4") != nullptr) {
+                    if (kTracePm4) {
                         __android_log_print(ANDROID_LOG_INFO, "EXECUTOR",
                                             "[EXECUTOR_PM4_WRITEDATA] skip_unowned_host_write raw=0x%llx size=%u data0=0x%08x",
                                             static_cast<unsigned long long>(
@@ -4867,7 +6653,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid,
                     InvalidateIndirectSnapshotsForWrite(
                         state, reinterpret_cast<VAddr>(address), data_size);
                 }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                 if (ExecutorLiveGnmChecks()) {
                     static u32 logged_asc_write_data = 0;
                     if (logged_asc_write_data++ < 64) {
@@ -4883,8 +6669,8 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid,
                 }
 #endif
                 if (!wrote_backing) {
-#ifdef __ANDROID__
-                    if (std::getenv("EXECUTOR_TRACE_PM4") != nullptr) {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+                    if (kTracePm4) {
                         __android_log_print(ANDROID_LOG_INFO, "EXECUTOR",
                                             "[EXECUTOR_PM4_WRITEDATA] skip_unowned_host_write raw=0x%llx size=%u data0=0x%08x",
                                             static_cast<unsigned long long>(
@@ -4920,13 +6706,38 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid,
             break;
         }
         case PM4ItOpcode::WaitRegMem: {
+            ClaudeSyncNote(1, 3);
+            constexpr size_t WaitPacketWords =
+                sizeof(PM4CmdWaitRegMem) / sizeof(u32);
+            if (packet_total_words != WaitPacketWords) {
+                state->abort = true;
+                LOG_ERROR(Lib_GnmDriver,
+                          "Malformed compute WAIT_REG_MEM packet size: words={}",
+                          packet_total_words);
+                break;
+            }
             const auto* wait_reg_mem = reinterpret_cast<const PM4CmdWaitRegMem*>(header);
-            ASSERT(wait_reg_mem->engine.Value() == PM4CmdWaitRegMem::Engine::Me);
+            if (!ValidateWaitRegMemPacket(*wait_reg_mem, packet_total_words,
+                                          regs.reg_array.size(),
+                                          true)) {
+                state->abort = true;
+                LOG_ERROR(Lib_GnmDriver,
+                          "Malformed compute WAIT_REG_MEM packet: words={}, function={}, "
+                          "engine={}, mem_space={}, reg={:#x}",
+                          packet_total_words,
+                          static_cast<u32>(wait_reg_mem->function.Value()),
+                          static_cast<u32>(wait_reg_mem->engine.Value()),
+                          static_cast<u32>(wait_reg_mem->mem_space.Value()), wait_reg_mem->Reg());
+                break;
+            }
+            if (wait_reg_mem->function.Value() == PM4CmdWaitRegMem::Function::Always) {
+                break;
+            }
             const u64* wait_addr = wait_reg_mem->Address<u64*>();
             u32 wait_value{};
             if (wait_reg_mem->mem_space.Value() == PM4CmdWaitRegMem::MemSpace::Memory &&
                 Libraries::VideoOut::ExecutorTryReadVoLabelAlias(wait_addr, &wait_value)) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                 const bool completion_wait_stall =
                     executor_completion_flush_pending &&
                     !TestWaitRegMemValue(*wait_reg_mem, wait_value);
@@ -4943,7 +6754,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid,
                        !state->abort) {
                     YIELD_ASC(vqid);
                 }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                 if (completion_wait_stall) {
                     const u64 elapsed_ns = static_cast<u64>(
                         std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -4957,7 +6768,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid,
 #endif
                 break;
             }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             {
                 const u64 sidecar_dependency_tick = ConsumeCompletionWaitForExecutor(
                     state, Pm4Engine::Compute, *wait_reg_mem);
@@ -4967,7 +6778,23 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid,
                     break;
                 }
                 u32 current_value{};
-                ExecutorReadWaitRegMemValue(*wait_reg_mem, regs.reg_array, &current_value);
+                auto wait_source =
+                    ExecutorReadWaitRegMemValue(*wait_reg_mem, regs.reg_array, &current_value);
+                if (wait_source == ExecutorWaitValueSource::Unresolved) {
+                    static std::atomic<u32> unresolved_wait_logs{0};
+                    if (unresolved_wait_logs.fetch_add(1, std::memory_order_relaxed) < 16) {
+                        __android_log_print(
+                            ANDROID_LOG_ERROR, "LSX4Native",
+                            "[EXECUTOR_PM4_WAIT_UNMAPPED] engine=compute queue=%u addr=0x%llx "
+                            "function=%u ref=0x%x mask=0x%x",
+                            vqid, static_cast<unsigned long long>(
+                                      reinterpret_cast<uintptr_t>(wait_addr)),
+                            static_cast<u32>(wait_reg_mem->function.Value()), wait_reg_mem->ref,
+                            wait_reg_mem->mask);
+                    }
+                    state->abort = true;
+                    break;
+                }
                 const bool untracked_wait_pending =
                     !TestWaitRegMemValue(*wait_reg_mem, current_value);
                 bool untracked_gpu_publication_deferred = false;
@@ -4989,16 +6816,34 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid,
                 if (untracked_wait_pending &&
                     SynchronizeUntrackedMemoryWaitForExecutor(
                         *wait_reg_mem, current_value,
-                        wait_reg_mem->mem_space.Value() ==
-                            PM4CmdWaitRegMem::MemSpace::Memory,
+                        ExecutorWaitValueSourceIsManagedMemory(wait_source),
                         untracked_gpu_publication_deferred)) {
                     ++executor_logical_wait_count;
                     break;
                 }
-                while (!wait_reg_mem->Test(regs.reg_array) && !state->abort) {
-                    ParkMemoryWaitForExecutor(vqid + 1, *wait_reg_mem,
-                                              untracked_gpu_publication_deferred);
+                ExecutorForcedWaitPass(vqid + 1).store(false, std::memory_order_relaxed);
+                while (!TestWaitRegMemValue(*wait_reg_mem, current_value) && !state->abort &&
+                       !ExecutorForcedWaitPass(vqid + 1).exchange(false)) {
+                    if (ExecutorWaitValueSourceIsManagedMemory(wait_source)) {
+                        ParkMemoryWaitForExecutor(vqid + 1, *wait_reg_mem,
+                                                  untracked_gpu_publication_deferred);
+                    }
                     YIELD_ASC(vqid);
+                    wait_source = ExecutorReadWaitRegMemValue(
+                        *wait_reg_mem, regs.reg_array, &current_value);
+                    if (wait_source == ExecutorWaitValueSource::Unresolved) {
+                        state->abort = true;
+                        break;
+                    }
+                    if (!TestWaitRegMemValue(*wait_reg_mem, current_value)) {
+                        const u64 parked_dependency_tick = ConsumeCompletionWaitForExecutor(
+                            state, Pm4Engine::Compute, *wait_reg_mem);
+                        if (parked_dependency_tick != 0) {
+                            OrderGpuWorkAfterCompletionForExecutor(parked_dependency_tick);
+                            ++executor_logical_wait_count;
+                            break;
+                        }
+                    }
                 }
                 break;
             }
@@ -5010,6 +6855,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid,
             break;
         }
         case PM4ItOpcode::ReleaseMem: {
+            ClaudeSyncNote(1, 4);
             const auto* release_mem = reinterpret_cast<const PM4CmdReleaseMem*>(header);
             if (rasterizer) {
                 rasterizer->ProcessDownloadImages();
@@ -5026,7 +6872,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid,
                     return 0u;
                 }
             }();
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             if (rasterizer && ExecutorBoundedRasterizerPipeline()) {
                 const auto packet = *release_mem;
                 const auto signal_irq = [pipe_id = queue.pipe_id,
@@ -5049,7 +6895,16 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid,
                                            packet.num_dw * sizeof(u32), false, true);
                     const u64 completion_tick = ArmGpuCompletionTickForExecutor();
                     if (completion_tick != 0) {
-                        QueueGpuCompletionForExecutor(completion_tick, signal_irq);
+                        if (ExecutorTypedGpuCompletionBatchEnabled()) {
+                            QueueTypedGpuCompletionForExecutor({
+                                .gpu_tick = completion_tick,
+                                .interrupt_select = static_cast<u32>(packet.int_sel.Value()),
+                                .pipe_id = queue.pipe_id,
+                                .kind = ExecutorGpuCompletionKind::ComputeIrq,
+                            });
+                        } else {
+                            QueueGpuCompletionForExecutor(completion_tick, signal_irq);
+                        }
                     } else {
                         signal_irq();
                     }
@@ -5111,8 +6966,21 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid,
                                 state, Pm4Engine::Compute, packet.Address<VAddr>(),
                                 packet.DataQWord(), sizeof(u64), completion_tick);
                         }
-                        QueueGpuCompletionForExecutor(completion_tick,
-                                                     std::move(complete_release));
+                        if (ExecutorTypedGpuCompletionBatchEnabled()) {
+                            QueueTypedGpuCompletionForExecutor({
+                                .state = state,
+                                .address = packet.Address<VAddr>(),
+                                .value = packet.DataQWord(),
+                                .gpu_tick = completion_tick,
+                                .data_select = static_cast<u32>(packet.data_sel.Value()),
+                                .interrupt_select = static_cast<u32>(packet.int_sel.Value()),
+                                .pipe_id = queue.pipe_id,
+                                .kind = ExecutorGpuCompletionKind::ComputeRelease,
+                            });
+                        } else {
+                            QueueGpuCompletionForExecutor(completion_tick,
+                                                         std::move(complete_release));
+                        }
                     } else {
                         complete_release();
                     }
@@ -5134,6 +7002,11 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid,
             break;
         }
         case PM4ItOpcode::EventWrite: {
+            {
+                const auto* event = reinterpret_cast<const PM4CmdEventWrite*>(header);
+                ClaudeSyncNote(1, event->event_type.Value() == EventType::CsPartialFlush ? 1 : 5,
+                               static_cast<u32>(event->event_type.Value()));
+            }
             break;
         }
         default:
@@ -5151,7 +7024,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid,
         }
     }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     flush_gnm_dma_batch();
 #endif
     if (state->abort && advances_ring) {
@@ -5159,6 +7032,18 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid,
     }
     if (!state->abort && descriptor_candidate) {
         RememberPm4DescriptorPlan(std::move(descriptor_candidate));
+    }
+    {
+        static const int claude_acb_flush = [] {
+            const char* value = std::getenv("EXECUTOR_CLAUDE_ACB_FLUSH");
+            return value ? std::atoi(value) : 0;
+        }();
+        const bool phase_on = claude_acb_flush == 1 ||
+            (claude_acb_flush == 2 && (static_cast<long long>(std::time(nullptr)) / 5) % 2 == 0);
+        if (phase_on && claude_dispatched && ib_depth == 0 && !state->abort && rasterizer &&
+            !IsRendererTerminal()) {
+            rasterizer->Flush();
+        }
     }
     FIBER_EXIT;
 }
@@ -5197,17 +7082,33 @@ Liverpool::CmdBuffer Liverpool::CopyCmdBuffers(std::span<const u32> dcb, std::sp
 }
 
 void Liverpool::SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorEopTraceLiverpoolReceive(dcb, ccb, IsRendererTerminal());
 #endif
     if (IsRendererTerminal()) {
         Platform::IrqC::Instance()->Signal(Platform::InterruptId::GpuIdle);
         return;
     }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    // Publish deferred FEX writes before taking the immutable command-buffer
+    // snapshot. The boundary was already required for every submission, but
+    // doing it after CopyGuestPm4Words allowed a partially published DCB to be
+    // captured and then dropped as malformed.
+    bool epoch_boundary =
+        VideoCore::PageManager::BeginFexDeferredWriteSubmitBoundary();
+    SCOPE_EXIT {
+        VideoCore::PageManager::EndFexDeferredWriteSubmitBoundary(
+            epoch_boundary);
+    };
+    if (epoch_boundary) {
+        VideoCore::PageManager::DrainFexDeferredWriteEpochs(true, 0, 0,
+                                                            true);
+    }
+#endif
     std::vector<u32> owned_dcb;
     std::vector<u32> owned_ccb;
     bool own_submitted_buffers = Config::copyGPUCmdBuffers();
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     own_submitted_buffers = true;
 #endif
     if (own_submitted_buffers) {
@@ -5220,7 +7121,7 @@ void Liverpool::SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb) {
             CopyGuestPm4Words(reinterpret_cast<VAddr>(ccb.data()),
                               static_cast<u32>(ccb.size()), owned_ccb);
         if (!copied_dcb || !copied_ccb) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             ExecutorPrepareGuestPm4Read(dcb);
             ExecutorPrepareGuestPm4Read(ccb);
 #endif
@@ -5231,7 +7132,70 @@ void Liverpool::SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb) {
 
     const VAddr logical_dcb_base = reinterpret_cast<VAddr>(dcb.data());
     auto state = std::make_shared<Pm4SubmissionState>();
-#ifdef __ANDROID__
+    std::shared_ptr<const Pm4DescriptorPlan> captured_root_plan;
+    if (VideoCore::IsManagedVulkanDriverOptimization() && Pm4DescriptorCacheEnabled() &&
+        !owned_dcb.empty() && owned_dcb.size() <= std::numeric_limits<u32>::max()) {
+        auto captured_dcb = std::span<const u32>{owned_dcb};
+        bool malformed = false;
+        bool layout_mismatch = false;
+        captured_root_plan = CapturePm4DescriptorPlan(
+            MakePm4LayoutKey(Pm4Engine::Graphics, captured_dcb), captured_dcb, &malformed,
+            &layout_mismatch);
+        if (malformed || layout_mismatch) {
+            // The first copy can overlap a guest worker publishing a packet.
+            // Recopy the whole root immediately, while SubmitGfx still owns
+            // the capture boundary and before the guest can reuse the DCB.
+            std::vector<u32> refreshed;
+            const bool recopied = CopyGuestPm4Words(
+                logical_dcb_base, static_cast<u32>(owned_dcb.size()), refreshed);
+            if (recopied) {
+                owned_dcb = std::move(refreshed);
+                captured_dcb = std::span<const u32>{owned_dcb};
+                captured_root_plan = CapturePm4DescriptorPlan(
+                    MakePm4LayoutKey(Pm4Engine::Graphics, captured_dcb), captured_dcb,
+                    &malformed, &layout_mismatch, true);
+            }
+            if (!recopied || malformed) {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+                __android_log_print(
+                    ANDROID_LOG_ERROR, "LSX4Native",
+                    "[EXECUTOR_PM4_CAPTURE_REJECTED] engine=graphics addr=0x%llx words=%u "
+                    "reason=%s",
+                    static_cast<unsigned long long>(logical_dcb_base),
+                    static_cast<u32>(owned_dcb.size()),
+                    recopied ? "malformed-after-immediate-recopy" : "recopy-unreadable");
+#endif
+                Platform::IrqC::Instance()->Signal(Platform::InterruptId::GpuIdle);
+                return;
+            }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+            static std::atomic<u32> capture_recopy_logs{0};
+            if (capture_recopy_logs.fetch_add(1, std::memory_order_relaxed) < 16) {
+                __android_log_print(
+                    ANDROID_LOG_WARN, "LSX4Native",
+                    "[EXECUTOR_PM4_CAPTURE_RECOPIED] engine=graphics addr=0x%llx words=%u",
+                    static_cast<unsigned long long>(logical_dcb_base),
+                    static_cast<u32>(owned_dcb.size()));
+            }
+#endif
+        }
+    }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    if (Pm4DiffTrace::Active()) {
+        state->diff_submit_sequence = Pm4DiffTrace::NextSubmitSequence();
+        auto* const memory = Core::Memory::Instance();
+        const auto submitted_dcb = owned_dcb.empty()
+                                       ? dcb
+                                       : std::span<const u32>{owned_dcb};
+        const auto submitted_ccb = owned_ccb.empty()
+                                       ? ccb
+                                       : std::span<const u32>{owned_ccb};
+        Pm4DiffTrace::Root(
+            state->diff_submit_sequence, dcb, submitted_dcb, ccb, submitted_ccb,
+            logical_dcb_base, reinterpret_cast<VAddr>(ccb.data()),
+            ExecutorPm4DiffAliasEpoch(), ExecutorPm4DiffWriteEpoch(),
+            memory != nullptr && memory->PhysicalAliasingMayExist());
+    }
     if (RenderWaveTrace::Enabled()) {
         state->trace_submit_sequence = RenderWaveTrace::NextSubmitSequence();
         state->trace_root_dcb = logical_dcb_base;
@@ -5245,17 +7209,48 @@ void Liverpool::SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb) {
         SnapshotCpuIndirectGraph(Pm4Engine::Graphics, owned_dcb, state);
         SnapshotCpuIndirectGraph(Pm4Engine::Constant, owned_ccb, state);
     }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    // All bytes consumed asynchronously are owned now; reopen FEX write
+    // admission before enqueueing so the publication gate covers only the
+    // bounded snapshot, not renderer scheduling.
+    VideoCore::PageManager::EndFexDeferredWriteSubmitBoundary(epoch_boundary);
+    epoch_boundary = false;
+#endif
     auto task = ProcessGraphics(dcb, ccb, std::move(owned_dcb), std::move(owned_ccb),
-                                std::move(state), 0, nullptr, logical_dcb_base);
+                                std::move(state), 0, nullptr, logical_dcb_base,
+                                std::move(captured_root_plan));
     u32 published_submit_count = 0;
     if (!PublishSubmit(GfxQueueId, task.handle, &published_submit_count)) {
         task.handle.destroy();
         Platform::IrqC::Instance()->Signal(Platform::InterruptId::GpuIdle);
         return;
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorEopTraceLiverpoolEnqueue(dcb, ccb, published_submit_count);
 #endif
+    const auto cpu_policy = Common::GetCpuTuningPolicy();
+    if (!IsGpuThread() &&
+        (cpu_policy.cpu_gpu_dual_thread == 0 || cpu_policy.cpu_gpu_sync == 0)) {
+        std::unique_lock lock{submit_mutex};
+        submit_cv.wait(lock, [this] {
+            return IsRendererTerminal() ||
+                   num_submits.load(std::memory_order_acquire) == 0;
+        });
+        Common::NoteCpuTuningEvent(Common::CpuTuningEvent::CpuGpuSyncs);
+    } else if (!IsGpuThread() && cpu_policy.cpu_gpu_sync == 1 &&
+               published_submit_count > AdaptiveCpuGpuQueueHighWater) {
+        // Preserve the established asynchronous renderer overlap while still
+        // bounding runaway producers. Drain to the low watermark so Adaptive
+        // does not become a wait on every guest submit.
+        std::unique_lock lock{submit_mutex};
+        submit_cv.wait(lock, [this] {
+            return IsRendererTerminal() ||
+                   num_submits.load(std::memory_order_acquire) <=
+                       AdaptiveCpuGpuQueueLowWater ||
+                   g_executor_gpu_waits_on_cpu.load(std::memory_order_acquire);
+        });
+        Common::NoteCpuTuningEvent(Common::CpuTuningEvent::CpuGpuSyncs);
+    }
 }
 
 std::vector<u8> Liverpool::ExecutorCaptureGnmcapFrame(std::span<const u32> dcb,
@@ -5361,24 +7356,74 @@ void Liverpool::SubmitAsc(u32 gnm_vqid, std::span<const u32> acb) {
         Platform::IrqC::Instance()->Signal(Platform::InterruptId::GpuIdle);
         return;
     }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    // Snapshot compute commands only after the already-required FEX deferred
+    // write boundary has published the guest byte image.
+    bool epoch_boundary =
+        VideoCore::PageManager::BeginFexDeferredWriteSubmitBoundary();
+    SCOPE_EXIT {
+        VideoCore::PageManager::EndFexDeferredWriteSubmitBoundary(
+            epoch_boundary);
+    };
+    if (epoch_boundary) {
+        VideoCore::PageManager::DrainFexDeferredWriteEpochs(true, 0, 0,
+                                                            true);
+    }
+#endif
     ASSERT_MSG(gnm_vqid > 0 && gnm_vqid < NumTotalQueues, "Invalid virtual ASC queue index");
     const auto vqid = gnm_vqid - 1;
     const VAddr logical_acb_base = reinterpret_cast<VAddr>(acb.data());
     std::vector<u32> owned_acb;
     if (!acb.empty() &&
         !CopyGuestPm4Words(logical_acb_base, static_cast<u32>(acb.size()), owned_acb)) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         ExecutorPrepareGuestPm4Read(acb);
 #endif
         owned_acb.assign(acb.begin(), acb.end());
     }
     auto state = std::make_shared<Pm4SubmissionState>();
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    if (Pm4DiffTrace::Active()) {
+        state->diff_submit_sequence = Pm4DiffTrace::NextSubmitSequence();
+        Pm4DiffTrace::Indirect(
+            "root", Pm4DiffTrace::Engine::Compute,
+            state->diff_submit_sequence, 0, logical_acb_base, owned_acb, false,
+            ExecutorPm4DiffAliasEpoch(), ExecutorPm4DiffWriteEpoch());
+    }
+#endif
     SnapshotCpuIndirectGraph(Pm4Engine::Compute, owned_acb, state);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    VideoCore::PageManager::EndFexDeferredWriteSubmitBoundary(epoch_boundary);
+    epoch_boundary = false;
+#endif
     auto task = ProcessCompute(acb, vqid, std::move(owned_acb), std::move(state), 0,
                                logical_acb_base);
-    if (!PublishSubmit(gnm_vqid, task.handle)) {
+    u32 published_submit_count = 0;
+    if (!PublishSubmit(gnm_vqid, task.handle, &published_submit_count)) {
         task.handle.destroy();
         Platform::IrqC::Instance()->Signal(Platform::InterruptId::GpuIdle);
+        return;
+    }
+    const auto cpu_policy = Common::GetCpuTuningPolicy();
+    if (!IsGpuThread() &&
+        (cpu_policy.cpu_gpu_dual_thread == 0 || cpu_policy.cpu_gpu_sync == 0)) {
+        std::unique_lock lock{submit_mutex};
+        submit_cv.wait(lock, [this] {
+            return IsRendererTerminal() ||
+                   num_submits.load(std::memory_order_acquire) == 0;
+        });
+        Common::NoteCpuTuningEvent(Common::CpuTuningEvent::CpuGpuSyncs);
+    } else if (!IsGpuThread() && cpu_policy.cpu_gpu_sync == 1 &&
+               published_submit_count > AdaptiveCpuGpuQueueHighWater) {
+        // Use the same hysteretic bound for compute submissions as graphics.
+        std::unique_lock lock{submit_mutex};
+        submit_cv.wait(lock, [this] {
+            return IsRendererTerminal() ||
+                   num_submits.load(std::memory_order_acquire) <=
+                       AdaptiveCpuGpuQueueLowWater ||
+                   g_executor_gpu_waits_on_cpu.load(std::memory_order_acquire);
+        });
+        Common::NoteCpuTuningEvent(Common::CpuTuningEvent::CpuGpuSyncs);
     }
 }
 

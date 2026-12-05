@@ -8,6 +8,7 @@
 #include "video_core/amdgpu/resource.h"
 
 #include <bit>
+#include <limits>
 #include <boost/container/static_vector.hpp>
 
 namespace Shader {
@@ -25,7 +26,32 @@ enum class BufferType : u32 {
     FaultBuffer,
     GdsBuffer,
     SharedMemory,
+    // Appended to preserve the serialized numeric identity of every existing
+    // buffer type. BdaPagetable itself is segment zero on the segmented route.
+    BdaPagetableSegment1,
+    BdaPagetableSegment2,
+    BdaPagetableSegment3,
 };
+
+constexpr bool IsBdaPageTableBufferType(const BufferType type) {
+    return type == BufferType::BdaPagetable ||
+           type == BufferType::BdaPagetableSegment1 ||
+           type == BufferType::BdaPagetableSegment2 ||
+           type == BufferType::BdaPagetableSegment3;
+}
+
+constexpr u32 BdaPageTableSegmentIndex(const BufferType type) {
+    switch (type) {
+    case BufferType::BdaPagetableSegment1:
+        return 1;
+    case BufferType::BdaPagetableSegment2:
+        return 2;
+    case BufferType::BdaPagetableSegment3:
+        return 3;
+    default:
+        return 0;
+    }
+}
 
 struct Info;
 
@@ -52,7 +78,9 @@ struct BufferResource {
 
     constexpr AmdGpu::Buffer GetSharp(const auto& info) const noexcept {
         AmdGpu::Buffer buffer{};
-        if (inline_cbuf) {
+        // Descriptor origin is independent of record count. An immediate
+        // zero-length buffer still has no user-data descriptor to read.
+        if (IsSpecial() || sharp_idx == std::numeric_limits<u32>::max()) {
             buffer = inline_cbuf;
             if (inline_cbuf.base_address != 1) {
                 buffer.base_address += info.pgm_base;

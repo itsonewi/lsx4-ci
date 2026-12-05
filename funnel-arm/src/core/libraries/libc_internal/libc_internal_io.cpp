@@ -19,13 +19,17 @@
 #include "core/libraries/libc_internal/libc_internal_io.h"
 #include "core/libraries/libc_internal/libc_internal_threads.h"
 #include "core/libraries/libs.h"
-#include "printf.h"
+#include "core/libraries/libc_internal/printf.h"
+#if defined(LSX4_APPLE_RUNTIME)
+#include "core/aerolib/hle_varargs.h"
+#endif
 
 #ifdef __ANDROID__
 #include <android/log.h>
 #include <array>
 #include <atomic>
 #include <mutex>
+#include "core/aerolib/hle_varargs.h"
 #include "core/aerolib/stubs.h"
 #endif
 
@@ -45,6 +49,23 @@ s32 PS4_SYSV_ABI internal_snprintf(char* s, u64 n, VA_ARGS) {
     VA_CTX(ctx);
     return snprintf_ctx(s, n, &ctx);
 }
+
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+bool InvokeInternalSnprintfFexRaw(
+    u64, const Core::AeroLib::AndroidX64HleRawCall& call,
+    Core::AeroLib::AndroidX64HleRawResult& result) {
+    Common::VaCtx context{};
+    if (!Core::AeroLib::BuildAndroidX64VaContext(call, 2, 0, 0, &context)) {
+        return false;
+    }
+    const s32 value = snprintf_ctx(reinterpret_cast<char*>(call.gpr[0]),
+                                   call.gpr[1], &context);
+    if (context.va_list.overflow_read_failed) {
+        return false;
+    }
+    return Core::AeroLib::HleAbiDetail::StoreReturn(value, result);
+}
+#endif
 
 std::map<s32, OrbisFILE*> g_files{};
 static constexpr s32 g_initial_files = 5;
@@ -807,7 +828,13 @@ s32 PS4_SYSV_ABI internal_fclose(OrbisFILE* file) {
 }
 
 void RegisterlibSceLibcInternalIo(Core::Loader::SymbolsResolver* sym) {
-    LIB_FUNCTION("eLdDw6l0-bU", "libSceLibcInternal", 1, "libSceLibcInternal", internal_snprintf);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    LIB_FUNCTION_RAW("eLdDw6l0-bU", "libSceLibcInternal", 1, "libSceLibcInternal",
+                     internal_snprintf, &InvokeInternalSnprintfFexRaw);
+#else
+    LIB_FUNCTION("eLdDw6l0-bU", "libSceLibcInternal", 1, "libSceLibcInternal",
+                 internal_snprintf);
+#endif
     LIB_FUNCTION("MUjC4lbHrK4", "libSceLibcInternal", 1, "libSceLibcInternal", internal_fflush);
     LIB_FUNCTION("xGT4Mc55ViQ", "libSceLibcInternal", 1, "libSceLibcInternal", internal__Fofind);
     LIB_FUNCTION("dREVnZkAKRE", "libSceLibcInternal", 1, "libSceLibcInternal", internal__Foprep);

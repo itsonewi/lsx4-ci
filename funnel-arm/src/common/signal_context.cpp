@@ -21,11 +21,11 @@ void* GetXmmPointer(void* ctx, u8 index) {
 #define CASE(index)                                                                                \
     case index:                                                                                    \
         return (void*)(&((EXCEPTION_POINTERS*)ctx)->ContextRecord->Xmm##index.Low)
-#elif defined(__APPLE__)
+#elif defined(__APPLE__) && defined(ARCH_X86_64)
 #define CASE(index)                                                                                \
     case index:                                                                                    \
         return (void*)(&((ucontext_t*)ctx)->uc_mcontext->__fs.__fpu_xmm##index);
-#elif defined(__ANDROID__) && defined(ARCH_ARM64)
+#elif (defined(__ANDROID__) || defined(__APPLE__)) && defined(ARCH_ARM64)
 #define CASE(index)                                                                                \
     case index:                                                                                    \
         return nullptr
@@ -62,6 +62,9 @@ void* GetXmmPointer(void* ctx, u8 index) {
 void* GetRip(void* ctx) {
 #if defined(_WIN32)
     return (void*)((EXCEPTION_POINTERS*)ctx)->ContextRecord->Rip;
+#elif defined(__APPLE__) && defined(ARCH_ARM64)
+    return reinterpret_cast<void*>(__darwin_arm_thread_state64_get_pc(
+        static_cast<ucontext_t*>(ctx)->uc_mcontext->__ss));
 #elif defined(__APPLE__)
     return (void*)((ucontext_t*)ctx)->uc_mcontext->__ss.__rip;
 #elif defined(__ANDROID__) && defined(ARCH_ARM64)
@@ -72,7 +75,10 @@ void* GetRip(void* ctx) {
 }
 
 void* GetLinkRegister(void* ctx) {
-#if defined(__aarch64__)
+#if defined(__APPLE__) && defined(ARCH_ARM64)
+    return reinterpret_cast<void*>(__darwin_arm_thread_state64_get_lr(
+        static_cast<ucontext_t*>(ctx)->uc_mcontext->__ss));
+#elif defined(__aarch64__)
     return reinterpret_cast<void*>(
         reinterpret_cast<ucontext_t*>(ctx)->uc_mcontext.regs[30]);
 #else
@@ -84,6 +90,10 @@ void* GetLinkRegister(void* ctx) {
 void IncrementRip(void* ctx, u64 length) {
 #if defined(_WIN32)
     ((EXCEPTION_POINTERS*)ctx)->ContextRecord->Rip += length;
+#elif defined(__APPLE__) && defined(ARCH_ARM64)
+    auto& state = static_cast<ucontext_t*>(ctx)->uc_mcontext->__ss;
+    const auto pc = __darwin_arm_thread_state64_get_pc(state);
+    __darwin_arm_thread_state64_set_pc_fptr(state, reinterpret_cast<void (*)()>(pc + length));
 #elif defined(__APPLE__)
     ((ucontext_t*)ctx)->uc_mcontext->__ss.__rip += length;
 #elif defined(__ANDROID__) && defined(ARCH_ARM64)

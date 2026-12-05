@@ -13,6 +13,7 @@
 #include "core/libraries/ime/ime_dialog_ui.h"
 #include "core/tls.h"
 #include "imgui/imgui_std.h"
+#include "imgui/renderer/imgui_core.h"
 
 using namespace ImGui;
 
@@ -327,6 +328,7 @@ void ImeDialogUi::Draw() {
         SetCursorPosX(button_start_pos);
 
         if (Button(button_text, BUTTON_SIZE) ||
+            ImGui::Core::ConsumeHostTextSubmit(GetID("##ImeDialogInput")) ||
             (!state->is_multi_line && IsKeyPressed(ImGuiKey_Enter))) {
             *status = OrbisImeDialogStatus::Finished;
             result->endstatus = OrbisImeDialogEndStatus::Ok;
@@ -334,7 +336,7 @@ void ImeDialogUi::Draw() {
 
         SameLine(0.0f, button_spacing);
 
-        if (Button("Cancel##ImeDialogCancel", BUTTON_SIZE)) {
+        if (Button("Cancel##ImeDialogCancel", BUTTON_SIZE) || IsKeyPressed(ImGuiKey_Escape)) {
             *status = OrbisImeDialogStatus::Finished;
             result->endstatus = OrbisImeDialogEndStatus::UserCanceled;
         }

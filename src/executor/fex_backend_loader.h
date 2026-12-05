@@ -18,7 +18,7 @@ enum class LoaderState : std::uint32_t {
     ActivationStaged = 2,
     Active = 3,
     Failed = 4,
-
+    /* Adapter may be process-active, but its returned contract was invalid. */
     ActivationStranded = 5,
 };
 
@@ -60,11 +60,11 @@ struct LoaderStatus {
     std::string error;
 };
 
-
-
-
-
-
+/*
+ * Builds a cache namespace from the same immutable profile selected by
+ * Preflight().  Keeping the platform/profile identity here prevents PS4 and
+ * PS5 callers from accidentally sharing translated artifacts.
+ */
 [[nodiscard]] std::string BuildPlatformCacheNamespace(std::string_view adapter_family,
                                                       std::uint32_t platform_mask,
                                                       GuestCpuProfileKind guest_cpu_profile,
@@ -139,39 +139,39 @@ struct DeferredWriteEpochCallbacks {
 };
 
 [[nodiscard]] bool Preflight(const PreflightRequest& request) noexcept;
-
-
-
-
-
+/*
+ * Calls the process-lifetime adapter activation and validates its result, but
+ * deliberately keeps the API unreachable from both normal and signal paths.
+ * The host must reserve its immutable signal-owner slot before this call.
+ */
 [[nodiscard]] bool StageActivation(const Lsx4FexHostCallbacksV3& callbacks,
                                    const Lsx4FexExecutableRangeSnapshotV5* initial_ranges) noexcept;
-
+/* Publishes the already staged, fully validated API with release ordering. */
 [[nodiscard]] bool CommitActivation() noexcept;
 [[nodiscard]] LoaderStatus Status();
 [[nodiscard]] const Lsx4FexBackendApiV3* ActiveApi() noexcept;
-
+/* Async-signal-safe after CommitActivation succeeds; the table is process-resident. */
 [[nodiscard]] const Lsx4FexBackendApiV3* ActiveApiForSignal() noexcept;
-
+/* Optional adapter diagnostic. Async-signal-safe after CommitActivation. */
 [[nodiscard]] std::uint64_t DecodeSignalContextGuestRip(const void* raw_context) noexcept;
-
+/* Optional marker-gated diagnostic; absent adapters return false. */
 [[nodiscard]] bool ConfigureExactStoreWatch(std::uint64_t begin, std::uint64_t end,
                                             std::uint32_t flags) noexcept;
-
+/* Returns 1 for a hit, 0 when empty, and -1 when unavailable/error. */
 [[nodiscard]] int TakeExactStoreWatchHit(ExactStoreWatchHit& hit) noexcept;
-
+/* Marker-gated pre-RA diagnostic; returns 1/0/-1 like the exact store watch. */
 [[nodiscard]] int TakeGuestStoreTraceHit(GuestStoreTraceHit& hit) noexcept;
-
-
-
-
-
+/*
+ * Optional default-off proof query. A returned numeric zero is meaningful only
+ * when its bit is present in valid_mask; unavailable metrics are never filled
+ * from another backend or a similarly named proxy.
+ */
 [[nodiscard]] int QueryProofMetrics(Lsx4FexProofMetricsV1& metrics) noexcept;
-
-
+/* Optional post-store epoch bridge. Configure only after StageActivation and
+ * before the first guest thread; Arm is async-signal-safe after preflight. */
 [[nodiscard]] bool ConfigureDeferredWriteEpoch(
     const DeferredWriteEpochCallbacks& callbacks) noexcept;
 [[nodiscard]] int ArmDeferredWriteEpochCurrent(std::uint64_t token) noexcept;
 [[nodiscard]] int KickDeferredWriteEpochOwner(std::int64_t host_tid) noexcept;
 
-}
+} // namespace Executor::Fex

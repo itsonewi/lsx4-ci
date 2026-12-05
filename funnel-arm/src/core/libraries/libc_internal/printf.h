@@ -52,6 +52,7 @@
 
 #include <stdio.h>
 
+#include <algorithm>
 #include <cstdarg>
 #include <cstddef>
 #include <cstdint>
@@ -349,11 +350,10 @@ static inline size_t _ftoa(out_fct_type out, char* buffer, size_t idx, size_t ma
 #endif
 
 static inline int _vsnprintf(out_fct_type out, char* buffer, const char* format,
-                             Common::VaList* va_list) {
+                             Common::VaList* va_list,
+                             size_t maxlen = static_cast<size_t>(-1)) {
     unsigned int flags, width, precision, n;
     size_t idx = 0U;
-    auto maxlen = static_cast<size_t>(-1);
-
     if (!buffer) {
         out = _out_null;
     }
@@ -500,10 +500,11 @@ static inline int _vsnprintf(out_fct_type out, char* buffer, const char* format,
                                           value < 0, base, precision, width, flags);
 #endif
                 } else if (flags & FLAGS_LONG) {
-                    auto value = vaArgLong(va_list);
-                    idx = _ntoa_long(out, buffer, idx, maxlen,
-                                     (unsigned long)(value > 0 ? value : 0 - value), value < 0,
-                                     base, precision, width, flags);
+                    const s64 value = vaArgLong(va_list);
+                    const u64 magnitude = value < 0 ? 0 - static_cast<u64>(value)
+                                                    : static_cast<u64>(value);
+                    idx = _ntoa_long_long(out, buffer, idx, maxlen, magnitude, value < 0,
+                                          base, precision, width, flags);
                 } else {
                     const int value =
                         (flags & FLAGS_CHAR)    ? static_cast<char>(vaArgInteger(va_list))
@@ -521,8 +522,8 @@ static inline int _vsnprintf(out_fct_type out, char* buffer, const char* format,
                                           precision, width, flags);
 #endif
                 } else if (flags & FLAGS_LONG) {
-                    idx = _ntoa_long(out, buffer, idx, maxlen, static_cast<u32>(vaArgLong(va_list)),
-                                     false, base, precision, width, flags);
+                    idx = _ntoa_long_long(out, buffer, idx, maxlen, vaArgULong(va_list), false,
+                                          base, precision, width, flags);
                 } else {
                     const unsigned int value =
                         (flags & FLAGS_CHAR)    ? static_cast<u8>(vaArgInteger(va_list))
@@ -625,7 +626,7 @@ static inline int _vsnprintf(out_fct_type out, char* buffer, const char* format,
 static int printf_ctx(Common::VaCtx* ctx) {
     const char* format = vaArgPtr<const char>(&ctx->va_list);
     char buffer[256];
-    int result = _vsnprintf(_out_buffer, buffer, format, &ctx->va_list);
+    int result = _vsnprintf(_out_buffer, buffer, format, &ctx->va_list, sizeof(buffer));
     printf("%s", buffer);
     return result;
 }
@@ -633,23 +634,29 @@ static int printf_ctx(Common::VaCtx* ctx) {
 static int fprintf_ctx(Common::VaCtx* ctx, char* buf) {
     const char* format = vaArgPtr<const char>(&ctx->va_list);
     char buffer[256];
-    int result = _vsnprintf(_out_buffer, buffer, format, &ctx->va_list);
-    std::strcpy(buf, buffer);
+    int result = _vsnprintf(_out_buffer, buffer, format, &ctx->va_list, sizeof(buffer));
+    std::memcpy(buf, buffer, std::strlen(buffer) + 1);
     return result;
 }
 
 static int vsnprintf_ctx(char* s, size_t n, const char* format, Common::VaList* arg) {
     std::vector<char> buffer(n);
-    int result = _vsnprintf(_out_buffer, buffer.data(), format, arg);
-    std::strcpy(s, buffer.data());
+    int result = _vsnprintf(_out_buffer, buffer.data(), format, arg, n);
+    if (!arg->overflow_read_failed && n != 0 && s != nullptr) {
+        const size_t written = std::min(n - 1, static_cast<size_t>(result));
+        std::memcpy(s, buffer.data(), written + 1);
+    }
     return result;
 }
 
 static int snprintf_ctx(char* s, size_t n, Common::VaCtx* ctx) {
     const char* format = vaArgPtr<const char>(&ctx->va_list);
     std::vector<char> buffer(n);
-    int result = _vsnprintf(_out_buffer, buffer.data(), format, &ctx->va_list);
-    std::strcpy(s, buffer.data());
+    int result = _vsnprintf(_out_buffer, buffer.data(), format, &ctx->va_list, n);
+    if (!ctx->va_list.overflow_read_failed && n != 0 && s != nullptr) {
+        const size_t written = std::min(n - 1, static_cast<size_t>(result));
+        std::memcpy(s, buffer.data(), written + 1);
+    }
     return result;
 }
 

@@ -72,6 +72,16 @@ s64 PS4_SYSV_ABI sceKernelRead(s32 fd, void* buf, u64 nbytes);
 s64 PS4_SYSV_ABI sceKernelPread(s32 fd, void* buf, u64 nbytes, s64 offset);
 s64 PS4_SYSV_ABI sceKernelPwrite(s32 fd, void* buf, u64 nbytes, s64 offset);
 s64 PS4_SYSV_ABI getdirentries(s32 fd, char* buf, u64 nbytes, s64* basep);
+
+enum class HostFileCacheAdvice {
+    Sequential,
+    DontNeed,
+};
+
+// Host-only policy used when a guest copies a large resource into its own
+// memory. It does not modify guest-visible file position or contents.
+bool AdviseHostFileCache(s32 fd, s64 offset, u64 length, HostFileCacheAdvice advice);
+
 void RegisterFileSystem(Core::Loader::SymbolsResolver* sym);
 
 }

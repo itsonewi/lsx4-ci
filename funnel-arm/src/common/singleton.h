@@ -17,6 +17,10 @@ public:
         return m_instance.get();
     }
 
+    static T* TryInstance() noexcept {
+        return m_instance.get();
+    }
+
 protected:
     Singleton();
     ~Singleton();

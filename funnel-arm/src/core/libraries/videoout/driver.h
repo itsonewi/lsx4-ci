@@ -68,7 +68,7 @@ struct VideoOutPort {
         const uintptr_t start =
             CanonicalLabelAddress(reinterpret_cast<uintptr_t>(&buffer_labels[0]));
         const uintptr_t end = start + sizeof(buffer_labels);
-        if (addr < start || size > end - addr) {
+        if (addr < start || addr > end || size > end - addr) {
             return false;
         }
         std::scoped_lock lk{vo_mutex};
@@ -88,7 +88,7 @@ struct VideoOutPort {
         const uintptr_t start =
             CanonicalLabelAddress(reinterpret_cast<uintptr_t>(&buffer_labels[0]));
         const uintptr_t end = start + sizeof(buffer_labels);
-        if (addr < start || size > end - addr) {
+        if (addr < start || addr > end || size > end - addr) {
             return false;
         }
         const auto* src =

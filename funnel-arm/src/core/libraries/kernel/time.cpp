@@ -3,14 +3,16 @@
 
 #include <ctime>
 #include <cstdlib>
+#include <limits>
 #include <mutex>
 #include <thread>
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 #include <android/log.h>
 #include <atomic>
 #endif
 
 #include "common/assert.h"
+#include "common/cpu_tuning_policy.h"
 #include "common/native_clock.h"
 #include "common/thread.h"
 #include "core/libraries/kernel/kernel.h"
@@ -24,7 +26,7 @@
 #include <windows.h>
 #include "common/ntapi.h"
 #else
-#ifdef __APPLE__
+#if defined(__APPLE__) && !defined(LSX4_APPLE_RUNTIME)
 #include <date/tz.h>
 #endif
 #include <ctime>
@@ -33,7 +35,7 @@
 #include <unistd.h>
 #endif
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 extern "C" void executor_live_mono_run_pending_signal_safe_point() __attribute__((weak));
 extern "C" int executor_live_get_current_hle_call_site(std::uint64_t* guest_return,
                                                        std::uint64_t* return_off,
@@ -48,14 +50,73 @@ namespace Libraries::Kernel {
 static u64 initial_ptc;
 static std::unique_ptr<Common::NativeClock> clock;
 static std::mutex clock_mutex;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 static std::once_flag realtime_origin_once;
 static u64 realtime_origin_us;
 static u64 realtime_process_origin_us;
 static bool realtime_origin_valid;
+
+struct AndroidLocalTimeInfo {
+    s32 utc_offset_seconds;
+    s32 daylight_seconds;
+};
+
+// Android's gettimeofday(2) timezone argument is obsolete and commonly reports UTC even when the
+// framework timezone is not UTC. Resolve the offset for the supplied instant from bionic's timezone
+// database instead. Keeping the total UTC offset and DST adjustment separate matches the two fields
+// returned by the PS4 conversion APIs.
+static bool ResolveAndroidUtcToLocal(const time_t utc_time, AndroidLocalTimeInfo* info) {
+    std::tm local{};
+    if (info == nullptr || ::localtime_r(&utc_time, &local) == nullptr) {
+        return false;
+    }
+
+    const auto utc_offset = static_cast<s64>(local.tm_gmtoff);
+    s64 daylight = 0;
+    if (local.tm_isdst > 0) {
+        std::tm standard = local;
+        standard.tm_isdst = 0;
+        const time_t standard_utc = ::mktime(&standard);
+        const auto candidate = static_cast<s64>(standard_utc) - static_cast<s64>(utc_time);
+        if (candidate > 0 && candidate <= 24 * 60 * 60) {
+            daylight = candidate;
+        }
+    }
+
+    if (utc_offset < std::numeric_limits<s32>::min() ||
+        utc_offset > std::numeric_limits<s32>::max() ||
+        daylight > std::numeric_limits<s32>::max()) {
+        return false;
+    }
+    info->utc_offset_seconds = static_cast<s32>(utc_offset);
+    info->daylight_seconds = static_cast<s32>(daylight);
+    return true;
+}
+
+static bool ResolveAndroidLocalToUtc(const time_t local_time, const s64 is_dst_hint,
+                                     time_t* utc_time, AndroidLocalTimeInfo* info) {
+    if (utc_time == nullptr || info == nullptr) {
+        return false;
+    }
+
+    // The input is a PS4 "wall-clock seconds" value. Decode its fields as UTC first, then ask
+    // bionic to interpret those fields in the device timezone. This also lets mktime resolve DST
+    // gaps/overlaps using the guest-provided tm_isdst hint.
+    std::tm local{};
+    if (::gmtime_r(&local_time, &local) == nullptr) {
+        return false;
+    }
+    local.tm_isdst = is_dst_hint < 0 ? -1 : (is_dst_hint > 0 ? 1 : 0);
+    const time_t resolved_utc = ::mktime(&local);
+    if (!ResolveAndroidUtcToLocal(resolved_utc, info)) {
+        return false;
+    }
+    *utc_time = resolved_utc;
+    return true;
+}
 #endif
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 static bool ShouldTraceLiveSleep() {
     static const bool enabled =
         std::getenv("EXECUTOR_TRACE_LIVE_WIDE") != nullptr ||
@@ -106,10 +167,11 @@ static void EnsureClockInitialized() {
     }
 }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 static u64 GetRelaxedProcessTime() {
     EnsureClockInitialized();
-    return clock->GetTimeUSRelaxed(initial_ptc);
+    return Common::ScaleGuestDuration(clock->GetTimeUSRelaxed(initial_ptc),
+                                      Common::GetCpuTuningPolicy());
 }
 #endif
 
@@ -120,12 +182,14 @@ u64 PS4_SYSV_ABI sceKernelGetTscFrequency() {
 
 u64 PS4_SYSV_ABI sceKernelGetProcessTime() {
     EnsureClockInitialized();
-    return clock->GetTimeUS(initial_ptc);
+    return Common::ScaleGuestDuration(clock->GetTimeUS(initial_ptc),
+                                      Common::GetCpuTuningPolicy());
 }
 
 u64 PS4_SYSV_ABI sceKernelGetProcessTimeCounter() {
     EnsureClockInitialized();
-    return clock->GetUptime() - initial_ptc;
+    return Common::ScaleGuestDuration(clock->GetUptime() - initial_ptc,
+                                      Common::GetCpuTuningPolicy());
 }
 
 u64 PS4_SYSV_ABI sceKernelGetProcessTimeCounterFrequency() {
@@ -135,10 +199,12 @@ u64 PS4_SYSV_ABI sceKernelGetProcessTimeCounterFrequency() {
 
 u64 PS4_SYSV_ABI sceKernelReadTsc() {
     EnsureClockInitialized();
-    return clock->GetUptime();
+    return initial_ptc +
+           Common::ScaleGuestDuration(clock->GetUptime() - initial_ptc,
+                                      Common::GetCpuTuningPolicy());
 }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 static bool ShouldCapLongSleeps() {
     static const bool cap = [] {
         if (std::FILE* f = std::fopen(
@@ -159,12 +225,48 @@ static s32 posix_nanosleep_impl(const OrbisKernelTimespec* rqtp, OrbisKernelTime
         return -1;
     }
     auto duration = std::chrono::nanoseconds(rqtp->tv_sec * 1'000'000'000 + rqtp->tv_nsec);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    const auto cpu_policy = Common::GetCpuTuningPolicy();
+    const auto fast_timer_limit = std::chrono::microseconds(
+        cpu_policy.hle_fast_timers >= 2
+            ? 1000
+            : (cpu_policy.function_replacements >= 2 ? 250 : 75));
+    const bool fast_timer = cpu_policy.hle_fast_timers != 0 &&
+                            cpu_policy.force_real_clock_sync == 0 &&
+                            duration <= fast_timer_limit;
+    const bool idle_skip = cpu_policy.idle_loop_skip != 0 &&
+                           duration <= std::chrono::microseconds(
+                               cpu_policy.idle_loop_skip >= 2 ? 250 : 25);
+    if (fast_timer || idle_skip) {
+        const auto deadline = std::chrono::steady_clock::now() + duration;
+        if (duration.count() == 0 || cpu_policy.hle_fast_timers >= 2 ||
+            cpu_policy.idle_loop_skip >= 2) {
+            std::this_thread::yield();
+        } else {
+            do {
+                std::this_thread::yield();
+            } while (std::chrono::steady_clock::now() < deadline);
+        }
+        if (cpu_policy.sync_on_idle_skip != 0) {
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+        }
+        if (rmtp != nullptr) {
+            rmtp->tv_sec = 0;
+            rmtp->tv_nsec = 0;
+        }
+        Common::NoteCpuTuningEvent(
+            fast_timer ? Common::CpuTuningEvent::HleFastTimers
+                       : Common::CpuTuningEvent::IdleYields);
+        return 0;
+    }
+    Common::NoteCpuTuningEvent(Common::CpuTuningEvent::HleAccurateTimers);
+#endif
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (ShouldCapLongSleeps() && duration >= std::chrono::seconds(1)) {
         duration = std::chrono::milliseconds(20);
     }
 #endif
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (executor_live_mono_run_pending_signal_safe_point) {
         executor_live_mono_run_pending_signal_safe_point();
     }
@@ -208,7 +310,7 @@ static s32 posix_nanosleep_impl(const OrbisKernelTimespec* rqtp, OrbisKernelTime
 
 s32 PS4_SYSV_ABI posix_nanosleep(const OrbisKernelTimespec* rqtp, OrbisKernelTimespec* rmtp) {
     const s32 ret = posix_nanosleep_impl(rqtp, rmtp, true);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     TraceLiveSleep("posix_nanosleep", rqtp, ret);
 #endif
     return ret;
@@ -216,12 +318,12 @@ s32 PS4_SYSV_ABI posix_nanosleep(const OrbisKernelTimespec* rqtp, OrbisKernelTim
 
 s32 PS4_SYSV_ABI sceKernelNanosleep(const OrbisKernelTimespec* rqtp, OrbisKernelTimespec* rmtp) {
     if (const auto ret = posix_nanosleep_impl(rqtp, rmtp, false); ret < 0) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         TraceLiveSleep("sceKernelNanosleep_fail", rqtp, ret);
 #endif
         return ErrnoToSceKernelError(*__Error());
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     TraceLiveSleep("sceKernelNanosleep", rqtp, ORBIS_OK);
 #endif
     return ORBIS_OK;
@@ -565,7 +667,7 @@ s32 PS4_SYSV_ABI posix_gettimeofday(OrbisKernelTimeval* tp, OrbisKernelTimezone*
     }
     return 0;
 #else
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (tp && !tz) {
         std::call_once(realtime_origin_once, [] {
             timeval origin{};
@@ -586,17 +688,33 @@ s32 PS4_SYSV_ABI posix_gettimeofday(OrbisKernelTimeval* tp, OrbisKernelTimezone*
             return 0;
         }
     }
+    if (tz) {
+        timeval tv{};
+        const auto ret = ::gettimeofday(&tv, nullptr);
+        if (ret < 0) {
+            SetPosixErrno(errno);
+            return -1;
+        }
+        if (tp) {
+            tp->tv_sec = tv.tv_sec;
+            tp->tv_usec = tv.tv_usec;
+        }
+        AndroidLocalTimeInfo info{};
+        if (!ResolveAndroidUtcToLocal(tv.tv_sec, &info)) {
+            SetPosixErrno(EINVAL);
+            return -1;
+        }
+        const auto standard_offset = info.utc_offset_seconds - info.daylight_seconds;
+        tz->tz_minuteswest = -standard_offset / 60;
+        tz->tz_dsttime = info.daylight_seconds / 60;
+        return 0;
+    }
 #endif
-    struct timezone tzz;
     timeval tv;
-    const auto ret = gettimeofday(&tv, &tzz);
+    const auto ret = gettimeofday(&tv, nullptr);
     if (tp) {
         tp->tv_sec = tv.tv_sec;
         tp->tv_usec = tv.tv_usec;
-    }
-    if (tz) {
-        tz->tz_dsttime = tzz.tz_dsttime;
-        tz->tz_minuteswest = tzz.tz_minuteswest;
     }
     if (ret < 0) {
         SetPosixErrno(errno);
@@ -621,20 +739,44 @@ s32 PS4_SYSV_ABI sceKernelGettimezone(OrbisKernelTimezone* tz) {
 }
 
 s32 PS4_SYSV_ABI sceKernelConvertLocaltimeToUtc(time_t param_1, int64_t param_2, time_t* seconds,
-                                                OrbisKernelTimezone* timezone, s32* dst_seconds) {
+                                                OrbisTimesec* st, s32* dst_seconds) {
     LOG_INFO(Kernel, "called");
-    if (timezone) {
-        sceKernelGettimezone(timezone);
-        param_1 -= (timezone->tz_minuteswest + timezone->tz_dsttime) * 60;
-        if (seconds) {
-            *seconds = param_1;
-        }
-        if (dst_seconds) {
-            *dst_seconds = timezone->tz_dsttime * 60;
-        }
-    } else {
+    if (st == nullptr) {
         return ORBIS_KERNEL_ERROR_EINVAL;
     }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    time_t utc_time{};
+    AndroidLocalTimeInfo info{};
+    if (!ResolveAndroidLocalToUtc(param_1, param_2, &utc_time, &info)) {
+        return ORBIS_KERNEL_ERROR_EINVAL;
+    }
+    if (seconds) {
+        *seconds = utc_time;
+    }
+    if (dst_seconds) {
+        *dst_seconds = info.daylight_seconds;
+    }
+    st->t = utc_time;
+    st->west_sec = static_cast<u32>(info.utc_offset_seconds);
+    st->dst_sec = static_cast<u32>(info.daylight_seconds);
+#else
+    OrbisKernelTimezone timezone{};
+    if (const auto ret = sceKernelGettimezone(&timezone); ret != ORBIS_OK) {
+        return ret;
+    }
+    const auto west_seconds = static_cast<s64>(timezone.tz_minuteswest) * 60;
+    const auto daylight_seconds = static_cast<s64>(timezone.tz_dsttime) * 60;
+    const auto utc_time = param_1 + west_seconds - daylight_seconds;
+    if (seconds) {
+        *seconds = utc_time;
+    }
+    if (dst_seconds) {
+        *dst_seconds = static_cast<s32>(daylight_seconds);
+    }
+    st->t = utc_time;
+    st->west_sec = static_cast<u32>(-west_seconds + daylight_seconds);
+    st->dst_sec = static_cast<u32>(daylight_seconds);
+#endif
     return ORBIS_OK;
 }
 
@@ -669,24 +811,24 @@ s32 PS4_SYSV_ABI sceKernelConvertUtcToLocaltime(time_t time, time_t* local_time,
         *dst_sec = res == TIME_ZONE_ID_DAYLIGHT ? -_dstbias : 0;
     }
 #else
-#ifdef __ANDROID__
-    OrbisKernelTimezone timezone{};
-    if (const auto ret = sceKernelGettimezone(&timezone); ret != ORBIS_OK) {
-        return ret;
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    if (local_time == nullptr) {
+        return ORBIS_KERNEL_ERROR_EINVAL;
     }
-    const auto west_sec = static_cast<s64>(timezone.tz_minuteswest) * 60;
-    const auto dst_seconds = static_cast<s64>(timezone.tz_dsttime) * 60;
-
-    *local_time = time - west_sec + dst_seconds;
+    AndroidLocalTimeInfo info{};
+    if (!ResolveAndroidUtcToLocal(time, &info)) {
+        return ORBIS_KERNEL_ERROR_EINVAL;
+    }
+    *local_time = time + info.utc_offset_seconds;
 
     if (st != nullptr) {
         st->t = time;
-        st->west_sec = -west_sec;
-        st->dst_sec = dst_seconds;
+        st->west_sec = static_cast<u32>(info.utc_offset_seconds);
+        st->dst_sec = static_cast<u32>(info.daylight_seconds);
     }
 
     if (dst_sec != nullptr) {
-        *dst_sec = dst_seconds;
+        *dst_sec = static_cast<u64>(info.daylight_seconds);
     }
 #else
 #ifdef __APPLE__

@@ -117,6 +117,8 @@ struct X86DecodedInstruction {
     std::uint8_t operand_count_visible;
     std::uint16_t implicit_gpr_read_mask;
     std::uint16_t implicit_gpr_write_mask;
+    std::uint16_t implicit_vector_read_mask;
+    std::uint16_t implicit_vector_write_mask;
     std::uint8_t bytes[X86_MAX_INSTRUCTION_LENGTH];
 };
 
@@ -124,7 +126,7 @@ static_assert(sizeof(X86Displacement) == 16);
 static_assert(sizeof(X86MemoryOperand) == 40);
 static_assert(sizeof(X86ImmediateOperand) == 24);
 static_assert(sizeof(X86DecodedOperand) == 56);
-static_assert(sizeof(X86DecodedInstruction) == 40);
+static_assert(sizeof(X86DecodedInstruction) == 48);
 
 struct X86Decoder {
     std::uint32_t machine_mode = X86_MACHINE_MODE_LONG_64;

@@ -16,6 +16,11 @@ set(SHADER_FILES
     fault_buffer_process.comp
     fs_tri.vert
     fsr.comp
+    nis.comp
+    sgsr2_convert.comp
+    sgsr2_upscale.comp
+    spatial_upscale.comp
+    temporal_inputs.comp
     post_process.frag
     tiling.comp
 )
@@ -35,7 +40,7 @@ foreach(FILENAME IN ITEMS ${SHADER_FILES})
         OUTPUT
             ${SOURCE_HEADER_FILE}
         COMMAND
-            ${CMAKE_COMMAND} -P ${HEADER_GENERATOR} ${SOURCE_FILE} ${SOURCE_HEADER_FILE} ${INPUT_FILE}
+            ${CMAKE_COMMAND} -P ${HEADER_GENERATOR} ${SOURCE_FILE} ${SOURCE_HEADER_FILE} ${INPUT_FILE} "${LSX4_HOST_SHADER_EXTERNALS_ROOT}"
         MAIN_DEPENDENCY
             ${SOURCE_FILE}
         DEPENDS

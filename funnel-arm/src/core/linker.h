@@ -9,12 +9,12 @@
 #include <mutex>
 #include <vector>
 #include "common/string_util.h"
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 #include "core/aerolib/stubs.h"
 #endif
 #include "core/libraries/kernel/threads.h"
 #include "core/module.h"
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 #include <android/log.h>
 #endif
 
@@ -106,7 +106,7 @@ public:
             if (name == m_modules[i]->file) {
                 return i;
             }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             std::error_code lhs_ec;
             std::error_code rhs_ec;
             const auto lhs = std::filesystem::weakly_canonical(name, lhs_ec);
@@ -135,7 +135,7 @@ public:
         std::scoped_lock lk{mutex};
 
         Relocate(m);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         const auto trace_dynamic_reloc = [] {
             static std::atomic_uint32_t emitted{0};
             return emitted.fetch_add(1, std::memory_order_relaxed) < 8;
@@ -149,25 +149,25 @@ public:
         }
 #endif
         const auto exports = m->GetExportModules();
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         const bool guest_libc_allocator_owner = Core::AeroLib::ExecutorUseRealLibcAlloc();
         const auto is_libc_surface_name = [](const std::string& name) {
             return name == "libc" || name == "libSceLibcInternal";
         };
 #endif
         for (auto& export_mod : exports) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             const bool loaded_guest_libc_surface =
                 guest_libc_allocator_owner && is_libc_surface_name(export_mod.name);
 #endif
             for (auto& module : m_modules) {
                 const auto imports = module->GetImportModules();
                 if (std::ranges::contains(imports, export_mod.name, &ModuleInfo::name)
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                     || loaded_guest_libc_surface
 #endif
                 ) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                     module->ForEachRelocation([&](elf_relocation* rel, u32 i, bool is_jmp_rel) {
                         if (!module->dynamic_info.symbol_table || !module->dynamic_info.str_table) {
                             return;
@@ -269,7 +269,7 @@ public:
                 }
             }
         }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         if (android_loaded_mono_prx) {
             for (auto& module : m_modules) {
                 if (module.get() == m || !module->dynamic_info.symbol_table ||
@@ -360,7 +360,15 @@ public:
     void DebugDump();
 
 private:
+    struct ModuleAddressSnapshot {
+        std::vector<Module*> modules;
+    };
+    static_assert(
+        std::atomic<const ModuleAddressSnapshot*>::is_always_lock_free,
+        "FindByAddress signal-context publication requires a lock-free pointer atomic");
+
     const Module* FindExportedModule(const ModuleInfo& m, const LibraryInfo& l);
+    void PublishModuleAddressSnapshotLocked();
 
     MemoryManager* memory;
     Libraries::Kernel::Thread main_thread;
@@ -371,6 +379,10 @@ private:
     u32 num_static_modules{};
     AppHeapAPI heap_api{};
     std::vector<std::unique_ptr<Module>> m_modules;
+    std::atomic<const ModuleAddressSnapshot*> m_module_address_snapshot{nullptr};
+    // Snapshots are immutable after release publication. Keep every generation
+    // alive until Linker teardown so FindByAddress remains signal-context safe.
+    std::vector<std::unique_ptr<ModuleAddressSnapshot>> m_module_address_snapshots;
     Loader::SymbolsResolver m_hle_symbols{};
 };
 

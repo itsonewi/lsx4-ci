@@ -12,9 +12,11 @@
 #include "common/lru_cache.h"
 #include "common/slot_vector.h"
 #include "common/types.h"
+#include "core/memory.h"
 #include "video_core/buffer_cache/buffer.h"
 #include "video_core/buffer_cache/fault_manager.h"
 #include "video_core/buffer_cache/range_set.h"
+#include "video_core/buffer_cache/region_definitions.h"
 #include "video_core/multi_level_page_table.h"
 
 namespace AmdGpu {
@@ -41,11 +43,40 @@ class PageManager;
 
 class BufferCache {
 public:
+    struct ResidencyTelemetrySnapshot {
+        u64 resident_bytes{};
+        u64 utility_bytes{};
+        u64 buffer_entries{};
+    };
+
+    struct UtilityRingTelemetrySnapshot {
+        struct UploadReservation {
+            u64 transaction_count{};
+            u64 completed_transaction_count{};
+            u64 failed_transaction_count{};
+            u64 measurement_count{};
+            u64 retry_count{};
+            u64 full_span_candidate_bytes{};
+            u64 dirty_bytes{};
+            u64 avoided_bytes{};
+            u64 max_full_span_candidate_bytes{};
+            u64 max_dirty_bytes{};
+        };
+
+        StreamBuffer::UsageTelemetrySnapshot staging;
+        StreamBuffer::UsageTelemetrySnapshot stream;
+        StreamBuffer::UsageTelemetrySnapshot download;
+        StreamBuffer::UsageTelemetrySnapshot device;
+        UploadReservation upload_reservation;
+    };
+
     enum class ReadOnlyBufferUsage : u8 {
         Vertex,
         Index,
         Uniform,
         Storage,
+        Indirect,
+        HleTransfer,
         Count,
     };
 
@@ -90,6 +121,7 @@ public:
         boost::container::small_vector<vk::DeviceSize, 32> sizes;
         boost::container::small_vector<vk::DeviceSize, 32> strides;
         bool dynamic_vertex_input{};
+        bool valid{true};
     };
 
     struct PreparedIndexBuffer {
@@ -108,7 +140,7 @@ public:
         return &gds_buffer;
     }
 
-    [[nodiscard]] Buffer* GetBdaPageTableBuffer() noexcept {
+    [[nodiscard]] BdaPageTableBuffer* GetBdaPageTableBuffer() noexcept {
         return &bda_pagetable_buffer;
     }
 
@@ -119,6 +151,8 @@ public:
     [[nodiscard]] Buffer& GetBuffer(BufferId id) {
         return slot_buffers[id];
     }
+
+    [[nodiscard]] Buffer& GetRegisteredBufferForBinding(VAddr address, u32 size);
 
     StreamBuffer& GetUtilityBuffer(MemoryUsage usage) noexcept {
         switch (usage) {
@@ -134,11 +168,37 @@ public:
         return staging_buffer;
     }
 
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    [[nodiscard]] bool IsReadOnlySnapshotBuffer(const Buffer* buffer) const noexcept {
+        return buffer == &stream_buffer ||
+               (descriptor_snapshot_buffer && buffer == descriptor_snapshot_buffer.get());
+    }
+
+    void BeginReadOnlyDescriptorSnapshotBatch() noexcept;
+
+    void RetireReadOnlyDescriptorSnapshotBatch(u64 consuming_tick) noexcept;
+
+    void CancelReadOnlyDescriptorSnapshotBatch() noexcept;
+#endif
+
     void InvalidateMemory(VAddr device_addr, u64 size);
+
+    // Guest-thread-safe ownership publication used only by the default-off
+    // HLE memset transaction.  It never touches Scheduler, Vulkan resources,
+    // pending transfers, TextureCache, or slot_buffers.
+    [[nodiscard]] CpuOwnedWritePublishResult
+    TryPublishCpuOwnedWriteIfGpuClean(VAddr device_addr, u64 size);
 
     void ReadMemory(VAddr device_addr, u64 size, bool is_write = false);
 
-#ifdef __ANDROID__
+    // Resolve a GPU-authoritative exact-ledger range for a synchronous CPU
+    // consumer.  Deferred GNM DMA publishes gpu_modified_ranges before the
+    // coarse MemoryTracker can occasionally be observed; this reconciles the
+    // two ledgers before the ordinary readback planner selects copy ranges.
+    [[nodiscard]] bool ResolveGpuDirtyMemoryForCpuRead(VAddr device_addr,
+                                                       u64 size);
+
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     void ResolvePendingReadback(VAddr device_addr, u64 size);
 #endif
 
@@ -163,12 +223,19 @@ public:
     [[nodiscard]] std::pair<Buffer*, u32> ObtainBuffer(VAddr gpu_addr, u32 size, bool is_written,
                                                        bool is_texel_buffer = false,
                                                        BufferId buffer_id = {},
-                                                       bool transfer_range_checked = false);
+                                                       bool transfer_range_checked = false,
+                                                       bool stable_read_only_candidate = false,
+                                                       bool fex_texture_cache_lock_held = false,
+                                                       Core::MemoryManager::SnapshotReadGuard*
+                                                           external_snapshot_guard = nullptr);
 
     [[nodiscard]] std::pair<Buffer*, u32> ObtainReadOnlyBuffer(
-        VAddr gpu_addr, u32 size, ReadOnlyBufferUsage usage, BufferId fallback_buffer_id = {});
+        VAddr gpu_addr, u32 size, ReadOnlyBufferUsage usage, BufferId fallback_buffer_id = {},
+        bool transfer_range_checked = false);
 
-    [[nodiscard]] std::pair<Buffer*, u32> ObtainBufferForImage(VAddr gpu_addr, u32 size);
+    [[nodiscard]] std::pair<Buffer*, u32> ObtainBufferForImage(
+        VAddr gpu_addr, u32 size,
+        Core::MemoryManager::SnapshotReadGuard* external_snapshot_guard = nullptr);
 
     [[nodiscard]] bool IsRegionRegistered(VAddr addr, size_t size);
 
@@ -188,7 +255,7 @@ public:
         return guest_readback_generation.load(std::memory_order_acquire);
     }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     void PrefetchReadbackWindows();
 
     void ExecutorProbeGpuBuffer(VAddr device_addr, u32 size, const char* role, u64 sequence);
@@ -202,21 +269,96 @@ public:
 
     void ProcessFaultBuffer();
 
-    void SynchronizeBuffersInRange(VAddr device_addr, u64 size);
+    [[nodiscard]] bool SynchronizeBuffersInRange(
+        VAddr device_addr, u64 size,
+        Core::MemoryManager::SnapshotReadGuard* external_snapshot_guard = nullptr,
+        u32 compute_diagnostic_id = 0,
+        u32 compute_diagnostic_range = 0);
+
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    struct DmaCleanEpochDiagnosticSerials {
+        u64 cpu_publication{};
+        u64 topology{};
+    };
+
+    // Diagnostic-only conservative monotonic witnesses. Publication attempts
+    // are recorded before ownership changes so an overlapping DMA sweep can
+    // never observe a false clean epoch. Enabling them does not alter dirty
+    // ownership, synchronization, transfer flushing, or buffer topology.
+    void EnableDmaCleanEpochDiagnostic() noexcept;
+    void RecordDmaCleanEpochCpuPublication() noexcept;
+    [[nodiscard]] DmaCleanEpochDiagnosticSerials
+    GetDmaCleanEpochDiagnosticSerials() const noexcept;
+#endif
 
     void SynchronizeDmaBuffers();
 
-    void RunGarbageCollector(std::optional<size_t> sampled_device_memory = std::nullopt);
+    void RunGarbageCollector(std::optional<size_t> sampled_device_memory = std::nullopt,
+                             bool force_pressure_scan = false);
+
+    [[nodiscard]] ResidencyTelemetrySnapshot
+    GetResidencyTelemetrySnapshot() const noexcept {
+        const u64 descriptor_bytes =
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+            descriptor_snapshot_buffer
+                ? static_cast<u64>(descriptor_snapshot_buffer->SizeBytes())
+                : 0;
+#else
+            0;
+#endif
+        return {
+            .resident_bytes = resident_buffer_bytes,
+            .utility_bytes = static_cast<u64>(staging_buffer.SizeBytes()) +
+                             static_cast<u64>(stream_buffer.SizeBytes()) +
+                             static_cast<u64>(download_buffer.SizeBytes()) +
+                             static_cast<u64>(device_buffer.SizeBytes()) +
+                             static_cast<u64>(gds_buffer.SizeBytes()) +
+                             bda_pagetable_buffer.ResidentBytes() +
+                             descriptor_bytes,
+            .buffer_entries = static_cast<u64>(slot_buffers.size()),
+        };
+    }
+
+    [[nodiscard]] UtilityRingTelemetrySnapshot
+    GetUtilityRingTelemetrySnapshot() const noexcept {
+        return {
+            .staging = staging_buffer.GetUsageTelemetrySnapshot(),
+            .stream = stream_buffer.GetUsageTelemetrySnapshot(),
+            .download = download_buffer.GetUsageTelemetrySnapshot(),
+            .device = device_buffer.GetUsageTelemetrySnapshot(),
+            .upload_reservation = {
+                .transaction_count = upload_reservation_transaction_count,
+                .completed_transaction_count =
+                    upload_reservation_completed_transaction_count,
+                .failed_transaction_count =
+                    upload_reservation_failed_transaction_count,
+                .measurement_count = upload_reservation_measurement_count,
+                .retry_count = upload_reservation_retry_count,
+                .full_span_candidate_bytes =
+                    upload_reservation_full_span_candidate_bytes,
+                .dirty_bytes = upload_reservation_dirty_bytes,
+                .avoided_bytes = upload_reservation_avoided_bytes,
+                .max_full_span_candidate_bytes =
+                    upload_reservation_max_full_span_candidate_bytes,
+                .max_dirty_bytes = upload_reservation_max_dirty_bytes,
+            },
+        };
+    }
 
 private:
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     void ExecutorMaybeLogBindDedup();
+
+    [[nodiscard]] StreamBuffer* EnsureDescriptorSnapshotBuffer() noexcept;
+
+    void RecordDmaCleanEpochTopologyChange() noexcept;
 #endif
 
     enum class ReadOnlyRenameFallback : u8 {
         GpuModified,
         ImageAlias,
         NotCpuDirty,
+        Unregistered,
         NotReadable,
         TooLarge,
         StreamNotCoherent,
@@ -240,7 +382,8 @@ private:
     }
 
     template <bool async>
-    void DownloadBufferMemory(Buffer& buffer, VAddr device_addr, u64 size, bool is_write);
+    void DownloadBufferMemory(Buffer& buffer, VAddr device_addr, u64 size, bool is_write,
+                              const Core::MemoryManager::SnapshotReadGuard* snapshot_guard = nullptr);
 
     void NotifyGuestReadback() noexcept {
         if (guest_readback_generation_tracking.load(std::memory_order_relaxed)) {
@@ -248,7 +391,7 @@ private:
         }
     }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     struct RecentReadbackWindow {
         VAddr begin = 0;
         u64 size = 0;
@@ -260,9 +403,10 @@ private:
         u64 tick = 0;
     };
 
-    void DownloadBufferMemoryWave(Buffer& primary_buffer, VAddr device_addr, u64 size,
-                                  bool is_write);
-    void WaitForPendingReadback(VAddr device_addr, u64 size);
+    void DownloadBufferMemoryWave(Buffer& primary_buffer, VAddr window_addr, u64 window_size,
+                                  VAddr access_addr, u64 access_size, bool is_write);
+    [[nodiscard]] bool HasPendingReadback(VAddr device_addr, u64 size);
+    [[nodiscard]] bool WaitForPendingReadback(VAddr device_addr, u64 size);
 
     std::array<RecentReadbackWindow, 64> recent_readback_windows{};
     u32 recent_readback_window_count = 0;
@@ -284,8 +428,28 @@ private:
     template <bool insert>
     void ChangeRegister(BufferId buffer_id);
 
-    bool SynchronizeBuffer(Buffer& buffer, VAddr device_addr, u32 size, bool is_written,
-                           bool is_texel_buffer);
+    enum class BufferSyncResult : u8 {
+        Ready,
+        Failed,
+    };
+
+    [[nodiscard]] bool ResolveSnapshotDependencies(
+        VAddr device_addr, u64 size,
+        Core::MemoryManager::SnapshotReadGuard* external_snapshot_guard = nullptr);
+
+    [[nodiscard]] bool ResolveSnapshotGpuRange(
+        VAddr device_addr, u64 size,
+        const Core::MemoryManager::SnapshotReadGuard* snapshot_guard = nullptr);
+
+    BufferSyncResult SynchronizeBuffer(Buffer& buffer, VAddr device_addr, u32 size,
+                                       bool is_written, bool is_texel_buffer,
+                                       bool stable_read_only_candidate = false,
+                                       bool fex_texture_cache_lock_held = false,
+                                       Core::MemoryManager::SnapshotReadGuard*
+                                           external_snapshot_guard = nullptr,
+                                       u32 compute_diagnostic_id = 0,
+                                       u32 compute_diagnostic_range = 0,
+                                       u32 compute_diagnostic_buffer = 0);
 
     vk::Buffer UploadCopies(Buffer& buffer, std::span<vk::BufferCopy> copies,
                             size_t total_size_bytes,
@@ -293,7 +457,8 @@ private:
 
     bool SynchronizeBufferFromImage(Buffer& buffer, VAddr device_addr, u32 size);
 
-    void WriteDataBuffer(Buffer& buffer, VAddr address, const void* value, u32 num_bytes);
+    void WriteDataBuffer(BdaPageTableBuffer& buffer, VAddr address,
+                         const void* value, u32 num_bytes);
 
     void TouchBuffer(const Buffer& buffer);
 
@@ -309,20 +474,48 @@ private:
     std::unique_ptr<MemoryTracker> memory_tracker;
     StreamBuffer staging_buffer;
     StreamBuffer stream_buffer;
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    std::unique_ptr<StreamBuffer> descriptor_snapshot_buffer;
+#endif
     StreamBuffer download_buffer;
     StreamBuffer device_buffer;
     Buffer gds_buffer;
-    Buffer bda_pagetable_buffer;
+    BdaPageTableBuffer bda_pagetable_buffer;
     Common::SlotVector<Buffer> slot_buffers;
-    u64 total_used_memory = 0;
+    // Cache-owned device-local bytes only. Whole-device residency includes
+    // textures, staging rings and driver allocations and must not be charged
+    // independently to every cache.
+    u64 resident_buffer_bytes = 0;
+    // Bytes from cache-buffer generations which have been unregistered but
+    // whose Vulkan allocations must remain alive until their recorded uses and
+    // overlap copies complete.  This is separate from resident_buffer_bytes:
+    // both generations are charged by KGSL during a merge burst even though
+    // only the replacement is visible through the cache page table.
+    std::atomic<u64> retiring_buffer_bytes{0};
     u64 trigger_gc_memory = 0;
     u64 critical_gc_memory = 0;
     u64 gc_tick = 0;
+    // Render-thread-owned O(1) counters. They remain zero unless a typed
+    // ExactDirtyRanges policy reaches an upload transaction.
+    u64 upload_reservation_transaction_count{};
+    u64 upload_reservation_completed_transaction_count{};
+    u64 upload_reservation_failed_transaction_count{};
+    u64 upload_reservation_measurement_count{};
+    u64 upload_reservation_retry_count{};
+    u64 upload_reservation_full_span_candidate_bytes{};
+    u64 upload_reservation_dirty_bytes{};
+    u64 upload_reservation_avoided_bytes{};
+    u64 upload_reservation_max_full_span_candidate_bytes{};
+    u64 upload_reservation_max_dirty_bytes{};
     std::atomic<bool> guest_readback_generation_tracking{false};
     std::atomic<u64> guest_readback_generation{0};
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    std::atomic<bool> dma_clean_epoch_diagnostic_enabled{false};
+    std::atomic<u64> dma_clean_epoch_cpu_publication_serial{1};
+    std::atomic<u64> dma_clean_epoch_topology_serial{1};
     vk::CommandBuffer executor_vertex_bind_cmdbuf{};
     u64 executor_vertex_bind_recording_tick{};
+    u64 executor_vertex_bind_rendering_epoch{};
     u64 executor_vertex_bind_graphics_pipeline_epoch{};
     u64 executor_vertex_input_bind_epoch{};
     u64 executor_vertex_buffer_bind_epoch{};
@@ -331,6 +524,7 @@ private:
     bool executor_vertex_buffer_bind_valid{};
     vk::CommandBuffer executor_index_bind_cmdbuf{};
     u64 executor_index_bind_recording_tick{};
+    u64 executor_index_bind_rendering_epoch{};
     u64 executor_index_bind_graphics_pipeline_epoch{};
     u64 executor_index_buffer_bind_epoch{};
     PreparedIndexBuffer executor_bound_index_state{};
@@ -353,6 +547,25 @@ private:
     u64 read_only_rename_bytes{};
     u64 read_only_rename_tick{};
     u64 read_only_rename_tick_bytes{};
+    StreamBuffer::Lease descriptor_snapshot_batch_lease{};
+    bool descriptor_snapshot_batch_active{};
+    bool descriptor_snapshot_buffer_attempted{};
+    u64 descriptor_snapshot_selected_bytes{};
+    u64 descriptor_snapshot_batches_started{};
+    u64 descriptor_snapshot_batches_retired{};
+    u64 descriptor_snapshot_batches_canceled{};
+    u64 descriptor_snapshot_allocation_failures{};
+    u64 descriptor_snapshot_exhaustions{};
+    u64 descriptor_snapshot_fallback_attempts{};
+    u64 descriptor_snapshot_fallback_successes{};
+    u64 descriptor_snapshot_high_water_bytes{};
+    u64 descriptor_snapshot_max_batch_bytes{};
+    u64 descriptor_snapshot_batch_initial_tick{};
+    u64 descriptor_snapshot_max_tick_lag{};
+    u64 stable_canonical_requests{};
+    u64 stable_canonical_uploads{};
+    u64 stable_canonical_bytes{};
+    u64 stable_canonical_promotions{};
 #endif
     Common::LeastRecentlyUsedCache<BufferId, u64> lru_cache;
     RangeSet gpu_modified_ranges;

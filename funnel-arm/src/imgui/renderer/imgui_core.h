@@ -14,6 +14,7 @@ union SDL_Event;
 
 namespace Vulkan {
 struct Frame;
+class Scheduler;
 }
 
 namespace ImGui::Core {
@@ -33,9 +34,12 @@ bool ProcessEvent(SDL_Event* event);
 ImGuiID NewFrame(bool is_reusing_frame = false);
 
 void Render(const vk::CommandBuffer& cmdbuf, const vk::ImageView& image_view,
-            const vk::Extent2D& extent);
+            const vk::Extent2D& extent, Vulkan::Scheduler& scheduler);
 
 bool MustKeepDrawing();
+
+// Render-thread semantic action, scoped to the focused field/session.
+bool ConsumeHostTextSubmit(ImGuiID field);
 
 std::uint32_t QueueHostGamepadButtons(std::uint32_t button_mask, bool pressed);
 

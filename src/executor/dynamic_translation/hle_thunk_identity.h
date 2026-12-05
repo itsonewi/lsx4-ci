@@ -34,9 +34,9 @@ inline constexpr auto FexThunkIdentity =
     BuildThunkIdentity("LSX4/FEX/HLE bridge/2026-07");
 consteval std::array<std::uint8_t, 32> DeriveFexTypedThunkIdentity(
     std::array<std::uint8_t, 32> identity) {
-
-
-
+    // The adapter receives the base identity through ABI-v3.  Keep the typed
+    // identity derivable from that negotiated value without widening the
+    // configure ABI, while making an accidental collision fail closed.
     identity[0] ^= 0xa7;
     identity[11] ^= 0x5d;
     identity[23] ^= 0xc3;

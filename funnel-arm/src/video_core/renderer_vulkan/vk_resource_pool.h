@@ -57,12 +57,14 @@ public:
 private:
     const Instance& instance;
     vk::CommandBufferLevel level;
+    bool trace_exact_turnip_a750{};
+    u64 allocation_batches{};
     vk::UniqueCommandPool cmd_pool;
     std::vector<vk::CommandBuffer> cmd_buffers;
 };
 
 class DescriptorHeap final {
-    static constexpr u32 DescriptorSetBatch = 32;
+    static constexpr u32 DescriptorSetBatchCapacity = 32;
 
 public:
     explicit DescriptorHeap(const Instance& instance, MasterSemaphore* master_semaphore,
@@ -79,10 +81,20 @@ private:
     vk::Device device;
     MasterSemaphore* master_semaphore;
     u32 descriptor_heap_count;
+    u32 descriptor_set_batch{DescriptorSetBatchCapacity};
+    bool trace_exact_qti_a750{};
+    u64 commit_count{};
+    u64 cached_set_hits{};
+    u64 allocation_batches{};
+    u64 pool_rollovers{};
+    u64 pool_resets{};
+    u64 pools_created{};
+    u64 peak_pending_pools{};
     std::span<const vk::DescriptorPoolSize> pool_sizes;
     vk::DescriptorPool curr_pool;
     std::deque<std::pair<vk::DescriptorPool, u64>> pending_pools;
-    using DescSetBatch = boost::container::static_vector<vk::DescriptorSet, DescriptorSetBatch>;
+    using DescSetBatch =
+        boost::container::static_vector<vk::DescriptorSet, DescriptorSetBatchCapacity>;
     tsl::robin_map<u64, DescSetBatch> descriptor_sets;
 };
 

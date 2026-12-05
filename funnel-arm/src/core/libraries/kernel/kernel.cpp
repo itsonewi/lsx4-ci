@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <cstdlib>
+#include <limits>
 #include <random>
 #include <thread>
 #include <boost/asio/io_context.hpp>
@@ -41,22 +42,23 @@
 #include <core/linker.h>
 #include <cstring>
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 #include <android/log.h>
 #include <atomic>
 #include <sys/mman.h>
+#include "core/aerolib/hle_varargs.h"
 #endif
 #include "aio.h"
 
 namespace Libraries::Kernel {
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 static u64 g_stack_chk_guard = 0;
 #else
 static u64 g_stack_chk_guard = 0xDEADBEEF54321ABC;
 #endif
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 u64* GetStackChkGuardExportStorage() {
     static u64* guard_storage = []() -> u64* {
         void* page = mmap(nullptr, 0x4000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -90,6 +92,8 @@ extern "C" int executor_lsx4_android_symbolize_guest_pc(
     std::uint64_t pc, char* module_name, std::size_t module_name_size, std::uint64_t* module_base,
     std::uint64_t* module_offset, char* symbol_name, std::size_t symbol_name_size,
     std::uint64_t* symbol_offset, std::uint64_t* symbol_delta) __attribute__((weak));
+extern "C" bool ExecutorJitReadGuestBytes(std::uint64_t address, void* destination,
+                                            std::size_t size) __attribute__((weak));
 
 struct ExecutorStackChkGuestRegs {
     std::uint64_t regs[16];
@@ -162,7 +166,7 @@ static void KernelServiceThread(std::stop_token stoken) {
 }
 
 [[noreturn]] static PS4_SYSV_ABI void stack_chk_fail() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     std::uint64_t guest_return = 0;
     std::uint64_t return_off = 0;
     std::uint64_t arg0 = 0;
@@ -187,15 +191,18 @@ static void KernelServiceThread(std::stop_token stoken) {
     std::uint64_t stack_ret = 0;
     std::uint64_t thunk_guest_rsp = 0;
     std::uint64_t thunk_guest_ret = 0;
-    if (regs_rc == 0 && regs.regs[4] >= 0x10000) {
-        std::memcpy(&stack_ret, reinterpret_cast<const void*>(regs.regs[4]), sizeof(stack_ret));
+    if (regs_rc == 0 && regs.regs[4] >= 0x10000 &&
+        ExecutorJitReadGuestBytes != nullptr) {
+        (void)ExecutorJitReadGuestBytes(regs.regs[4], &stack_ret, sizeof(stack_ret));
     }
-    if (regs_rc == 0 && regs.regs[7] >= 0x10000) {
-        std::memcpy(&thunk_guest_rsp, reinterpret_cast<const void*>(regs.regs[7] + 0x40),
-                    sizeof(thunk_guest_rsp));
+    if (regs_rc == 0 && regs.regs[7] >= 0x10000 &&
+        regs.regs[7] <= std::numeric_limits<std::uint64_t>::max() - 0x40 &&
+        ExecutorJitReadGuestBytes != nullptr) {
+        (void)ExecutorJitReadGuestBytes(regs.regs[7] + 0x40, &thunk_guest_rsp,
+                                        sizeof(thunk_guest_rsp));
         if (thunk_guest_rsp >= 0x10000) {
-            std::memcpy(&thunk_guest_ret, reinterpret_cast<const void*>(thunk_guest_rsp),
-                        sizeof(thunk_guest_ret));
+            (void)ExecutorJitReadGuestBytes(thunk_guest_rsp, &thunk_guest_ret,
+                                            sizeof(thunk_guest_ret));
         }
     }
     std::uint64_t canary_m08 = 0;
@@ -206,8 +213,9 @@ static void KernelServiceThread(std::stop_token stoken) {
     std::uint64_t canary_m30 = 0;
     std::uint64_t guard_value = 0;
     auto read_rbp_slot = [&](std::uint64_t offset, std::uint64_t& out) {
-        if (regs_rc == 0 && regs.regs[5] >= offset + 0x10000) {
-            std::memcpy(&out, reinterpret_cast<const void*>(regs.regs[5] - offset), sizeof(out));
+        if (regs_rc == 0 && regs.regs[5] >= offset + 0x10000 &&
+            ExecutorJitReadGuestBytes != nullptr) {
+            (void)ExecutorJitReadGuestBytes(regs.regs[5] - offset, &out, sizeof(out));
         }
     };
     read_rbp_slot(0x08, canary_m08);
@@ -314,8 +322,26 @@ void SetPosixErrno(s32 e) {
     }
 }
 
+#if defined(LSX4_APPLE_RUNTIME)
+// Guest libc writes this exported state. Keep it outside the protected Mach-O
+// image, with stable process lifetime, as for the exported stack canary.
+struct AppleLibcHeapTraceStorage {
+    u64 atomic_id_mask{};
+    u64 mstate_table[64]{};
+};
+static AppleLibcHeapTraceStorage& LibcHeapTraceStorage() {
+    static auto* storage = [] {
+        void* page = mmap(nullptr, 0x4000, PROT_READ | PROT_WRITE,
+                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        ASSERT_MSG(page != MAP_FAILED, "Unable to allocate guest libc heap trace state");
+        return new (page) AppleLibcHeapTraceStorage{};
+    }();
+    return *storage;
+}
+#else
 static u64 g_mspace_atomic_id_mask = 0;
 static u64 g_mstate_table[64] = {0};
+#endif
 
 struct HeapInfoInfo {
     u64 size = sizeof(HeapInfoInfo);
@@ -326,8 +352,14 @@ struct HeapInfoInfo {
 };
 
 void PS4_SYSV_ABI sceLibcHeapGetTraceInfo(HeapInfoInfo* info) {
+#if defined(LSX4_APPLE_RUNTIME)
+    auto& storage = LibcHeapTraceStorage();
+    info->mspace_atomic_id_mask = &storage.atomic_id_mask;
+    info->mstate_table = storage.mstate_table;
+#else
     info->mspace_atomic_id_mask = &g_mspace_atomic_id_mask;
     info->mstate_table = g_mstate_table;
+#endif
     info->getSegmentInfo = 0;
 }
 
@@ -367,7 +399,7 @@ s32 PS4_SYSV_ABI sceKernelUuidCreate(OrbisKernelUuid* orbisUuid) {
 #endif
 }
 
-s32 PS4_SYSV_ABI kernel_ioctl(s32 fd, u64 cmd, VA_ARGS) {
+static s32 KernelIoctlWithContext(s32 fd, u64 cmd, Common::VaCtx* ctx) {
     auto* h = Common::Singleton<Core::FileSys::HandleTable>::Instance();
     auto* file = h->GetFile(fd);
     if (file == nullptr) {
@@ -380,8 +412,7 @@ s32 PS4_SYSV_ABI kernel_ioctl(s32 fd, u64 cmd, VA_ARGS) {
         g_posix_errno = ENOTTY;
         return -1;
     }
-    VA_CTX(ctx);
-    s32 result = file->device->ioctl(cmd, &ctx);
+    s32 result = file->device->ioctl(cmd, ctx);
     LOG_TRACE(Lib_Kernel, "ioctl: fd = {:X} cmd = {:X} result = {}", fd, cmd, result);
     if (result < 0) {
         ErrSceToPosix(result);
@@ -389,6 +420,36 @@ s32 PS4_SYSV_ABI kernel_ioctl(s32 fd, u64 cmd, VA_ARGS) {
     }
     return result;
 }
+
+s32 PS4_SYSV_ABI kernel_ioctl(s32 fd, u64 cmd, VA_ARGS) {
+    VA_CTX(ctx);
+    return KernelIoctlWithContext(fd, cmd, &ctx);
+}
+
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+bool InvokeKernelIoctlFexRaw(
+    u64, const Core::AeroLib::AndroidX64HleRawCall& call,
+    Core::AeroLib::AndroidX64HleRawResult& result) {
+    Common::VaCtx context{};
+    if (!Core::AeroLib::BuildAndroidX64VaContext(call, 2, 0, 0, &context)) {
+        return false;
+    }
+    // Every registered ioctl device consumes exactly one variadic pointer.
+    // Validate that argument before entering a device, where writes may occur.
+    Common::VaCtx validated = context;
+    validated.va_list.reg_save_area = &validated.reg_save_area;
+    (void)Common::vaArgPtr<void>(&validated.va_list);
+    if (validated.va_list.overflow_read_failed) {
+        return false;
+    }
+    const s32 value = KernelIoctlWithContext(static_cast<s32>(call.gpr[0]),
+                                             call.gpr[1], &context);
+    if (context.va_list.overflow_read_failed) {
+        return false;
+    }
+    return Core::AeroLib::HleAbiDetail::StoreReturn(value, result);
+}
+#endif
 
 const char* PS4_SYSV_ABI sceKernelGetFsSandboxRandomWord() {
     const char* path = "executor";
@@ -475,7 +536,7 @@ s32 PS4_SYSV_ABI _sigprocmask(s32 how, const Sigset* set, Sigset* oldset) {
     if (oldset) {
         NativeSigsetToOrbis(&native_old, oldset);
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     static const bool trace_sigmask = std::getenv("EXECUTOR_TRACE_SIGMASK") != nullptr;
     static std::atomic_int budget{128};
     if (trace_sigmask && budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
@@ -588,7 +649,7 @@ void RegisterLib(Core::Loader::SymbolsResolver* sym) {
     Libraries::Kernel::RegisterAio(sym);
     Libraries::Kernel::RegisterDebug(sym);
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     LIB_OBJ("f7uOxY9mM1U", "libkernel", 1, "libkernel", GetStackChkGuardExportStorage());
 #else
     LIB_OBJ("f7uOxY9mM1U", "libkernel", 1, "libkernel", &g_stack_chk_guard);
@@ -598,8 +659,15 @@ void RegisterLib(Core::Loader::SymbolsResolver* sym) {
     LIB_FUNCTION("Mv1zUObHvXI", "libkernel", 1, "libkernel", sceKernelGetSystemSwVersion);
     LIB_FUNCTION("igMefp4SAv0", "libkernel", 1, "libkernel", get_authinfo);
     LIB_FUNCTION("G-MYv5erXaU", "libkernel", 1, "libkernel", sceKernelGetAppInfo);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    LIB_FUNCTION_RAW("PfccT7qURYE", "libkernel", 1, "libkernel", kernel_ioctl,
+                     &InvokeKernelIoctlFexRaw);
+    LIB_FUNCTION_RAW("wW+k21cmbwQ", "libkernel", 1, "libkernel", kernel_ioctl,
+                     &InvokeKernelIoctlFexRaw);
+#else
     LIB_FUNCTION("PfccT7qURYE", "libkernel", 1, "libkernel", kernel_ioctl);
     LIB_FUNCTION("wW+k21cmbwQ", "libkernel", 1, "libkernel", kernel_ioctl);
+#endif
     LIB_FUNCTION("JGfTMBOdUJo", "libkernel", 1, "libkernel", sceKernelGetFsSandboxRandomWord);
     LIB_FUNCTION("6xVpy0Fdq+I", "libkernel", 1, "libkernel", _sigprocmask);
     LIB_FUNCTION("Xjoosiw+XPI", "libkernel", 1, "libkernel", sceKernelUuidCreate);

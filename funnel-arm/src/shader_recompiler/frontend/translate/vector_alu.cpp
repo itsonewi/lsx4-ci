@@ -616,29 +616,44 @@ void Translator::V_BCNT_U32_B32(const GcnInst& inst) {
 }
 
 void Translator::V_MBCNT_U32_B32(bool is_low, const GcnInst& inst) {
-    if (!is_low) {
-        if (inst.src[0].field == OperandField::SignedConstIntNeg && inst.src[0].code == 193 &&
-            inst.src[1].field == OperandField::ConstZero) {
-            return;
+    // GCN wave64 semantics: count the set bits in src0 belonging to lanes preceding the
+    // current lane, then add src1. Keep the shift in the 0..31 range because SPIR-V shifts
+    // by the bit width are undefined. The explicit half selection also remains correct when
+    // the host executes a wave32 shader.
+    const IR::U32 src0{GetSrc(inst.src[0])};
+    const IR::U32 src1{GetSrc(inst.src[1])};
+    // MBCNT only consumes the lane number; it does not communicate with another
+    // lane.  Compute shaders therefore must not inherit a host-subgroup
+    // dependency merely to obtain that number.  GCN enumerates work-items with
+    // X varying fastest and starts a new wave64 every 64 linear invocations.
+    // Deriving the lane from LocalInvocationId preserves that PS4 contract even
+    // when the Vulkan driver executes a different native subgroup width.
+    const IR::U32 lane_id = [&]() -> IR::U32 {
+        if (runtime_info.stage != Stage::Compute) {
+            return ir.LaneId();
         }
-        if ((inst.src[0].field == OperandField::ExecHi ||
-             inst.src[0].field == OperandField::VccHi ||
-             inst.src[0].field == OperandField::ScalarGPR) &&
-            (inst.src[1].field == OperandField::ConstZero ||
-             inst.src[1].field == OperandField::VectorGPR)) {
-            return SetDst(inst.dst[0], GetSrc(inst.src[1]));
-        }
-        UNREACHABLE();
-    } else {
-        if (inst.src[0].field == OperandField::SignedConstIntNeg && inst.src[0].code == 193) {
-            return SetDst(inst.dst[0], ir.LaneId());
-        }
-        if (inst.src[0].field == OperandField::ExecLo || inst.src[0].field == OperandField::VccLo ||
-            inst.src[0].field == OperandField::ScalarGPR) {
-            return SetDst(inst.dst[0], GetSrc(inst.src[1]));
-        }
-        UNREACHABLE();
-    }
+        const auto& workgroup_size = runtime_info.cs_info.workgroup_size;
+        const IR::U32 local_x{
+            ir.GetAttributeU32(IR::Attribute::LocalInvocationId, 0)};
+        const IR::U32 local_y{
+            ir.GetAttributeU32(IR::Attribute::LocalInvocationId, 1)};
+        const IR::U32 local_z{
+            ir.GetAttributeU32(IR::Attribute::LocalInvocationId, 2)};
+        const IR::U32 yz{
+            ir.IAdd(local_y, ir.IMul(ir.Imm32(workgroup_size[1]), local_z))};
+        const IR::U32 linear_local_invocation{
+            ir.IAdd(local_x, ir.IMul(ir.Imm32(workgroup_size[0]), yz))};
+        return ir.BitwiseAnd(linear_local_invocation, ir.Imm32(63U));
+    }();
+    const IR::U32 lane_in_half{ir.BitwiseAnd(lane_id, ir.Imm32(31U))};
+    const IR::U32 preceding_half_mask{
+        ir.ISub(ir.ShiftLeftLogical(ir.Imm32(1U), lane_in_half), ir.Imm32(1U))};
+    const IR::U1 is_low_lane{ir.ILessThan(lane_id, ir.Imm32(32U), false)};
+    const IR::U32 lane_mask{
+        ir.Select(is_low_lane,
+                  is_low ? preceding_half_mask : ir.Imm32(0U),
+                  is_low ? ir.Imm32(~0U) : preceding_half_mask)};
+    SetDst(inst.dst[0], ir.IAdd(ir.BitCount(ir.BitwiseAnd(src0, lane_mask)), src1));
 }
 
 void Translator::V_ADD_I32(const GcnInst& inst) {

@@ -44,8 +44,10 @@
 #include <io.h>
 #include <winsock2.h>
 #else
+#include <fcntl.h>
 #include <sys/select.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 #ifdef __ANDROID__
@@ -160,12 +162,22 @@ bool ShouldLogAndroidFsPath(std::string_view path) {
 
 bool ShouldTraceAndroidAssetPath(std::string_view path) {
     const bool live_wide = ShouldTraceLiveFileErrors();
+    static const bool marker_probe = [] {
+        constexpr const char* marker =
+            "/data/data/app.lsx4.android/files/lsx4-home/diag-kernel-cond-wake";
+        std::FILE* file = std::fopen(marker, "r");
+        if (file == nullptr) {
+            return false;
+        }
+        std::fclose(file);
+        return true;
+    }();
     const bool high_value_runtime_path =
         path.find("archive.psarc") != std::string_view::npos ||
         path.find("mono-ps4") != std::string_view::npos ||
         path.find("/sce_module/") != std::string_view::npos;
     if (high_value_runtime_path) {
-        return live_wide;
+        return live_wide || marker_probe;
     }
     if (live_wide &&
         (path.starts_with("/app0/") || path.starts_with("/user/app/") ||
@@ -205,6 +217,7 @@ const char* ResourceManifestClass(std::string_view path) {
         {".model", "geometry"}, {".mdl", "geometry"},
         {".msb", "scene"},      {".scene", "scene"},
         {".world", "scene"},    {".level", "scene"},
+        {"/media/level", "unity-scene"},
         {".chrbnd", "actor"},   {".objbnd", "actor"},
         {".partsbnd", "actor"}, {".anibnd", "actor"},
         {".remobnd", "movie"},  {".gparam", "parameter"},
@@ -346,8 +359,9 @@ void NoteResourceManifestRead(s32 fd, const char* op, u64 request, s64 range_off
             resource_class = state.resource_class;
         }
         static std::atomic_int detailed_read_budget{4096};
-        if (state.resource_class == std::string_view{"archive-data"} &&
-            state.file_size >= (64ull << 20) &&
+        if (((state.resource_class == std::string_view{"archive-data"} &&
+              state.file_size >= (64ull << 20)) ||
+             state.resource_class == std::string_view{"unity-scene"}) &&
             detailed_read_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
             emit_detailed_read = true;
             id = state.id;
@@ -943,7 +957,15 @@ s32 PS4_SYSV_ABI sceKernelOpen(const char* path, s32 flags, u16 mode) {
 
 s32 PS4_SYSV_ABI close(s32 fd) {
     auto* h = Common::Singleton<Core::FileSys::HandleTable>::Instance();
-    auto* file = h->GetFile(fd);
+    if (fd >= 0 && fd < 3) {
+        *__Error() = POSIX_EPERM;
+        return -1;
+    }
+    // Detach only after accepted AIO operations have released their leases.
+    // This prevents an fd from being reused for a different file while an
+    // older queued pread/pwrite still owns the original operation.
+    auto file_owner = h->TakeHandle(fd);
+    auto* file = file_owner.get();
     if (file == nullptr) {
         *__Error() = POSIX_EBADF;
 #ifdef __ANDROID__
@@ -952,10 +974,6 @@ s32 PS4_SYSV_ABI close(s32 fd) {
                          *__Error(), CurrentLiveThreadName());
         }
 #endif
-        return -1;
-    }
-    if (fd < 3) {
-        *__Error() = POSIX_EPERM;
         return -1;
     }
     if (file->type == Core::FileSys::FileType::Regular) {
@@ -972,7 +990,6 @@ s32 PS4_SYSV_ABI close(s32 fd) {
 #endif
     file->is_opened = false;
     LOG_INFO(Kernel_Fs, "Closing {}", file->m_guest_name);
-    h->DeleteHandle(fd);
     return ORBIS_OK;
 }
 
@@ -1605,6 +1622,40 @@ s64 PS4_SYSV_ABI sceKernelRead(s32 fd, void* buf, u64 nbytes) {
         return ErrnoToSceKernelError(*__Error());
     }
     return result;
+}
+
+bool AdviseHostFileCache(const s32 fd, const s64 offset, const u64 length,
+                         const HostFileCacheAdvice advice) {
+#if defined(__linux__)
+    if (offset < 0 || length > static_cast<u64>(std::numeric_limits<off_t>::max())) {
+        return false;
+    }
+    auto* handles = Common::Singleton<Core::FileSys::HandleTable>::Instance();
+    auto* file = handles != nullptr ? handles->GetFile(fd) : nullptr;
+    if (file == nullptr || file->type != Core::FileSys::FileType::Regular) {
+        return false;
+    }
+
+    std::scoped_lock lock{file->m_mutex};
+    if (!file->f.IsOpen() || file->f.file == nullptr) {
+        return false;
+    }
+    const int host_fd = fileno(file->f.file);
+    if (host_fd < 0) {
+        return false;
+    }
+    const int host_advice = advice == HostFileCacheAdvice::Sequential
+                                ? POSIX_FADV_SEQUENTIAL
+                                : POSIX_FADV_DONTNEED;
+    return ::posix_fadvise(host_fd, static_cast<off_t>(offset),
+                           static_cast<off_t>(length), host_advice) == 0;
+#else
+    (void)fd;
+    (void)offset;
+    (void)length;
+    (void)advice;
+    return false;
+#endif
 }
 
 s32 PS4_SYSV_ABI posix_mkdir(const char* path, u16 mode) {

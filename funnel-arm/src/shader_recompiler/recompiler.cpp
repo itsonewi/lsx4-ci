@@ -37,8 +37,14 @@ IR::BlockList GenerateBlocks(const IR::AbstractSyntaxList& syntax_list) {
 }
 
 IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Info& info,
-                             RuntimeInfo& runtime_info, const Profile& profile,
+                             RuntimeInfo& runtime_info, const Profile& incoming_profile,
                              const TranslationTier tier) {
+    // Descriptor collection and emission must agree before any IR is built.
+    Profile profile = incoming_profile;
+    if (info.stage == Stage::Compute &&
+        profile.HasCodegenQuirk(CodegenQuirk::RequireExactComputeBufferBounds)) {
+        profile.supports_robust_buffer_access = false;
+    }
     constexpr u32 token_mov_vcchi = 0xBEEB03FF;
     if (code[0] != token_mov_vcchi) {
         LOG_WARNING(Render_Recompiler, "First instruction is not s_mov_b32 vcc_hi, #imm");
@@ -111,7 +117,7 @@ IR::Program TranslateProgram(const std::span<const u32>& code, Pools& pools, Inf
     Shader::Optimization::ReadLaneEliminationPass(program);
     Shader::Optimization::FlattenExtendedUserdataPass(program);
     Shader::Optimization::ResourceTrackingPass(program, profile);
-    Shader::Optimization::LowerBufferFormatToRaw(program);
+    Shader::Optimization::LowerBufferFormatToRaw(program, profile);
     Shader::Optimization::SharedMemorySimplifyPass(program, profile);
     Shader::Optimization::SharedMemoryToStoragePass(program, runtime_info, profile);
     Shader::Optimization::SharedMemoryBarrierPass(program, runtime_info, profile);

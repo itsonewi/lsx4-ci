@@ -5,8 +5,12 @@
 
 #include "common/types.h"
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+#include <cstddef>
 #include <string>
+#include <type_traits>
+#include <vector>
+#include "core/aerolib/hle_abi.h"
 #endif
 
 namespace Core::AeroLib {
@@ -15,7 +19,7 @@ u64 UnresolvedStub();
 
 u64 GetStub(const char* nid);
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 struct ExecutorAllocationSnapshot {
     u64 user_base{};
     u64 mapping_base{};
@@ -34,6 +38,28 @@ struct ExecutorAllocationSnapshot {
     bool in_region{};
 };
 
+struct AndroidX64LeasedHleStubSpan {
+    u64 address{};
+    u64 size{};
+    u32 slot{};
+    u32 reserved{};
+};
+
+struct AndroidX64HleSafePoolGeometry {
+    u64 base{};
+    u64 cursor{};
+    u64 size{};
+    u32 slot_size{};
+    u32 stack_pointer_offset{};
+    u32 lease_pointer_offset{};
+    u32 slot_count{};
+};
+
+struct AndroidX64TypedHleTarget {
+    u64 native_function{};
+    std::string name;
+};
+
 bool DescribeExecutorAllocation(u64 guest_ptr, ExecutorAllocationSnapshot* out);
 void TraceExecutorAllocationsContaining(u64 guest_ptr, const char* phase);
 
@@ -44,12 +70,31 @@ u64 ExecutorLibcFree(u64 ptr);
 u64 EnsureAndroidX64ZeroStubSlab();
 u64 GetAndroidX64ZeroStubSlabBase();
 u64 GetAndroidX64ZeroStubSlabSize();
+u64 GetAndroidX64HleStubSlotSize();
+u64 GetAndroidX64HleMaxEmittedBytes();
+u64 GetAndroidX64HleEmissionCanaryFailures();
+u64 GetAndroidX64HleProtocolFingerprint();
+bool SnapshotAndroidX64LeasedHleStubManifest(
+    std::vector<AndroidX64LeasedHleStubSpan>* spans, u64* generation,
+    std::string* error);
+bool SnapshotAndroidX64TypedHleTargets(
+    std::vector<AndroidX64TypedHleTarget>* targets, std::string* error);
+bool GetAndroidX64HleSafePoolGeometry(AndroidX64HleSafePoolGeometry* geometry);
 u64 GetAndroidX64HleStubForNative(const char* name, u64 native_function);
+template <typename Fn>
+    requires(std::is_pointer_v<Fn> && std::is_function_v<std::remove_pointer_t<Fn>>)
+u64 GetAndroidX64HleStubForNative(const char* name, Fn function) {
+    const u64 native_function = reinterpret_cast<u64>(function);
+    RegisterAndroidX64TypedHleTarget(name, native_function, function);
+    return GetAndroidX64HleStubForNative(name, native_function);
+}
 std::string GetAndroidX64HleNameForNative(u64 native_function);
 bool IsAndroidX64NativeHleStub(u64 address, std::string* name);
 bool TryGetAndroidX64NativeHleTarget(u64 address, u64* native_function);
 bool IsAndroidX64NativeHleReturnZeroStub(u64 address);
 bool TryGetAndroidX64ExecutorOverride(const char* nid, u64* virtual_address, std::string* name);
+bool PrewarmAndroidX64ExecutorOverrides(std::size_t* materialized_count,
+                                        std::string* error);
 bool IsLibcAllocFamilyNid(const char* nid);
 bool IsLibcStdioFamilyNid(const char* nid);
 bool IsLibcDirectoryFamilyNid(const char* nid);

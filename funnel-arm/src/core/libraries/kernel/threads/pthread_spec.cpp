@@ -45,8 +45,16 @@ extern "C" int executor_live_get_current_hle_call_site(std::uint64_t* guest_retu
     __attribute__((weak));
 
 static bool ExecutorLightOracleMode() {
-    return std::getenv("EXECUTOR_LIGHT_ORACLE") != nullptr;
+    static const bool enabled = std::getenv("EXECUTOR_LIGHT_ORACLE") != nullptr;
+    return enabled;
 }
+#endif
+
+#if defined(LSX4_APPLE_RUNTIME)
+#include <android/log.h>
+extern "C" int executor_lsx4_android_run_guest_callback(void*, void*, const char*)
+    __attribute__((weak));
+extern "C" bool executor_lsx4_android_is_guest_address(void*) __attribute__((weak));
 #endif
 
 namespace Libraries::Kernel {
@@ -77,11 +85,19 @@ static bool ShouldTraceUnityTls(const Pthread* pthread, PthreadKeyT key) {
     if (ExecutorLightOracleMode()) {
         return key < 16 || IsUnityTlsThread(pthread);
     }
-    if (std::getenv("EXECUTOR_TRACE_LIVE_WIDE") == nullptr &&
-        std::getenv("EXECUTOR_TRACE_LIVE_TLS") == nullptr) {
+    // Runtime configuration is process-immutable by the time guest code can
+    // call pthread_getspecific. Cache these diagnostic gates so a disabled
+    // trace never performs getenv in this exceptionally hot ABI function.
+    static const bool trace_live_wide =
+        std::getenv("EXECUTOR_TRACE_LIVE_WIDE") != nullptr;
+    static const bool trace_live_tls =
+        std::getenv("EXECUTOR_TRACE_LIVE_TLS") != nullptr;
+    if (!trace_live_wide && !trace_live_tls) {
         return false;
     }
-    if (std::getenv("EXECUTOR_TRACE_LIVE_RENDER_THREAD_ONLY") != nullptr) {
+    static const bool trace_render_thread_only =
+        std::getenv("EXECUTOR_TRACE_LIVE_RENDER_THREAD_ONLY") != nullptr;
+    if (trace_render_thread_only) {
         if (pthread == nullptr) {
             return false;
         }
@@ -210,7 +226,7 @@ static void PcOracleTraceUnityTls(const char* op, PthreadKeyT key, const void* v
         return;
     }
     const bool allocated = key < PthreadKeysMax && ThreadKeytable[key].allocated;
-    const u32 seq = key < PthreadKeysMax ? ThreadKeytable[key].seqno : 0;
+    const u32 seq = key < PthreadKeysMax ? ThreadKeytable[key].seqno.load() : 0;
     const void* slot_value = nullptr;
     int slot_seq = 0;
     if (pthread != nullptr && pthread->specific != nullptr && key < PthreadKeysMax) {
@@ -236,7 +252,7 @@ void RunPthreadKeyDestructor(PthreadKeyDestructor destructor, const void* data,
     if (destructor == nullptr) {
         return;
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (executor_lsx4_android_run_guest_callback != nullptr) {
         const int rc = executor_lsx4_android_run_guest_callback(
             reinterpret_cast<void*>(destructor), const_cast<void*>(data),

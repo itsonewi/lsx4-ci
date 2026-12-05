@@ -261,7 +261,7 @@ void FreePathVector(glob_t* state) {
     state->gl_matchc = 0;
 }
 
-}
+} // namespace
 
 extern "C" __attribute__((visibility("default"))) int glob(
     const char* pattern, int flags,

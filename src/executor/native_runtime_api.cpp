@@ -1,3 +1,28 @@
+#include "revalidated_guest_lease.h"
+#include <cstddef>
+namespace Libraries::Piglet { std::size_t CompiledPigletDlsymHleTargetCount() noexcept; }
+#include "executor/optional_host_import.h"
+#if defined(LSX4_APPLE_RUNTIME)
+#define LSX4_CURRENT_HOST_TID() Lsx4::Apple::HostThreadId()
+#if defined(LSX4_APPLE_FEX)
+#define LSX4_FEX_HOST_TID() pthread_mach_thread_np(pthread_self())
+#else
+#define LSX4_FEX_HOST_TID() LSX4_CURRENT_HOST_TID()
+#endif
+#else
+#define LSX4_CURRENT_HOST_TID() syscall(SYS_gettid)
+#endif
+#ifndef LSX4_FEX_HOST_TID
+#define LSX4_FEX_HOST_TID() LSX4_CURRENT_HOST_TID()
+#endif
+#if defined(LSX4_APPLE_RUNTIME)
+#define LSX4_HOST_MINCORE Lsx4::Apple::Mincore
+#else
+#define LSX4_HOST_MINCORE ::mincore
+#endif
+#if defined(LSX4_APPLE_RUNTIME)
+#include "AppleHostServices.h"
+#endif
 // SPDX-FileCopyrightText: Copyright 2026 LSX4
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -106,7 +131,9 @@
 #include <string_view>
 #include <system_error>
 #include <sched.h>
+#if !defined(__APPLE__)
 #include <sys/syscall.h>
+#endif
 #include <sys/mman.h>
 #include <sys/uio.h>
 #include <thread>
@@ -122,6 +149,16 @@
 #include <SDL3/SDL_init.h>
 #include <SDL3/SDL_main.h>
 
+// Guest x86 instruction bytes are data on Apple ARM64. Actual host JIT code
+// is published by ExecutableArena, with its separate RX/RW ownership contract.
+static constexpr int HostProtectionForGuestCode(int protection) noexcept {
+#if defined(LSX4_APPLE_RUNTIME)
+    return (protection & ~PROT_EXEC) | ((protection & PROT_EXEC) ? PROT_READ : 0);
+#else
+    return protection;
+#endif
+}
+
 #ifndef MAP_FIXED_NOREPLACE
 #define MAP_FIXED_NOREPLACE 0x100000
 #endif
@@ -135,19 +172,19 @@ s32 PS4_SYSV_ABI posix_pthread_mutex_unlock(PthreadMutexT* mutex);
 
 extern Frontend::WindowSDL* g_window;
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 extern "C" bool ExecutorAeroLibGuestPageReaderSelfTest(std::uint64_t address,
                                                         std::size_t size);
 extern "C" int executor_lsx4_android_is_live_dynamic_guest_executable_address(
-    std::uint64_t address) __attribute__((weak));
+    std::uint64_t address) LSX4_OPTIONAL_HOST_IMPORT;
 extern "C" int executor_jit_get_guest_thread_regs_by_pthread(
     std::uintptr_t pthread_handle, std::uint64_t* rip, std::uint64_t* rsp,
     std::uint64_t* rbp, long* tid, char* host_name,
-    std::size_t host_name_size) __attribute__((weak));
+    std::size_t host_name_size) LSX4_OPTIONAL_HOST_IMPORT;
 extern "C" int executor_jit_get_guest_thread_regs_by_tid(
     long host_tid, std::uint64_t* rip, std::uint64_t* rsp,
     std::uint64_t* rbp, long* tid, char* host_name,
-    std::size_t host_name_size) __attribute__((weak));
+    std::size_t host_name_size) LSX4_OPTIONAL_HOST_IMPORT;
 #endif
 
 bool InitializeAndroidTitleInfo(const std::filesystem::path& app0_path,
@@ -160,8 +197,8 @@ using HleMachineWord = std::uint64_t;
 class ScopedAndroidGuestPauseRegistration {
 public:
     ScopedAndroidGuestPauseRegistration() {
-
-
+        // AddCurrentThreadToGuestList is also the cooperative gate for a guest
+        // that is created while Android has an outstanding pause lease.
         DebugState.AddCurrentThreadToGuestList();
         registered_ = true;
     }
@@ -228,8 +265,8 @@ constexpr const char* ExecutorNativeBuildMarker =
     "lsx4-android-r250-packed-word-multiply-neon";
 
 bool ExecutorLightOracleMode() {
-
-
+    // Queried on every HLE boundary; bionic getenv() rescans the whole
+    // environment block, so the answer is resolved once per process.
     static const bool enabled = std::getenv("EXECUTOR_LIGHT_ORACLE") != nullptr;
     return enabled;
 }
@@ -715,12 +752,12 @@ bool BuildSparseExactHleExecutableRanges(
 using ExecutorBox64GuestRegsSnapshot = Lsx4GuestContextLegacyPrefix;
 using ExecutorGuestContextSnapshotV2 = Lsx4GuestContextSnapshotV2;
 
-
-
-
-
-
-
+/*
+ * The process-local snapshot ABI deliberately mirrors the public FEX v3
+ * context-validity bits.  Keep this as a compile-time contract: silently
+ * reinterpreting a future flag renumbering would otherwise restore the wrong
+ * architectural register class after a signal.
+ */
 static_assert(static_cast<std::uint32_t>(LSX4_GUEST_CONTEXT_GPR_VALID) ==
               static_cast<std::uint32_t>(LSX4_FEX_CONTEXT_GPR_VALID));
 static_assert(static_cast<std::uint32_t>(LSX4_GUEST_CONTEXT_XMM_VALID) ==
@@ -742,75 +779,7 @@ alignas(64) std::array<ExecutorBox64GuestRegsSnapshot, kJitGcRegisterRootSlots>
 std::array<std::atomic<std::uint32_t>, kJitGcRegisterRootSlots>
     g_jit_gc_register_root_tids{};
 
-#ifdef __ANDROID__
-
-
-
-
-
-class RuntimeStatusMutex final {
-public:
-    void lock() {
-        const sigset_t previous = BlockSleepSignal();
-        try {
-            mutex.lock();
-        } catch (...) {
-            RestoreSignalMask(previous);
-            throw;
-        }
-        previous_signal_mask = previous;
-    }
-
-    bool try_lock() {
-        const sigset_t previous = BlockSleepSignal();
-        try {
-            if (mutex.try_lock()) {
-                previous_signal_mask = previous;
-                return true;
-            }
-        } catch (...) {
-            RestoreSignalMask(previous);
-            throw;
-        }
-        RestoreSignalMask(previous);
-        return false;
-    }
-
-    void unlock() noexcept {
-        const sigset_t previous = previous_signal_mask;
-        mutex.unlock();
-
-
-        RestoreSignalMask(previous);
-    }
-
-private:
-    static sigset_t BlockSleepSignal() {
-        sigset_t requested{};
-        sigset_t previous{};
-        sigemptyset(&requested);
-        sigaddset(&requested, SIGSLEEP);
-        const int error = pthread_sigmask(SIG_BLOCK, &requested, &previous);
-        if (error != 0) {
-            throw std::system_error(error, std::generic_category(), "block runtime pause signal");
-        }
-        return previous;
-    }
-
-    static void RestoreSignalMask(const sigset_t& previous) noexcept {
-        if (pthread_sigmask(SIG_SETMASK, &previous, nullptr) != 0) {
-            std::terminate();
-        }
-    }
-
-    std::mutex mutex;
-    inline static thread_local sigset_t previous_signal_mask{};
-};
-#else
-using RuntimeStatusMutex = std::mutex;
-#endif
-
-RuntimeStatusMutex g_lock;
+std::mutex g_lock;
 std::string g_root;
 std::array<char, 16> g_active_title_id{"unknown"};
 std::string g_status = R"({"state":"created","core":"lsx4-native"})";
@@ -832,13 +801,13 @@ enum class FaultSignalOwner : int {
     Unselected = 0,
     Current = 1,
     Fex = 2,
-
+    /* Internal reservation; exported owner remains Unselected until commit. */
     FexActivationStaged = 3,
 };
 std::atomic<FaultSignalOwner> g_fault_signal_owner{FaultSignalOwner::Unselected};
-
-
-
+// Publishing per-thread FEX HLE depth is needed only by guests which install
+// the Mono SIGUSR1 suspend contract.  Keep the common HLE path lock-free for
+// every other title; the flag is monotonic for the lifetime of the process.
 std::atomic<bool> g_fex_hle_signal_safepoints_required{false};
 constexpr int OrbisSigUsr1 = 30;
 
@@ -863,11 +832,11 @@ std::atomic<FexBootstrapLifecyclePhase> g_fex_bootstrap_lifecycle_phase{
 std::mutex g_fex_bootstrap_lifecycle_mutex;
 std::vector<DeferredFexBootstrapLifecycle> g_fex_bootstrap_lifecycles;
 std::mutex g_fex_executable_range_mutation_mutex;
-
-
-
-
-
+// Live anonymous guest code is not represented by Core::MemoryManager's PS4
+// VMA map.  Mirror successful V5 publications here so the FEX atomic helper
+// can take a lifetime lease on the exact published generation.  The same
+// mutex serializes removal before mprotect/munmap, so a granted lease cannot
+// race retirement of its host mapping.
 std::vector<Lsx4FexExecutableRangeV5> g_fex_dynamic_executable_ranges;
 
 const char* FaultSignalOwnerName(const FaultSignalOwner owner) noexcept {
@@ -939,10 +908,10 @@ bool ExecutorTitleScopedCpuOptimizationMarkerEnabled(
         return true;
     }
 
-
-
-
-
+    // Compatibility bridge for devices carrying an accepted Bloodborne
+    // marker from before title namespaces existed.  The old root marker is
+    // authoritative only for the exact verified Bloodborne/Snapdragon
+    // workload; it must never leak into a generic title again.
     if (!ExecutorBloodborneSnapdragonStrongCpuBundleEligible()) {
         return false;
     }
@@ -1006,7 +975,7 @@ bool RuntimeGuestFexActive() {
            Executor::GuestCpuBackend::FexExperimental;
 }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 void RecordJitSignalBridgeFailure(const char* stage, std::uint64_t handler,
                                        std::uint64_t arg0, std::uint64_t arg1,
                                        std::uint64_t arg2, const char* detail) {
@@ -1017,6 +986,11 @@ void RecordJitSignalBridgeFailure(const char* stage, std::uint64_t handler,
         stage ? stage : "unknown", static_cast<unsigned long long>(handler),
         static_cast<unsigned long long>(arg0), static_cast<unsigned long long>(arg1),
         static_cast<unsigned long long>(arg2), detail ? detail : "none");
+#if defined(LSX4_APPLE_RUNTIME)
+    if (length > 0) {
+        (void)::write(STDERR_FILENO, line, std::min<std::size_t>(length, sizeof(line) - 1));
+    }
+#else
     const int fd = ::open(
         "/data/data/app.lsx4.android/files/executor-jit-signal-failure.log",
         O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
@@ -1028,6 +1002,7 @@ void RecordJitSignalBridgeFailure(const char* stage, std::uint64_t handler,
         }
         ::close(fd);
     }
+#endif
 }
 #endif
 
@@ -1323,9 +1298,9 @@ bool FexLeafHleBoundaryElisionEnabled() {
         if (ExecutorPreserveBloodborneSnapdragonCpuBundle()) {
             return false;
         }
-
-
-
+        // D53 was accepted on the exact Bloodborne Snapdragon routes. Keep
+        // manual opt-in for every other title/host, but do not let a lost
+        // device marker silently drop the measured production fast path.
         return ExecutorBloodborneSnapdragonStrongCpuBundleDefault();
     }();
     return enabled;
@@ -1524,10 +1499,55 @@ Lsx4FexThreadIdentityV3 MakeFexThreadIdentity(
         .abi_version = LSX4_FEX_BACKEND_ABI_V3,
         .guest_thread = reinterpret_cast<std::uint64_t>(thread),
         .pthread_handle = static_cast<std::uint64_t>(pthread_handle),
-        .host_tid = static_cast<std::int64_t>(syscall(SYS_gettid)),
+        .host_tid = static_cast<std::int64_t>(LSX4_FEX_HOST_TID()),
         .backend_thread = 0,
     };
 }
+
+#if defined(LSX4_APPLE_FEX)
+// The generated HLE shim temporarily moves RSP to its leased sideband and
+// replaces argument registers. Mono's HLE safe point needs the calling guest
+// context for stack/root discovery, not those helper temporaries. This is a
+// read-only view: the adapter's architectural frame and resume ABI stay intact.
+class ScopedAppleFexHleContextView {
+public:
+    ScopedAppleFexHleContextView(std::uint64_t rip, std::uint64_t rsp,
+                               const std::uint64_t* arguments,
+                               const std::uint64_t* input_rax = nullptr)
+        : previous(active), guest_rip(rip), guest_rsp(rsp), gpr(arguments),
+          rax(input_rax) { active = this; }
+    ~ScopedAppleFexHleContextView() { active = previous; }
+    ScopedAppleFexHleContextView(const ScopedAppleFexHleContextView&) = delete;
+    ScopedAppleFexHleContextView& operator=(const ScopedAppleFexHleContextView&) = delete;
+    // Read only on terminal diagnostics; the existing scope owns these values.
+    static bool ReadFaultContext(std::uint64_t* out) noexcept {
+        if (!active || !out) return false;
+        out[0] = active->guest_rip; out[1] = active->guest_rsp;
+        for (std::size_t i = 0; i < 6; ++i) out[2 + i] = active->gpr[i];
+        return true;
+    }
+    static void Apply(ExecutorBox64GuestRegsSnapshot& out) {
+        if (!active) return;
+        constexpr std::size_t argument_registers[] = {7, 6, 2, 1, 8, 9};
+        for (std::size_t i = 0; i < 6; ++i)
+            out.regs[argument_registers[i]] = active->gpr[i];
+        if (active->rax) out.regs[0] = *active->rax;
+        out.regs[4] = active->guest_rsp;
+        out.rip = active->guest_rip;
+        out.old_ip = active->guest_rip;
+    }
+private:
+    inline static thread_local const ScopedAppleFexHleContextView* active{};
+    const ScopedAppleFexHleContextView* previous;
+    std::uint64_t guest_rip;
+    std::uint64_t guest_rsp;
+    const std::uint64_t* gpr;
+    const std::uint64_t* rax;
+};
+extern "C" bool executor_lsx4_apple_current_hle_call(std::uint64_t* out) noexcept {
+    return ScopedAppleFexHleContextView::ReadFaultContext(out);
+}
+#endif
 
 void FillBox64RegsFromFexContext(const Lsx4FexGuestContextV3& context,
                                  ExecutorBox64GuestRegsSnapshot& out) {
@@ -1538,6 +1558,19 @@ void FillBox64RegsFromFexContext(const Lsx4FexGuestContextV3& context,
     out.old_ip = context.rip;
     out.fsbase = context.fs_base;
     out.gsbase = context.gs_base;
+#if defined(LSX4_APPLE_FEX)
+    const auto helper_rsp = out.regs[4];
+    ScopedAppleFexHleContextView::Apply(out);
+    if (helper_rsp != out.regs[4]) {
+        static std::atomic<unsigned> notes{0};
+        if (notes.load(std::memory_order_relaxed) < 8 &&
+            notes.fetch_add(1, std::memory_order_relaxed) < 8)
+            std::fprintf(stderr, "[APPLE_FEX_HLE_CONTEXT_VIEW] helperRsp=0x%llx guestRsp=0x%llx guestRip=0x%llx\n",
+                static_cast<unsigned long long>(helper_rsp),
+                static_cast<unsigned long long>(out.regs[4]),
+                static_cast<unsigned long long>(out.rip));
+    }
+#endif
 }
 
 void FillExtendedGuestContextFromFexContext(
@@ -1646,10 +1679,10 @@ public:
         }
         identity_ = MakeFexThreadIdentity(guest_thread);
 
-
-
-
-
+        // A callback entered from an FEX HLE thunk already owns exactly this
+        // host-thread binding.  Probe it without mutating the adapter: a blind
+        // nested bind is rejected and, worse, an unconditional unbind would
+        // detach the outer guest invocation.
         Lsx4FexGuestTlsStateV3 current_tls{};
         current_tls.struct_size = sizeof(current_tls);
         current_tls.abi_version = LSX4_FEX_BACKEND_ABI_V3;
@@ -1659,10 +1692,10 @@ public:
             status_ = LSX4_FEX_STATUS_OK;
             return;
         }
-
-
-
-
+        // The adapter reports an unbound/current-record miss as
+        // INVALID_ARGUMENT because CurrentRecord() cannot match the supplied
+        // identity.  Trying the bind is still fail-closed: a foreign/nested
+        // binding is rejected by bind_host_thread without mutating it.
         if (probe_status != LSX4_FEX_STATUS_INVALID_ARGUMENT &&
             probe_status != LSX4_FEX_STATUS_INVALID_STATE &&
             probe_status != LSX4_FEX_STATUS_NOT_FOUND) {
@@ -1768,12 +1801,12 @@ int RunFexGuestCallbackN(const std::uint64_t function,
     request.abi_version = LSX4_FEX_BACKEND_ABI_V3;
     request.callback_id = next_callback_id.fetch_add(1, std::memory_order_relaxed);
     request.guest_function = function;
-
-
-
-
-
-
+    // A nested callback is an ordinary call made while the guest HLE frame is
+    // live.  Leaving RSP unspecified makes the bridge start below the current
+    // frame, exactly as a native SysV call would.  Reusing the pre-HLE RSP
+    // would make the callback grow through and corrupt that live frame.  For
+    // a standalone callback the bridge owns activity and selects its guarded
+    // callback scratch stack instead.
     request.guest_rsp = 0;
     std::copy_n(arguments.begin(), argument_count, std::begin(request.gpr));
     request.return_class[0] = LSX4_FEX_SYSV_INTEGER;
@@ -1985,7 +2018,7 @@ void* g_native_window = nullptr;
 bool g_surface_attached = false;
 int g_surface_width = 0;
 int g_surface_height = 0;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 std::unique_ptr<Frontend::WindowSDL> g_android_vulkan_window;
 #endif
 int g_present_count = 0;
@@ -2253,6 +2286,13 @@ __attribute__((constructor)) void ExecutorNativeBuildMarkerOnLoad() {
               "phase=dlopen date=\"%s\" time=\"%s\" file=%s",
               ExecutorNativeBuildMarker, __DATE__, __TIME__, __FILE__);
 }
+#elif defined(LSX4_APPLE_RUNTIME)
+void NativeLog(const int priority, const char* format, ...) {
+    va_list args;
+    va_start(args, format);
+    __android_log_vprint(priority, "LSX4Native", format, args);
+    va_end(args);
+}
 #else
 constexpr int ANDROID_LOG_INFO = 4;
 void NativeLog(const int, const char*, ...) {}
@@ -2363,10 +2403,11 @@ void ConfigureAndroidRuntimeUserPathsAndBaseConfig() {
               Config::getReadbacksMode());
 }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 bool IsSupportedAndroidFixedSurfaceSize(const int width, const int height) {
     return (width == 320 && height == 180) || (width == 480 && height == 270) ||
-           (width == 640 && height == 360) || (width == 960 && height == 544) ||
+           (width == 640 && height == 360) || (width == 656 && height == 368) ||
+           (width == 960 && height == 544) ||
            (width == 1280 && height == 720) || (width == 1920 && height == 1080) ||
            (width == 2880 && height == 1620);
 }
@@ -2378,16 +2419,11 @@ struct AndroidRenderResolutionSelection {
     u32 output_height{};
 };
 
-std::optional<AndroidRenderResolutionSelection> LoadAndroidRenderResolutionSelection(
-    bool* version2_config_seen = nullptr) {
+std::optional<AndroidRenderResolutionSelection> LoadRenderResolutionSelectionFile(
+    const std::filesystem::path& config, bool* version2_config_seen) {
     if (version2_config_seen != nullptr) {
         *version2_config_seen = false;
     }
-    if (g_root.empty()) {
-        return std::nullopt;
-    }
-    const auto config = std::filesystem::path(g_root) / "runtime-config" /
-                        "android-render-resolution.ini";
     std::ifstream input(config);
     if (!input) {
         return std::nullopt;
@@ -2457,7 +2493,7 @@ std::optional<AndroidRenderResolutionSelection> LoadAndroidRenderResolutionSelec
         *version2_config_seen = version == 2 || version == 3 || version == 4;
     }
     if (version == 2) {
-
+        // Version 2 predates the backend selector and always meant FSR1.
         upscaler_mode = static_cast<int>(Config::UpscalerMode::Fsr1);
     }
     if ((version == 2 || version == 3 || version == 4) &&
@@ -2501,6 +2537,28 @@ std::optional<AndroidRenderResolutionSelection> LoadAndroidRenderResolutionSelec
     return selection;
 }
 
+std::optional<AndroidRenderResolutionSelection> LoadAndroidRenderResolutionSelection(
+    bool* version2_config_seen = nullptr) {
+    if (g_root.empty()) {
+        if (version2_config_seen != nullptr) {
+            *version2_config_seen = false;
+        }
+        return std::nullopt;
+    }
+    const auto directory = std::filesystem::path(g_root) / "runtime-config";
+#if defined(LSX4_APPLE_RUNTIME)
+    // The iOS settings screen owns ios-render-resolution.ini. The host refreshes
+    // android-render-resolution.ini with its global profile on every launch, so
+    // an explicit iOS source/output pair must not be read from that file.
+    if (auto selection = LoadRenderResolutionSelectionFile(
+            directory / "ios-render-resolution.ini", version2_config_seen)) {
+        return selection;
+    }
+#endif
+    return LoadRenderResolutionSelectionFile(directory / "android-render-resolution.ini",
+                                             version2_config_seen);
+}
+
 std::pair<u32, u32> AndroidInternalResolutionForUpscaler(
     const u32 output_width, const u32 output_height,
     bool* explicit_selection = nullptr) {
@@ -2527,8 +2585,8 @@ std::pair<u32, u32> AndroidInternalResolutionForUpscaler(
         if (version2_config_seen) {
             return {output_width, output_height};
         }
-
-
+        // Compatibility for a version-1 launcher that only supplied an output
+        // size. New launchers publish an explicit source/output pair above.
         if (output_width == 2880 && output_height == 1620) {
             return {1920, 1080};
         }
@@ -2602,6 +2660,12 @@ void LoadAndroidGameSpecificConfig(std::string_view title_id) {
     std::error_code error;
     const bool exists = std::filesystem::is_regular_file(config, error);
     Config::load(config, true);
+#if defined(LSX4_APPLE_RUNTIME)
+    const char* apple_render_launch = std::getenv("LSX4_APPLE_RENDER_LAUNCH");
+    if (apple_render_launch && std::strcmp(apple_render_launch, "on") == 0) {
+        ApplyAndroidFixedSurfaceToGameConfig(title_id);
+    }
+#endif
 #ifdef __ANDROID__
     ApplyAndroidFixedSurfaceToGameConfig(title_id);
 
@@ -2616,11 +2680,11 @@ void LoadAndroidGameSpecificConfig(std::string_view title_id) {
             std::filesystem::is_regular_file(gameplay_logging_marker, marker_error) &&
             !marker_error;
         if (!gameplay_logging_opt_in) {
-
-
-
-
-
+            // The base config keeps synchronous logging enabled for desktop and
+            // diagnostics.  Production Android gameplay must not pay formatting,
+            // grouping-mutex, file/console writes and fflush on common LOG calls.
+            // Keep this as a game-specific override so the user's base config is
+            // untouched and an explicit marker can retain diagnostic logging.
             Config::setLoggingEnabled(false, true);
         }
         NativeLog(ANDROID_LOG_INFO,
@@ -2711,10 +2775,10 @@ extern "C" bool executor_lsx4_android_should_suppress_guest_once(void* once_cont
                                                                       void* init_routine) {
     (void)once_control;
     (void)init_routine;
-
-
-
-
+    // Current-JIT and FEX both have real guest callback dispatchers. The old
+    // suppression was a legacy embedded-Box64 escape hatch; applying it to FEX
+    // silently marked pthread_once complete without ever running the guest
+    // initializer.
     if (RuntimeGuestJitActive() || RuntimeGuestFexActive()) {
         return false;
     }
@@ -2911,7 +2975,11 @@ bool RestoreMappedEntryExecutableProtections(const Core::Module& module, std::st
     static std::atomic_int trace_budget{2};
     const bool trace_protections = trace_budget.fetch_sub(1, std::memory_order_relaxed) > 0;
     const auto info = module.GetModuleInfo();
+#if defined(LSX4_APPLE_RUNTIME)
+    const std::uint64_t PageSize = static_cast<std::uint64_t>(getpagesize());
+#else
     constexpr std::uint64_t PageSize = 0x1000;
+#endif
     const std::uint64_t entry = module.GetEntryAddress();
     bool entry_in_segment = false;
 
@@ -2954,7 +3022,7 @@ bool RestoreMappedEntryExecutableProtections(const Core::Module& module, std::st
         }
 
         errno = 0;
-        const int rc = ::mprotect(reinterpret_cast<void*>(page_base), page_size, host_prot);
+        const int rc = ::mprotect(reinterpret_cast<void*>(page_base), page_size, HostProtectionForGuestCode(host_prot));
         if (trace_protections || rc != 0) {
             NativeLog(rc == 0 ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR,
                       "[EXECUTOR_MAPPED_ENTRY_PROT] execProtect index=%u addr=%p size=0x%llx prot=%s rc=%d errno=%d",
@@ -3268,6 +3336,10 @@ bool IsCurrentMappedEntryReadableAddressLocked(const std::uint64_t address) {
 }
 
 bool IsHostAddressReadableByProcMaps(const std::uint64_t address) {
+#if defined(LSX4_APPLE_RUNTIME)
+    std::uint64_t first{}, last{};
+    return Lsx4::Apple::QueryHostRange(address, PROT_READ, first, last);
+#else
     if (address == 0) {
         return false;
     }
@@ -3310,9 +3382,14 @@ bool IsHostAddressReadableByProcMaps(const std::uint64_t address) {
 #else
     return true;
 #endif
+#endif
 }
 
 bool IsHostAddressWritableByProcMaps(const std::uint64_t address) {
+#if defined(LSX4_APPLE_RUNTIME)
+    std::uint64_t first{}, last{};
+    return Lsx4::Apple::QueryHostRange(address, PROT_WRITE, first, last);
+#else
     if (address == 0) {
         return false;
     }
@@ -3355,9 +3432,14 @@ bool IsHostAddressWritableByProcMaps(const std::uint64_t address) {
 #else
     return true;
 #endif
+#endif
 }
 
 bool IsHostAddressExecutableByProcMaps(const std::uint64_t address) {
+#if defined(LSX4_APPLE_RUNTIME)
+    std::uint64_t first{}, last{};
+    return Lsx4::Apple::QueryHostRange(address, PROT_READ | PROT_EXEC, first, last);
+#else
     if (address == 0) {
         return false;
     }
@@ -3416,6 +3498,7 @@ bool IsHostAddressExecutableByProcMaps(const std::uint64_t address) {
     return false;
 #else
     return true;
+#endif
 #endif
 }
 
@@ -3512,11 +3595,11 @@ bool IsJitRegisteredGuestRange(const std::uint64_t address, const std::size_t si
     if (match == g_box64_guest_readable_ranges.end()) {
         return false;
     }
-
-
-
-
-
+    // Registrations are append-only for the lifetime of the runtime. Cache the
+    // complete containing range per thread so repeated HLE/PLT inspection reads
+    // do not serialize on the registry mutex or rescan the range vector. A new
+    // registration advances the generation and conservatively invalidates the
+    // cache; the protected process reader below still owns fault containment.
     g_jit_registered_guest_range_cache = {
         .base = match->base,
         .size = match->size,
@@ -3678,11 +3761,11 @@ bool TryReadExternalGuestMutableRange(const std::uint64_t address,
         !IsExternalGuestMutableRange(address, size)) {
         return false;
     }
-
-
-
-
-
+    // These pools are process-lifetime host mappings, not PS4 VMAs. A nested
+    // callback may use the lower half of its leased frame as a real SysV stack,
+    // including a naturally widened helper access which crosses an allocator
+    // slot boundary. Authority still comes only from complete containment in an
+    // explicitly registered pool and never publishes the pool as a GC root.
     std::memmove(destination, reinterpret_cast<const void*>(address), size);
     return true;
 }
@@ -3697,13 +3780,23 @@ extern "C" bool ExecutorJitIsReadableGuestRange(const std::uint64_t address,
         static_cast<std::uint64_t>(size - 1) > ~std::uint64_t{0} - host_address) {
         return false;
     }
-
-
-
+    // A frame pool is process-lifetime mutable sideband, not a PS4 VMA. Admit
+    // only an exact span completely contained by a registered mutable range;
+    // a request crossing the pool boundary remains fail-closed.
     return IsJitSourceRangeWithoutProcMaps(host_address, size) ||
            IsActiveHleGuestReadLeaseRange(host_address, size) ||
            IsExternalGuestMutableRange(host_address, size);
 }
+
+#if defined(LSX4_APPLE_RUNTIME)
+// EnsureBox64InitialStack owns this RW mapping until process exit. Supplied
+// pthread stacks and ordinary guest VMAs are not covered by this authority.
+bool IsAppleOwnedInitialStackSpan(std::uint64_t address, std::size_t size) {
+    const auto base = reinterpret_cast<std::uint64_t>(g_box64_initial_stack);
+    return base != 0 && size != 0 &&
+           JitRangeContained(address, size, base, ExecutorBox64InitialStackSize);
+}
+#endif
 
 extern "C" bool ExecutorJitReadGuestBytes(const std::uint64_t address, void* dst,
                                                const std::size_t size) {
@@ -3719,11 +3812,18 @@ extern "C" bool ExecutorJitReadGuestBytes(const std::uint64_t address, void* dst
     }
     auto* memory = Core::Memory::TryInstance();
     if (memory != nullptr && memory->IsReadableMapping(host_address, size)) {
-
-
+        // Preserve the normal guest fault route for PageManager-owned read
+        // watchers. The VMA check above rejects free/reserved guest ranges.
         return Lsx4::Translation::ReadProcessGuestMemoryWithFaultDispatch(
             host_address, reinterpret_cast<void*>(host_destination), size);
     }
+#if defined(LSX4_APPLE_RUNTIME)
+    if (IsAppleOwnedInitialStackSpan(host_address, size)) {
+        std::memmove(reinterpret_cast<void*>(host_destination),
+                     reinterpret_cast<const void*>(host_address), size);
+        return true;
+    }
+#endif
     if (TryReadActiveHleGuestStackLease(
             host_address, reinterpret_cast<void*>(host_destination), size)) {
         return true;
@@ -3747,6 +3847,13 @@ extern "C" bool ExecutorJitReadGuestBytesStable(const std::uint64_t address, voi
     const std::uint64_t host_address = JitCanonicalHostPointer(address);
     const std::uint64_t host_destination =
         JitCanonicalHostPointer(reinterpret_cast<std::uint64_t>(dst));
+#if defined(LSX4_APPLE_RUNTIME)
+    if (IsAppleOwnedInitialStackSpan(host_address, size)) {
+        std::memmove(reinterpret_cast<void*>(host_destination),
+                     reinterpret_cast<const void*>(host_address), size);
+        return true;
+    }
+#endif
     if (TryReadActiveHleGuestStackLease(
             host_address, reinterpret_cast<void*>(host_destination), size)) {
         return true;
@@ -3757,11 +3864,11 @@ extern "C" bool ExecutorJitReadGuestBytesStable(const std::uint64_t address, voi
     }
     auto* memory = Core::Memory::TryInstance();
     if (memory != nullptr && memory->IsReadableMapping(host_address, size)) {
-
-
-
-
-
+        // Core::Memory validated the complete range and ordinary guest pages
+        // are directly mapped in this process. Avoid process_vm_readv on hot
+        // HLE/PLT inspection reads; it was consuming about 15% of LIMBO's JIT
+        // Game:Main samples. Protected/unreadable ranges still fail closed
+        // through the non-faulting process reader below.
         std::memmove(reinterpret_cast<void*>(host_destination),
                      reinterpret_cast<const void*>(host_address), size);
         return true;
@@ -3785,10 +3892,17 @@ extern "C" bool ExecutorJitWriteGuestBytes(const std::uint64_t address, const vo
     }
     auto* memory = Core::Memory::TryInstance();
     if (memory != nullptr && memory->IsWritableMapping(host_address, size)) {
-
+        // Preserve dirty-page/write-watch dispatch for real guest VMAs.
         return Lsx4::Translation::WriteProcessGuestMemoryWithFaultDispatch(
             host_address, reinterpret_cast<const void*>(host_source), size);
     }
+#if defined(LSX4_APPLE_RUNTIME)
+    if (IsAppleOwnedInitialStackSpan(host_address, size)) {
+        std::memmove(reinterpret_cast<void*>(host_address),
+                     reinterpret_cast<const void*>(host_source), size);
+        return true;
+    }
+#endif
     if (IsJitRegisteredGuestRange(host_address, size)) {
         return Lsx4::Translation::WriteProcessGuestMemory(
             host_address, reinterpret_cast<const void*>(host_source), size);
@@ -3799,9 +3913,9 @@ extern "C" bool ExecutorJitWriteGuestBytes(const std::uint64_t address, const vo
 bool GuestReadQwordDirectMspaceLocked(const std::uint64_t address, std::uint64_t& out) {
     out = 0;
 #if defined(__ANDROID__)
-    constexpr std::uint64_t kMspaceLo = Core::EXECUTOR_LIBC_MSPACE_BASE;
-    constexpr std::uint64_t kMspaceHi =
-        Core::EXECUTOR_LIBC_MSPACE_BASE + Core::EXECUTOR_LIBC_MSPACE_CAPACITY;
+    const std::uint64_t kMspaceLo = Core::ExecutorLibcMspaceBase();
+    const std::uint64_t kMspaceHi =
+        Core::ExecutorLibcMspaceBase() + Core::EXECUTOR_LIBC_MSPACE_CAPACITY;
     if (address < kMspaceLo || address + sizeof(out) > kMspaceHi || address + sizeof(out) < address) {
         return false;
     }
@@ -3822,9 +3936,9 @@ bool GuestReadQwordBestEffortLocked(const std::uint64_t address, std::uint64_t& 
 
 bool GuestWriteQwordBestEffortLocked(const std::uint64_t address, const std::uint64_t value) {
 #if defined(__ANDROID__)
-    constexpr std::uint64_t kMspaceLo = Core::EXECUTOR_LIBC_MSPACE_BASE;
-    constexpr std::uint64_t kMspaceHi =
-        Core::EXECUTOR_LIBC_MSPACE_BASE + Core::EXECUTOR_LIBC_MSPACE_CAPACITY;
+    const std::uint64_t kMspaceLo = Core::ExecutorLibcMspaceBase();
+    const std::uint64_t kMspaceHi =
+        Core::ExecutorLibcMspaceBase() + Core::EXECUTOR_LIBC_MSPACE_CAPACITY;
     if (address >= kMspaceLo && address + sizeof(value) <= kMspaceHi &&
         address + sizeof(value) >= address) {
         *reinterpret_cast<volatile std::uint64_t*>(address) = value;
@@ -3850,9 +3964,9 @@ std::string GuestBytesHexBestEffortLocked(const std::uint64_t address, const std
         std::uint8_t byte = 0;
         bool have = false;
 #if defined(__ANDROID__)
-        constexpr std::uint64_t kMspaceLo = Core::EXECUTOR_LIBC_MSPACE_BASE;
-        constexpr std::uint64_t kMspaceHi =
-            Core::EXECUTOR_LIBC_MSPACE_BASE + Core::EXECUTOR_LIBC_MSPACE_CAPACITY;
+        const std::uint64_t kMspaceLo = Core::ExecutorLibcMspaceBase();
+        const std::uint64_t kMspaceHi =
+            Core::ExecutorLibcMspaceBase() + Core::EXECUTOR_LIBC_MSPACE_CAPACITY;
         const std::uint64_t ai = address + i;
         if (ai >= kMspaceLo && ai < kMspaceHi && ai >= address) {
             byte = *reinterpret_cast<const volatile std::uint8_t*>(ai);
@@ -4386,6 +4500,23 @@ void BeginMappedEntryBoundaryProbe(const char* phase, Core::Module& module,
     g_box64_boundary_probe.hle_trampoline_base = request.hle_trampoline_base;
     g_box64_boundary_probe.hle_trampoline_size = request.hle_trampoline_size;
     g_box64_boundary_probe.segment_count = request.segment_count;
+#if defined(LSX4_APPLE_RUNTIME)
+    // Boundary metadata is also used by the runtime; keep it initialized above.
+    // Byte inspection is opt-in diagnostics. Scanning every E8 byte as a call
+    // can invent an address in a reserved, unreadable guest mapping (Trine).
+    // Capture bounded bytes non-faultingly and decode them offline instead.
+    if (!ExecutorMappedEntryHleHistoryEnabled()) {
+        return;
+    }
+    g_box64_boundary_probe.entry_bytes = GuestBytesHex(request.entry, 96);
+    g_box64_boundary_probe.exit_bytes = GuestBytesHex(request.exit_func, 16);
+    NativeLog(ANDROID_LOG_INFO,
+              "[EXECUTOR_MAPPED_ENTRY_BOUNDARY] phase=%s event=begin entry=%p "
+              "entry_bytes=%s exit_bytes=%s module=%s inspection=nonfaulting",
+              g_box64_boundary_probe.phase.c_str(), reinterpret_cast<void*>(request.entry),
+              g_box64_boundary_probe.entry_bytes.c_str(),
+              g_box64_boundary_probe.exit_bytes.c_str(), module.file.string().c_str());
+#else
     g_box64_boundary_probe.entry_bytes = GuestBytesHex(request.entry, 96);
     g_box64_boundary_probe.exit_bytes = GuestBytesHex(request.exit_func, 16);
 
@@ -4495,6 +4626,7 @@ void BeginMappedEntryBoundaryProbe(const char* phase, Core::Module& module,
               first_call_plt_value_bytes.c_str(), call_probe.str().c_str(),
               g_box64_boundary_probe.entry_bytes.c_str(),
               g_box64_boundary_probe.exit_bytes.c_str(), module.file.string().c_str());
+#endif
 }
 
 std::string FinishMappedEntryBoundaryProbe(const char* phase, const int result,
@@ -5217,15 +5349,15 @@ bool IsCpuLimitedGuestWorkerName(const char* name) {
         return false;
     }
 
-
-
-
-
-
-
-
-
-
+    // The limit is a throughput control for background job pools, not a cap on
+    // frame-critical engine services. Unity names both its sole graphics
+    // consumer and the Enlighten command-queue consumer "worker" even though
+    // each is a progress dependency for the bounded Job.Worker cohort. Parking
+    // either service behind a full cohort creates a permanent startup cycle:
+    // Game:Main waits for its completion callback while the only thread that
+    // can drain the callback queue is waiting for an admission slot. Keep the
+    // generic pool bounded and admit these middleware services independently,
+    // matching the existing ADPF role split between service and compute work.
     const bool graphics_service = normalized.starts_with("unitygfx") ||
                                   normalized.find("gfxdeviceworker") !=
                                       std::string::npos;
@@ -5233,7 +5365,7 @@ bool IsCpuLimitedGuestWorkerName(const char* name) {
         normalized.find("enlightenworker") != std::string::npos;
     return !graphics_service && !enlighten_service;
 }
-}
+} // namespace
 
 extern "C" bool executor_lsx4_android_should_fail_guest_thread_create(
     void* start_routine, void* arg, const char* name) {
@@ -5485,7 +5617,7 @@ const char* FindHleTargetName(const std::uint64_t native_function) {
             return target.name.c_str();
         }
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     static thread_local std::string dynamic_hle_name;
     dynamic_hle_name = Core::AeroLib::GetAndroidX64HleNameForNative(native_function);
     if (!dynamic_hle_name.empty()) {
@@ -6020,7 +6152,6 @@ const char* ClassifyHleReturnSite(const std::uint64_t guest_return,
 
 void RecordUnityPreloadPersistentReturnProbe(const char* name, const char* symbol_name,
                                              const std::uint64_t result,
-                                             const std::uint64_t guest_return,
                                              const std::uint64_t arg0,
                                              const std::uint64_t arg1,
                                              const std::uint64_t arg2,
@@ -6034,6 +6165,10 @@ void RecordUnityPreloadPersistentReturnProbe(const char* name, const char* symbo
     if (!enabled) {
         return;
     }
+    // Return-site collection belongs to the enabled diagnostic. On Apple a
+    // host-owned guest stack may require a Mach read, so do not inspect it on
+    // every quiet HLE return.
+    const std::uint64_t guest_return = GuestReturnAddress(guest_rsp);
     Core::Module* module = FindGuestModuleByAddress(guest_return);
     if (!module) {
         return;
@@ -6395,7 +6530,7 @@ extern "C" void executor_live_record_posix_sem_hle_site(const char* op, void* se
                                                         std::uint64_t guest_return,
                                                         std::uint64_t module_offset,
                                                         const char* module_name)
-    __attribute__((weak));
+    LSX4_OPTIONAL_HOST_IMPORT;
 
 void RecordPosixSemHleSite(const char* op, const std::uint64_t sem_addr,
                            const std::uint64_t guest_rsp) {
@@ -6613,8 +6748,8 @@ void RecordLiveHleCallsite(const char* name, const char* symbol_name,
         (symbol_name && (std::strstr(symbol_name, "sceGnm") ||
                          std::strstr(symbol_name, "sceAgc")));
     const bool sampled = seq < 12000 || (seq != 0 && (seq & (seq - 1)) == 0);
-
-
+    // One scan of the environment for both uses, once for the process: this runs
+    // on every HLE callsite, and bionic getenv() walks the whole environ array.
     static const bool verbose_hle_callsite =
         std::getenv("EXECUTOR_VERBOSE_HLE_CALLSITE") != nullptr;
     if (ExecutorLightOracleMode() && !gate_critical && !verbose_hle_callsite) {
@@ -6679,11 +6814,11 @@ struct ScopedExecutorCurrentHleContext {
         : previous(g_executor_current_hle_context) {
         g_executor_current_hle_context = {
             .guest_rsp = guest_rsp,
-
-
-
-
-
+            // The return address is diagnostic state. Resolving it eagerly
+            // performed a process_vm_readv syscall on every FEX HLE entry,
+            // even though normal execution never observes it. Keep the guest
+            // stack untouched until the diagnostic API actually asks for the
+            // call site.
             .guest_return = 0,
             .guest_return_resolved = false,
             .floating_arguments = floating_arguments,
@@ -6832,7 +6967,7 @@ void ExecutorLiveHleFlightRecord(const char* phase, const char* name, const char
     entry.args[4] = arg4;
     entry.args[5] = arg5;
     entry.rsp = guest_rsp;
-    entry.tid = static_cast<std::uint32_t>(syscall(SYS_gettid));
+    entry.tid = static_cast<std::uint32_t>(LSX4_CURRENT_HOST_TID());
     pthread_getname_np(pthread_self(), entry.thread, sizeof(entry.thread));
     std::snprintf(entry.phase, sizeof(entry.phase), "%s", phase ? phase : "?");
     std::snprintf(entry.name, sizeof(entry.name), "%s", name && name[0] ? name : "<unknown>");
@@ -6972,7 +7107,7 @@ extern "C" int executor_live_get_current_hle_call_site(std::uint64_t* guest_retu
         }
         return 0;
     }
-    const auto tid = static_cast<std::uint32_t>(syscall(SYS_gettid));
+    const auto tid = static_cast<std::uint32_t>(LSX4_CURRENT_HOST_TID());
     std::lock_guard lock(g_live_hle_flight_lock);
     if (const auto it = g_live_hle_inflight.find(tid); it != g_live_hle_inflight.end()) {
         const auto& entry = it->second;
@@ -7029,7 +7164,7 @@ extern "C" int executor_live_get_current_hle_guest_rsp(std::uint64_t* guest_rsp)
         *guest_rsp = g_executor_current_hle_context.guest_rsp;
         return 0;
     }
-    const auto tid = static_cast<std::uint32_t>(syscall(SYS_gettid));
+    const auto tid = static_cast<std::uint32_t>(LSX4_CURRENT_HOST_TID());
     std::lock_guard lock(g_live_hle_flight_lock);
     if (const auto it = g_live_hle_inflight.find(tid); it != g_live_hle_inflight.end()) {
         *guest_rsp = it->second.rsp;
@@ -7077,7 +7212,7 @@ extern "C" void executor_live_log_fiber_transition(
     if (budget.fetch_sub(1, std::memory_order_relaxed) <= 0) {
         return;
     }
-    const auto tid = static_cast<std::uint32_t>(syscall(SYS_gettid));
+    const auto tid = static_cast<std::uint32_t>(LSX4_CURRENT_HOST_TID());
     NativeLog(
         ANDROID_LOG_INFO,
         "[EXECUTOR_FIBER_TRANSITION] tid=%u op=%s phase=%s result=0x%08x subject=%p "
@@ -7126,7 +7261,7 @@ extern "C" void executor_live_log_fiber_transition(
 
 extern "C" void executor_live_dump_current_hle_context(const char* reason,
                                                        const std::uint64_t focus) {
-    const auto tid = static_cast<std::uint32_t>(syscall(SYS_gettid));
+    const auto tid = static_cast<std::uint32_t>(LSX4_CURRENT_HOST_TID());
     const char* const dump_reason = reason && reason[0] ? reason : "<unknown>";
     const auto append_durable_dump = [&](const auto& writer) {
         static std::mutex dump_mutex;
@@ -7141,11 +7276,11 @@ extern "C" void executor_live_dump_current_hle_context(const char* reason,
     };
     ExecutorLiveHleFlightEntry entry{};
     bool found = false;
-
-
-
-
-
+    // FEX's direct HLE callback deliberately avoids the global flight recorder.
+    // The scoped boundary still owns the exact guest stack, so prefer that
+    // thread-local context while the native target is executing.  Falling back
+    // only to the flight ring made fatal-path diagnostics report found=0 for
+    // direct FEX calls and hid the guest caller which requested abort().
     if (g_executor_current_hle_context.guest_rsp != 0) {
         entry.tid = tid;
         entry.rsp = g_executor_current_hle_context.guest_rsp;
@@ -7738,6 +7873,27 @@ struct ScopedExecutorHleGuestThreadBind {
     }
 };
 
+#if defined(LSX4_APPLE_RUNTIME)
+extern "C" int executor_live_mono_fex_hle_dispatch_enter(void*) LSX4_OPTIONAL_HOST_IMPORT;
+extern "C" int executor_live_mono_fex_hle_dispatch_leave(void*) LSX4_OPTIONAL_HOST_IMPORT;
+class ScopedCurrentHleSignalBoundary {
+public:
+    ScopedCurrentHleSignalBoundary() {
+        if (!g_fex_hle_signal_safepoints_required.load(std::memory_order_acquire) ||
+            !RuntimeGuestJitActive()) return;
+        auto* current = Libraries::Kernel::g_curthread;
+        if (current && executor_live_mono_fex_hle_dispatch_enter &&
+            executor_live_mono_fex_hle_dispatch_enter(current) > 0) thread = current;
+    }
+    ~ScopedCurrentHleSignalBoundary() {
+        if (thread && executor_live_mono_fex_hle_dispatch_leave)
+            (void)executor_live_mono_fex_hle_dispatch_leave(thread);
+    }
+private:
+    Libraries::Kernel::Pthread* thread{};
+};
+#endif
+
 struct ExecutorHleBoundaryPrelude {
     ExecutorHleBoundaryPrelude() {
         std::atomic_thread_fence(std::memory_order_acquire);
@@ -7776,9 +7932,9 @@ struct ScopedExecutorHleGuestReadLease {
             }
         }
 
-
-
-
+        // The translated safe thunk swaps to one 4 KiB slot from a host-owned
+        // HLE frame pool.  Publish only that slot for the lifetime of this exact
+        // boundary; registration of a 256 MiB pool is geometry, not authority.
         std::uint64_t slot_base = 0;
         if (!TryResolveExternalHleFrameSlot(stack_pointer, slot_base)) {
             return;
@@ -8013,15 +8169,15 @@ ExecutorHleTargetMetadata BuildExecutorHleTargetMetadata(const std::uint64_t nat
         IsPthreadCondTimedWaitHleTarget(name, symbol_name);
     metadata.pthread_target = IsPthreadHleTarget(name, symbol_name) ||
                               metadata.pthread_cond_timedwait_target;
-
-
-
-
-
-
-
-
-
+    // A guest pthread exit must unwind through the translator before the
+    // native backing thread is finalized.  Calling posix_pthread_exit here
+    // would terminate the host pthread while FEX still owns its active record,
+    // making the later unbind/release transaction impossible.
+    // The AeroLib name is diagnostic metadata and can be published after this
+    // process-wide cache entry is first built.  Classify the registered host
+    // wrapper by immutable function identity so production dispatch cannot
+    // miss the no-return target merely because its name was not cached yet.
+    // Both libScePosix and libkernel exit NIDs resolve to this same wrapper.
     const auto pthread_exit_wrapper = reinterpret_cast<std::uint64_t>(
         HOST_CALL(Libraries::Kernel::posix_pthread_exit));
     metadata.fex_guest_thread_exit_target =
@@ -8059,10 +8215,10 @@ ExecutorHleTargetMetadata BuildExecutorHleTargetMetadata(const std::uint64_t nat
     metadata.live_trace_target = IsLiveTraceHleTarget(name, symbol_name);
     metadata.light_oracle_hle_flight_target =
         ExecutorLightOracleKeepsHleFlightTarget(name, symbol_name);
-
-
-
-
+    // Audio service calls are device/lifecycle boundaries. Keep the complete
+    // AudioOut/Audio3d families classified, rather than only the hot Output
+    // member, so a failing initialization contract is attributable at the
+    // boundary that produced the guest-visible error.
     const std::string_view hle_name = name ? name : "";
     metadata.audio_out_target =
         hle_name.find("sceAudioOut") != std::string_view::npos ||
@@ -8105,9 +8261,9 @@ ExecutorHleTargetMetadata BuildExecutorHleTargetMetadata(const std::uint64_t nat
         HleNameMatches(name, "sceGnmSubmitAndFlipCommandBuffers", "xbxNatawohc");
     metadata.gnm_submit_and_flip_for_workload = HleNameMatches(
         name, "sceGnmSubmitAndFlipCommandBuffersForWorkload", "Ga6r7H6Y0RI");
-
-
-
+    // This metadata is immutable after publication.  Classify the exact typed
+    // time imports once here instead of repeating four substring searches on
+    // every direct callback, while retaining the callback's ABI/context gates.
     metadata.exact_typed_time_target =
         HleNameMatches(name, "sceKernelGettimeofday", "ejekcaNQNq0") ||
         HleNameMatches(name, "posix_gettimeofday", "n88vx3C5nW8");
@@ -8568,11 +8724,11 @@ std::uint32_t FexHleThunkAdmissionRiskMask(
     }
     const char* const name = metadata.name.c_str();
     const char* const symbol_name = metadata.symbol_name.c_str();
-
-
-
-
-
+    // The generated descriptor intentionally lowers guest pointers to machine
+    // words, so counting '*' in __PRETTY_FUNCTION__ is not authoritative for
+    // the hottest libc/time targets.  Exclude their known pointer semantics
+    // explicitly: sourceAuditCandidate means "worth a source audit", never
+    // "safe because the host signature happened to look scalar".
     const bool known_pointer_semantics =
         HleNameMatches(name, "sceKernelGettimeofday", "ejekcaNQNq0") ||
         HleNameMatches(name, "posix_gettimeofday", "n88vx3C5nW8") ||
@@ -8606,9 +8762,9 @@ std::uint32_t FexHleThunkAdmissionRiskMask(
     if (metadata.pointer_result_family != ExecutorHlePointerResultFamily::None) {
         risk |= FexHleThunkRiskPointerResult;
     }
-
-
-
+    // FEX descriptors are registered independently of the legacy Box64 target
+    // vector, so known_target is not an authority for this path.  Fail closed
+    // only when the resolved executable has no stable HLE or native identity.
     if (!metadata.executable ||
         (metadata.name.empty() && metadata.symbol_name.empty())) {
         risk |= FexHleThunkRiskUnknownTarget;
@@ -8792,6 +8948,47 @@ void RecordFexHleThunkAdmission(
     }
 }
 
+#if defined(LSX4_APPLE_RUNTIME)
+// Current carries six integer arguments and the low halves of eight XMM
+// registers. Route exactly representable scalar signatures through the same
+// registered SysV decoder as Android, including independently spilled banks.
+static bool IsAppleCurrentScalarHleAbi(
+    const Core::AeroLib::AndroidX64HleAbiDescriptor& descriptor) {
+    using C = Core::AeroLib::AndroidX64SysVClass;
+    const auto integer = static_cast<u8>(C::Integer);
+    const auto sse = static_cast<u8>(C::Sse);
+    const auto none = static_cast<u8>(C::NoClass);
+    if (!descriptor.supported || descriptor.argument_count > descriptor.arguments.size() ||
+        descriptor.call_flags != 0 || descriptor.sret_flags != 0 ||
+        descriptor.return_eightbyte_count > 1 || descriptor.return_class[1] != none) {
+        return false;
+    }
+    if (descriptor.return_eightbyte_count == 0) {
+        if (descriptor.return_class[0] != none) return false;
+    } else if (descriptor.return_size == 0 || descriptor.return_size > 8 ||
+               (descriptor.return_class[0] != integer &&
+                !(descriptor.return_class[0] == sse &&
+                  (descriptor.return_size == 4 || descriptor.return_size == 8)))) {
+        return false;
+    }
+    for (u32 index = 0; index < descriptor.argument_count; ++index) {
+        const auto& argument = descriptor.arguments[index];
+        if (argument.eightbyte_count != 1 || argument.size == 0 || argument.size > 8 ||
+            argument.classes[1] != none ||
+            (argument.classes[0] != integer &&
+             !(argument.classes[0] == sse && (argument.size == 4 || argument.size == 8)))) {
+            return false;
+        }
+    }
+    return true;
+}
+class AppleCurrentHleStackReadError : public std::runtime_error {
+public:
+    AppleCurrentHleStackReadError()
+        : std::runtime_error("Current HLE could not read registered SysV stack arguments") {}
+};
+#endif
+
 static std::uint64_t ExecutorMappedHleBridgeCallbackCommon(
     const char* bridge_source, const std::uint64_t native_function, const std::uint64_t arg0,
     const std::uint64_t arg1, const std::uint64_t arg2, const std::uint64_t arg3,
@@ -8802,6 +8999,9 @@ static std::uint64_t ExecutorMappedHleBridgeCallbackCommon(
     (void)bridge_source;
     RecordHleCoverageCall();
     const auto& target_metadata = GetExecutorHleTargetMetadata(native_function);
+#if defined(LSX4_APPLE_RUNTIME)
+    const ScopedCurrentHleSignalBoundary current_signal_boundary;
+#endif
     const auto replacement_mode =
         Executor::CpuTuning::Frozen().function_replacements;
     const bool known_target = target_metadata.known_target;
@@ -9513,7 +9713,37 @@ static std::uint64_t ExecutorMappedHleBridgeCallbackCommon(
                   reinterpret_cast<void*>(audioout_regs_before.regs[7]),
                   reinterpret_cast<void*>(audioout_regs_before.regs[6]));
     }
-    const std::uint64_t result = fn(arg0, arg1, arg2, arg3, arg4, arg5, guest_rsp, 0);
+    std::uint64_t result{};
+#if defined(LSX4_APPLE_RUNTIME)
+    Core::AeroLib::AndroidX64HleAbiDescriptor descriptor{};
+    const bool registered = Core::AeroLib::ResolveAndroidX64HleAbiDescriptor(
+        native_function, &descriptor);
+    const auto sse = static_cast<u8>(Core::AeroLib::AndroidX64SysVClass::Sse);
+    const bool needs_scalar_bridge = registered && IsAppleCurrentScalarHleAbi(descriptor) &&
+        (descriptor.stack_argument_bytes != 0 || descriptor.sse_argument_count != 0 ||
+         descriptor.return_class[0] == sse);
+    if (needs_scalar_bridge) {
+        Core::AeroLib::AndroidX64HleRawCall call{};
+        call.native_function = native_function;
+        call.guest_rsp = guest_rsp;
+        call.gpr = {arg0, arg1, arg2, arg3, arg4, arg5};
+        const std::array<u64, 8> xmm_low{xmm0, xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7};
+        for (std::size_t index = 0; index < xmm_low.size(); ++index) {
+            call.xmm[index].low = xmm_low[index];
+        }
+        Core::AeroLib::AndroidX64HleRawResult typed_result{};
+        if (!Core::AeroLib::InvokeAndroidX64HleTypedTargetResolved(
+                descriptor, call, &typed_result)) {
+            throw AppleCurrentHleStackReadError{};
+        }
+        // The existing Current result-kind contract publishes this raw word
+        // to XMM0 for scalar FP results and to RAX for integer/void results.
+        result = descriptor.return_class[0] == sse ? typed_result.xmm0.low : typed_result.rax;
+    } else
+#endif
+    {
+        result = fn(arg0, arg1, arg2, arg3, arg4, arg5, guest_rsp, 0);
+    }
     AuditHleGuestPointerResult(target_metadata, native_function, result, guest_rsp);
     if (target_metadata.audio_out_target &&
         static_cast<std::int32_t>(result) < 0) {
@@ -9551,7 +9781,7 @@ static std::uint64_t ExecutorMappedHleBridgeCallbackCommon(
                   reinterpret_cast<void*>(audioout_regs_after.regs[7]),
                   reinterpret_cast<void*>(audioout_regs_after.regs[6]));
     }
-    if (target_metadata.blocking_sem_wait_target) {
+    if (target_metadata.blocking_sem_wait_target && bridge_config.verbose_guest_canary_ctx) {
         const std::uint64_t guest_return_after_wait = GuestReturnAddress(guest_rsp);
         Core::Module* module_after_wait = FindGuestModuleByAddress(guest_return_after_wait);
         const std::uint64_t wait_off_after =
@@ -9574,8 +9804,7 @@ static std::uint64_t ExecutorMappedHleBridgeCallbackCommon(
                                 target_metadata.light_oracle_hle_flight_target ? 1 : 0);
     RecordMappedEntryHleResult(name, symbol_name, native_function, result, arg0, arg1, arg2,
                                arg3, arg4, arg5, guest_rsp);
-    const std::uint64_t guest_return = GuestReturnAddress(guest_rsp);
-    RecordUnityPreloadPersistentReturnProbe(name, symbol_name, result, guest_return, arg0, arg1,
+    RecordUnityPreloadPersistentReturnProbe(name, symbol_name, result, arg0, arg1,
                                              arg2, arg3, arg4, arg5, guest_rsp);
     static const bool trace_hle_return_sites =
         ExecutorEnvFlag("EXECUTOR_TRACE_HLE_RETURN_SITE") ||
@@ -9583,6 +9812,7 @@ static std::uint64_t ExecutorMappedHleBridgeCallbackCommon(
         ExecutorEnvFlag("EXECUTOR_TRACE_LIVE_HLE");
     static std::atomic_int ret_log_budget{96};
     if (trace_hle_return_sites && ExecutorConsumeLogBudget(ret_log_budget)) {
+        const std::uint64_t guest_return = GuestReturnAddress(guest_rsp);
         const bool readable = IsCurrentMappedEntryReadableAddressLocked(guest_return);
         Core::Module* return_module = FindGuestModuleByAddress(guest_return);
         const char* return_class = ClassifyHleReturnSite(guest_return, result);
@@ -9622,6 +9852,7 @@ static std::uint64_t ExecutorMappedHleBridgeCallbackCommon(
         (result != 0 || arg0 < 0x10000 || arg0 == 0xf0)) {
         static std::atomic_int pthread_error_detail_budget{256};
         if (pthread_error_detail_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
+            const std::uint64_t guest_return = GuestReturnAddress(guest_rsp);
             std::string stack_bytes;
             std::string return_context;
             {
@@ -9664,6 +9895,12 @@ static std::uint64_t ExecutorHleBridgeCallbackCatching(
         return ExecutorMappedHleBridgeCallbackCommon(bridge_source, native_function, arg0, arg1,
                                                      arg2, arg3, arg4, arg5, guest_rsp, xmm0,
                                                      xmm1, xmm2, xmm3, xmm4, xmm5, xmm6, xmm7);
+#if defined(LSX4_APPLE_RUNTIME)
+    } catch (const AppleCurrentHleStackReadError&) {
+        // An unreadable guest stack must stop this call, never fabricate a
+        // successful zero result through the legacy exception fallback.
+        throw;
+#endif
     } catch (const std::exception& e) {
         const char* name = FindHleTargetName(native_function);
         NativeLog(ANDROID_LOG_ERROR,
@@ -9735,9 +9972,9 @@ void ExecutorFexHostLog(void*, const std::int32_t priority,
 }
 
 extern "C" int executor_live_mono_fex_hle_dispatch_enter(void* guest_thread)
-    __attribute__((weak));
+    LSX4_OPTIONAL_HOST_IMPORT;
 extern "C" int executor_live_mono_fex_hle_dispatch_leave(void* guest_thread)
-    __attribute__((weak));
+    LSX4_OPTIONAL_HOST_IMPORT;
 
 thread_local std::uint32_t g_fex_hle_dispatch_depth{};
 
@@ -9851,6 +10088,9 @@ extern "C" int32_t ExecutorFexDispatchHle(
 
     Libraries::Kernel::Pthread* const current_guest_thread =
         Libraries::Kernel::g_curthread;
+#if defined(LSX4_APPLE_FEX)
+    const ScopedAppleFexHleContextView guest_context_view(call->guest_rip, call->guest_rsp, call->gpr, &call->input_rax);
+#endif
     const ScopedFexHleDispatchDepth dispatch_depth(current_guest_thread);
     if (!dispatch_depth) {
         result->status = LSX4_FEX_STATUS_INVALID_STATE;
@@ -9931,9 +10171,9 @@ extern "C" int32_t ExecutorFexDispatchHle(
         return LSX4_FEX_STATUS_INVALID_ARGUMENT;
     }
 
-
-
-
+    // Bridge thunks know the captured machine state but intentionally leave
+    // optional typed metadata at zero.  For a host-derived variadic call, AL
+    // is the authoritative SysV count of vector argument registers.
     raw_call.call_flags = call->call_flags != 0 ? call->call_flags
                                                 : descriptor.call_flags;
     raw_call.sysv_sse_arg_count = descriptor_is_variadic
@@ -9983,9 +10223,9 @@ extern "C" int32_t ExecutorFexDispatchHle(
                 call_module != nullptr
                     ? GuestModuleOffset(*call_module, call->guest_rip)
                     : 0;
-
-
-
+            // UE's WaitUntilTasksComplete auto-detects its named thread with
+            // pthread_getspecific at this exact call site. Record the value
+            // and the two guest TLS fallbacks without changing either path.
             trace_exit8_taskgraph_tls_get = call_offset == 0x2c994;
             if (trace_exit8_taskgraph_tls_get) {
                 trace_exit8_taskgraph_tls_key = call->gpr[0];
@@ -10030,9 +10270,9 @@ extern "C" int32_t ExecutorFexDispatchHle(
                 }
             }
         }
-
-
-
+        // Temporary marker-gated probe for the PS4 graphics-submit lifecycle.
+        // It records only the five public submit/flip boundaries, avoiding the
+        // startup distortion of a full HLE flight trace.
         static const bool trace_fex_gnm_submit_probe =
             ExecutorEnvFlag("EXECUTOR_TRACE_FEX_THREAD_HLE_PROBE");
         const std::string_view hle_name = target_metadata->name;
@@ -10055,7 +10295,7 @@ extern "C" int32_t ExecutorFexDispatchHle(
                     "[EXECUTOR_FEX_GNM_SUBMIT_PROBE] phase=enter ordinal=%llu "
                     "tid=%lld thread=%s name=%s args=0x%llx,0x%llx,0x%llx,0x%llx,0x%llx,0x%llx",
                     static_cast<unsigned long long>(trace_gnm_submit_ordinal),
-                    static_cast<long long>(syscall(SYS_gettid)),
+                    static_cast<long long>(LSX4_CURRENT_HOST_TID()),
                     thread_name[0] ? thread_name : "<unnamed>",
                     target_metadata->name.c_str(),
                     static_cast<unsigned long long>(call->gpr[0]),
@@ -10146,7 +10386,7 @@ extern "C" int32_t ExecutorFexDispatchHle(
                             "name=%s symbol=%s rip=0x%llx ret=0x%llx "
                             "args=0x%llx,0x%llx,0x%llx,0x%llx,0x%llx,0x%llx\n",
                             static_cast<unsigned long long>(trace_exit8_async_io_ordinal),
-                            static_cast<long long>(syscall(SYS_gettid)),
+                            static_cast<long long>(LSX4_CURRENT_HOST_TID()),
                             current_guest_thread, current_guest_thread->name.c_str(),
                             target_metadata->name.c_str(),
                             target_metadata->symbol_name.c_str(),
@@ -10256,7 +10496,7 @@ extern "C" int32_t ExecutorFexDispatchHle(
                             "0x%llx,0x%llx,0x%llx,0x%llx,0x%llx,0x%llx,0x%llx,0x%llx "
                             "chain=%s stack=%s\n",
                             static_cast<unsigned long long>(ordinal),
-                            static_cast<long long>(syscall(SYS_gettid)),
+                            static_cast<long long>(LSX4_CURRENT_HOST_TID()),
                             target_metadata->name.c_str(),
                             target_metadata->symbol_name.c_str(),
                             static_cast<unsigned long long>(call->guest_rip),
@@ -10293,10 +10533,10 @@ extern "C" int32_t ExecutorFexDispatchHle(
                 }
             }
         }
-
-
-
-
+        // Marker-gated, read-only capture of the exact UE RHI graph event at
+        // wait entry.  Return-side captures cannot see the event that never
+        // completes, so keep a compact entry journal; its final record is the
+        // first broken publication/lifetime boundary.
         if (trace_exit8_taskgraph_boundary && current_guest_thread != nullptr &&
             reinterpret_cast<std::uint64_t>(current_guest_thread) ==
                 g_exit8_render_guest_thread.load(std::memory_order_acquire) &&
@@ -10368,7 +10608,7 @@ extern "C" int32_t ExecutorFexDispatchHle(
                         "ordinal=%llu tid=%lld rip=0x%llx rbp=0x%llx "
                         "cond=0x%llx mutex=0x%llx event=0x%llx qwords=%s\n",
                         static_cast<unsigned long long>(ordinal),
-                        static_cast<long long>(syscall(SYS_gettid)),
+                        static_cast<long long>(LSX4_CURRENT_HOST_TID()),
                         static_cast<unsigned long long>(event_context.rip),
                         static_cast<unsigned long long>(event_context.gpr[5]),
                         static_cast<unsigned long long>(call->gpr[0]),
@@ -10383,10 +10623,10 @@ extern "C" int32_t ExecutorFexDispatchHle(
         }
 #endif
         if (target_metadata->fex_context_replacing_fiber_target) {
-
-
-
-
+            // set_guest_context is a non-local HLE result and the adapter accepts
+            // it only from its first-level thunk callback. Public fiber wrappers
+            // call their Impl functions natively, so a nested dispatch here is a
+            // malformed bridge entry rather than a supported fiber transition.
             if (g_fex_hle_dispatch_depth != 1) {
                 result->status = LSX4_FEX_STATUS_INVALID_STATE;
                 NativeLog(ANDROID_LOG_ERROR,
@@ -10427,10 +10667,10 @@ extern "C" int32_t ExecutorFexDispatchHle(
         if (trace_fex_game_main_late && current_guest_thread != nullptr &&
             current_guest_thread->name == "Game:Main" &&
             target_metadata->name == "WKAXJ4XBPQ4") {
-
-
-
-
+            // Game:Main performs many short blocking waits inside libSceFios2
+            // during startup.  They can consume the bounded diagnostic budget
+            // before the UE render-fence wait is reached, so retain only waits
+            // whose immediate caller belongs to the title executable.
             std::uint64_t probe_caller_return = 0;
             {
                 std::lock_guard memory_lock(g_box64_boundary_probe_lock);
@@ -10451,12 +10691,12 @@ extern "C" int32_t ExecutorFexDispatchHle(
                 std::string stack_qwords;
                 {
                     std::lock_guard memory_lock(g_box64_boundary_probe_lock);
-
-
-
-
-
-
+                    // Keep the diagnostic window large enough to include the
+                    // caller-owned FTaskGraph wait frame.  The first 48
+                    // qwords end before that frame on UE4 builds with the
+                    // named-thread pump in between, which hides the actual
+                    // graph-event/task pointer and leaves only the queue
+                    // condvar symptom visible.
                     stack_qwords = GuestQwordsHexBestEffortLocked(call->guest_rsp, 128);
                     (void)GuestReadQwordBestEffortLocked(call->guest_rsp + 0x78,
                                                          caller_frame);
@@ -10504,7 +10744,7 @@ extern "C" int32_t ExecutorFexDispatchHle(
                         "tid=%lld threadPtr=%p rsp=0x%llx cond=0x%llx mutex=0x%llx "
                         "callerFrame=0x%llx callerReturn=0x%llx "
                         "callerOffset=0x%llx callerModule=%s chain=%s stack=%s\n",
-                        static_cast<long long>(syscall(SYS_gettid)),
+                        static_cast<long long>(LSX4_CURRENT_HOST_TID()),
                         current_guest_thread,
                         static_cast<unsigned long long>(call->guest_rsp),
                         static_cast<unsigned long long>(call->gpr[0]),
@@ -10542,11 +10782,11 @@ extern "C" int32_t ExecutorFexDispatchHle(
             }
         }
         if (target_metadata->fex_guest_thread_exit_target) {
-
-
-
-
-
+            // Do not execute the native no-return implementation while FEX's
+            // callback record is bound.  The result flag lands FEX on its exit
+            // sentinel; RunAndroidMappedGuestThread then unbinds first and
+            // performs the existing returning cleanup/finalization exactly
+            // once on the same native pthread.
             staged_guest_thread_exit = true;
             typed_result.rax = call->gpr[0];
             typed_result.return_class[0] = descriptor.return_class[0];
@@ -10629,7 +10869,7 @@ extern "C" int32_t ExecutorFexDispatchHle(
                              "args=0x%llx,0x%llx,0x%llx,0x%llx,0x%llx,0x%llx "
                              "result=%lld elapsedUs=%lld\n",
                              static_cast<unsigned long long>(trace_gnm_submit_ordinal),
-                             static_cast<long long>(syscall(SYS_gettid)),
+                             static_cast<long long>(LSX4_CURRENT_HOST_TID()),
                              target_metadata->name.c_str(),
                              static_cast<unsigned long long>(call->gpr[0]),
                              static_cast<unsigned long long>(call->gpr[1]),
@@ -10642,12 +10882,12 @@ extern "C" int32_t ExecutorFexDispatchHle(
                 std::fclose(probe_file);
             }
         }
-
-
-
-
-
-
+        // Exit 8's recurring GameThread wait goes through the relative timed
+        // FEvent path.  Its owning frame is deeper than the blocking-wait
+        // probe below: the old probe read +0x78/+0x80 and consequently treated
+        // an executable address as a graph-event pointer.  Keep this probe
+        // marker-gated and bounded so it observes the real owner without
+        // changing queue timing.
         if (trace_exit8_taskgraph_boundary && current_guest_thread != nullptr &&
             current_guest_thread->name == "Game:Main" &&
             target_metadata->name == "BmMjYxmew1w") {
@@ -10720,12 +10960,12 @@ extern "C" int32_t ExecutorFexDispatchHle(
                 }
             }
         }
-
-
-
-
-
-
+        // Exit 8's black-frame frontier is downstream of FFrameEndSync: the
+        // render thread can be waiting on one of the visibility graph events.
+        // Capture the owning visibility state and selected event without
+        // changing the wait, queue, or guest memory.  In the observed UE frame
+        // chain, FSceneRenderer's state is RBX in the caller of the graph-event
+        // wait; that caller value is saved by the intervening wait wrapper.
         if (trace_exit8_taskgraph_boundary && current_guest_thread != nullptr &&
             reinterpret_cast<std::uint64_t>(current_guest_thread) ==
                 g_exit8_render_guest_thread.load(std::memory_order_acquire) &&
@@ -10846,10 +11086,10 @@ extern "C" int32_t ExecutorFexDispatchHle(
                         }
                     }
                     for (std::size_t index = 0; index < frame_count; ++index) {
-
-
-
-
+                        // WaitUntilTasksComplete moves the incoming event ref
+                        // out of its caller and into a one-element inline or
+                        // heap-backed list.  Read that live owner rather than
+                        // the deliberately cleared caller local.
                         if (frames[index].return_offset == 0x8cf57c) {
                             std::uint64_t event_buffer = 0;
                             (void)GuestReadQwordBestEffortLocked(
@@ -10926,7 +11166,7 @@ extern "C" int32_t ExecutorFexDispatchHle(
                              "ret=0x%llx result=0x%llx args=0x%llx,0x%llx,0x%llx,0x%llx\n",
                              static_cast<unsigned long long>(trace_game_main_late_elapsed_ms),
                              static_cast<unsigned long long>(trace_game_main_late_ordinal),
-                             static_cast<long long>(syscall(SYS_gettid)),
+                             static_cast<long long>(LSX4_CURRENT_HOST_TID()),
                              current_guest_thread ? current_guest_thread->name.c_str()
                                                   : "<unknown>",
                              target_metadata->name.c_str(),
@@ -11016,7 +11256,7 @@ extern "C" int32_t ExecutorFexDispatchHle(
                         "callerOffset=0x%llx callerModule=%s chain=%s stack=%s\n",
                              blocking_wait ? "blocking" : "timed",
                              static_cast<long long>(wait_elapsed_ms),
-                             static_cast<long long>(syscall(SYS_gettid)),
+                             static_cast<long long>(LSX4_CURRENT_HOST_TID()),
                              current_guest_thread,
                         static_cast<unsigned long long>(call->guest_rsp),
                         static_cast<unsigned long long>(typed_result.rax),
@@ -11081,7 +11321,7 @@ extern "C" int32_t ExecutorFexDispatchHle(
                              "phase=return ordinal=%llu tid=%lld guest=%p thread=%s "
                              "name=%s symbol=%s result=0x%llx elapsedUs=%lld\n",
                              static_cast<unsigned long long>(trace_exit8_async_io_ordinal),
-                             static_cast<long long>(syscall(SYS_gettid)),
+                             static_cast<long long>(LSX4_CURRENT_HOST_TID()),
                              current_guest_thread,
                              current_guest_thread ? current_guest_thread->name.c_str()
                                                   : "<unknown>",
@@ -11106,7 +11346,7 @@ extern "C" int32_t ExecutorFexDispatchHle(
                     "phase=return ordinal=%llu tid=%lld name=%s result=0x%llx\n",
                     static_cast<unsigned long long>(
                         trace_exit8_render_hle_ordinal),
-                    static_cast<long long>(syscall(SYS_gettid)),
+                    static_cast<long long>(LSX4_CURRENT_HOST_TID()),
                     target_metadata->name.c_str(),
                     static_cast<unsigned long long>(typed_result.rax));
                 std::fclose(render_file);
@@ -11125,7 +11365,7 @@ extern "C" int32_t ExecutorFexDispatchHle(
                     "slot=%p slotSeq=%d specificCount=%d fsBase=0x%llx "
                     "fsThread=0x%llx fsContext=0x%llx fsDepth=0x%llx "
                     "scheduler=0x%llx namedArray=0x%llx namedIndex=%lld\n",
-                    static_cast<long long>(syscall(SYS_gettid)),
+                    static_cast<long long>(LSX4_CURRENT_HOST_TID()),
                     current_guest_thread,
                     current_guest_thread != nullptr
                         ? current_guest_thread->name.c_str()
@@ -11297,8 +11537,16 @@ int32_t ExecutorFexAcquireGuestMemoryLease(
         VideoCore::PageManager::FexDeferredWriteEpochEnabled();
     Core::MemoryManager::SnapshotAccessDiagnostic diagnostic{};
     constexpr std::uint32_t MaxDeferredLeaseAttempts = 64;
+#if defined(LSX4_APPLE_RUNTIME)
+    const char* apple_lease_env = std::getenv("LSX4_APPLE_REVALIDATED_GUEST_LEASE");
+    const bool revalidated_lease = apple_lease_env &&
+        std::strcmp(apple_lease_env, "1") == 0 &&
+        !VideoCore::PageManager::FexDeferredWriteEpochEnabled();
+#else
+    constexpr bool revalidated_lease = false;
+#endif
     const std::uint32_t managed_attempts =
-        strict_non_reentrant ? MaxDeferredLeaseAttempts : 1;
+        strict_non_reentrant || revalidated_lease ? MaxDeferredLeaseAttempts : 1;
     for (std::uint32_t attempt = 0; attempt < managed_attempts; ++attempt) {
         try {
             auto lease = std::make_unique<ExecutorFexGuestMemoryLease>(
@@ -11344,6 +11592,42 @@ int32_t ExecutorFexAcquireGuestMemoryLease(
                         VideoCore::PageManager::DebugFexGuestMemoryLeaseState(
                             guest_address, size, read && write)));
                 return LSX4_FEX_STATUS_BACKEND_FAILURE;
+            } else if (revalidated_lease && memory->SnapshotGpuTrackingActive(*lease->guard)) {
+                const auto admission = Lsx4::Memory::PrepareAndRevalidate(
+                    lease->guard,
+                    [&] { return memory->DebugVmaGeneration(); },
+                    [&] {
+                        if (read) VideoCore::PageManager::PrepareBulkGuestRead(guest_address, size);
+                        if (write) VideoCore::PageManager::PrepareBulkGuestWrite(guest_address, size);
+                    },
+                    [&] { return memory->AcquireSnapshotReadGuard(); },
+                    [&](const auto& guard) {
+                        return memory->ValidateSnapshotAccess(guard, guest_address, size, read, write, &diagnostic);
+                    },
+                    [&] {
+                        if (write) return VideoCore::PageManager::TryBeginFastBulkGuestWrite(guest_address, size);
+                        return VideoCore::PageManager::IsFexGuestMemoryReadReady(guest_address, size);
+                    });
+                if (admission != Lsx4::Memory::LeaseAdmission::Ready) {
+                    lease.reset();
+                    if (admission == Lsx4::Memory::LeaseAdmission::Rejected) break;
+                    if (attempt + 1 != managed_attempts) {
+                        std::this_thread::yield();
+                        continue;
+                    }
+                    std::fprintf(stderr, "[APPLE_REVALIDATED_GUEST_LEASE] exhausted address=0x%llx bytes=%llu flags=%u\n",
+                        (unsigned long long)guest_address, (unsigned long long)size, access_flags);
+                    return LSX4_FEX_STATUS_BACKEND_FAILURE;
+                }
+                if (write) {
+                    VideoCore::BeginBulkGuestWrite(guest_address, size);
+                    lease->bulk_write_active = true;
+                }
+                static std::atomic<unsigned> proof_count{0};
+                const auto proof = proof_count.fetch_add(1, std::memory_order_relaxed);
+                if (proof < 8 || (proof & (proof - 1)) == 0)
+                    std::fprintf(stderr, "[APPLE_REVALIDATED_GUEST_LEASE] ready count=%u address=0x%llx bytes=%llu flags=%u attempt=%u\n",
+                        proof, (unsigned long long)guest_address, (unsigned long long)size, access_flags, attempt);
             } else {
                 if (read) {
                     VideoCore::PageManager::PrepareBulkGuestRead(guest_address,
@@ -11391,13 +11675,13 @@ int32_t ExecutorFexAcquireGuestMemoryLease(
         }
     }
 
-
-
-
-
-
-
-
+    // Mono and other managed runtimes emit executable code in anonymous host
+    // mappings.  Those mappings deliberately live outside MemoryManager's PS4
+    // address space, but they are first-class FEX guest ranges once their V5
+    // publication commits.  Accept only a fully covered, live generation and
+    // retain the publication lock for the duration of the helper operation.
+    // This path has no GPU tracking and therefore must not enter PageManager
+    // bulk-write epochs.
     {
         std::unique_lock dynamic_lock(g_fex_executable_range_mutation_mutex);
         const auto dynamic_range = std::ranges::find_if(
@@ -11417,13 +11701,13 @@ int32_t ExecutorFexAcquireGuestMemoryLease(
         }
     }
 
-
-
-
-
-
-
-
+    // Nested callbacks can retain stack-resident values from a completed HLE
+    // boundary. The registered pool therefore remains mutable sideband for
+    // the process lifetime. Retain the registry lock for the complete
+    // NO_HOST_REENTRY operation. Unlike PS4 VMAs, this host-owned sideband has
+    // no PageManager epoch to enable, so its ownership must not depend on the
+    // optional deferred GPU-write protocol. Complete pool containment remains
+    // fail-closed and grants neither PS4-VMA nor GC-root authority.
     if (no_host_reentry) {
         std::unique_lock mutable_lock(g_box64_guest_stack_lock);
         if (IsExternalGuestMutableRangeLocked(guest_address, size)) {
@@ -11441,12 +11725,12 @@ int32_t ExecutorFexAcquireGuestMemoryLease(
         return LSX4_FEX_STATUS_OK;
     }
 
-
-
-
-
-
-
+    // Entry parameters, argv storage, HLE sideband slabs, and other explicit
+    // host-owned guest-readable ranges are append-only for the runtime
+    // lifetime. A deferred read helper may lease such a range only when its
+    // complete widened container is registered. Never admit writes here: a
+    // mutable external range must use the separately synchronized external
+    // stack or dynamic-executable contracts below.
     if (!write) {
         std::unique_lock readable_lock(g_box64_guest_stack_lock);
         const auto readable_range = std::ranges::find_if(
@@ -11570,6 +11854,9 @@ int32_t ExecutorFexTryDispatchLeafHle(
         return 0;
     }
 
+#if defined(LSX4_APPLE_FEX)
+    const ScopedAppleFexHleContextView guest_context_view(guest_rip, guest_rsp, gpr);
+#endif
     const ScopedFexHleDispatchDepth dispatch_depth(current_guest_thread);
     if (!dispatch_depth) {
         return 0;
@@ -11632,6 +11919,9 @@ int32_t ExecutorFexTryDispatchTypedTimeHle(
         return 0;
     }
 
+#if defined(LSX4_APPLE_FEX)
+    const ScopedAppleFexHleContextView guest_context_view(guest_rip, guest_rsp, gpr);
+#endif
     const ScopedFexHleDispatchDepth dispatch_depth(current_guest_thread);
     if (!dispatch_depth) {
         return 0;
@@ -11705,6 +11995,9 @@ int32_t ExecutorFexTryDispatchScalarFpHle(
         return 0;
     }
 
+#if defined(LSX4_APPLE_FEX)
+    const ScopedAppleFexHleContextView guest_context_view(guest_rip, guest_rsp, gpr);
+#endif
     const ScopedFexHleDispatchDepth dispatch_depth(current_guest_thread);
     if (!dispatch_depth) {
         return 0;
@@ -11807,6 +12100,9 @@ extern "C" std::uint64_t ExecutorJitResolvedLeafHleCallback(
     const std::uint64_t arg1, const std::uint64_t arg2, const std::uint64_t arg3,
     const std::uint64_t arg4, const std::uint64_t arg5, const std::uint64_t guest_rsp) {
     RecordHleCoverageCall();
+#if defined(LSX4_APPLE_RUNTIME)
+    const ScopedCurrentHleSignalBoundary current_signal_boundary;
+#endif
     static const bool trace_hot_edges =
         ExecutorEnvFlag("EXECUTOR_TRACE_JIT_HOT_HLE_EDGE") ||
         ExecutorEnvFlag("EXECUTOR_TRACE_LIVE_HLE");
@@ -11899,6 +12195,14 @@ ExecutorJitTryLeafHleThunkCallback(
 
 extern "C" int executor_jit_hle_fp_result_kind(
     const std::uint64_t native_function) {
+#if defined(LSX4_APPLE_RUNTIME)
+    Core::AeroLib::AndroidX64HleAbiDescriptor descriptor{};
+    if (Core::AeroLib::ResolveAndroidX64HleAbiDescriptor(native_function, &descriptor) &&
+        IsAppleCurrentScalarHleAbi(descriptor) &&
+        descriptor.return_class[0] == static_cast<u8>(Core::AeroLib::AndroidX64SysVClass::Sse)) {
+        return descriptor.return_size == 4 ? 1 : 2;
+    }
+#endif
     switch (GetExecutorHleTargetMetadata(native_function).fp_abi) {
     case ExecutorHleFpAbi::UnaryF32:
     case ExecutorHleFpAbi::BinaryF32:
@@ -12217,10 +12521,10 @@ void RegisterBox64HleTrampolineSlabWithFex() {
     }
     const std::uint64_t base = reinterpret_cast<std::uint64_t>(g_box64_hle_trampoline_slab);
     constexpr std::uint32_t kPfReadExec = 0x5u;
-
-
-
-
+    // Adapter-v3 receives the mixed slab plus its sparse leased-stub manifest
+    // atomically in the initial executable-range snapshot.  Registering the
+    // whole slab here would overwrite that exact policy and suppress interrupt
+    // polls in ordinary probes and guest-exit stubs.
     if (RuntimeGuestFexActive()) {
         return;
     }
@@ -12430,7 +12734,7 @@ std::uint64_t AllocateBox64HleTrampoline(const std::uint64_t native_function,
     if (!g_box64_hle_trampoline_slab) {
         g_box64_hle_trampoline_slab =
             mmap(nullptr, ExecutorBox64HleTrampolineSlabSize,
-                 PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                 HostProtectionForGuestCode(PROT_READ | PROT_WRITE | PROT_EXEC), MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (g_box64_hle_trampoline_slab == MAP_FAILED) {
             g_box64_hle_trampoline_slab = nullptr;
             return 0;
@@ -12481,9 +12785,9 @@ std::uint64_t AllocateBox64HleTrampoline(const std::uint64_t native_function,
         code[cursor++] = 0x05;
         code[cursor++] = 0xcc;
     } else {
-
-
-
+        // Preserve the incoming RAX/AL before RAX becomes scratch. SysV uses
+        // AL as the variadic vector-register upper bound and BridgeThunk
+        // consumes frame word zero as input_rax.
         code[cursor++] = 0x49;
         code[cursor++] = 0x89;
         code[cursor++] = 0xc3;
@@ -12556,8 +12860,8 @@ std::uint64_t AllocateBox64HleTrampoline(const std::uint64_t native_function,
             std::memcpy(code + cursor, &stack_slot, sizeof(stack_slot));
             cursor += sizeof(stack_slot);
         }
-
-
+        // Leave one return-address slot inside the reserved scratch interval.
+        // This also keeps RSP 16-byte aligned immediately before helper CALL.
         code[cursor++] = 0x48;
         code[cursor++] = 0x8d;
         code[cursor++] = 0x44;
@@ -12733,12 +13037,12 @@ std::uint64_t AllocateBox64HleTrampoline(const std::uint64_t native_function,
             cursor += sizeof(rel);
         }
         const std::size_t pool_exhausted_path = cursor;
-
-
-
-
-
-
+        // Deliberate bounded fail-closed landing.  The FEX signal owner
+        // classifies guest UD2 as synchronous SIGILL and returns a controlled
+        // mapped-entry error when the guest has no handler; the native JIT
+        // likewise treats UD2 as a synchronous dispatcher boundary.  Never
+        // redirect this pool-routed stack to the low-address fallback: its RSP
+        // failed that safety classifier.
         code[cursor++] = 0x0f;
         code[cursor++] = 0x0b;
         for (const std::size_t exhausted_rel_pos : {
@@ -13256,7 +13560,7 @@ std::uint64_t AllocateBox64HleTrampoline(const std::uint64_t native_function,
 
 bool PrewarmFexHleManifests(std::string& error) {
     constexpr std::size_t ExpectedCurlDlsymTargets = 11;
-    constexpr std::size_t ExpectedPigletDlsymTargets = 1;
+    const std::size_t ExpectedPigletDlsymTargets = Libraries::Piglet::CompiledPigletDlsymHleTargetCount();
     std::size_t executor_override_count = 0;
     std::size_t curl_dlsym_count = 0;
     std::size_t piglet_dlsym_count = 0;
@@ -13343,9 +13647,9 @@ std::uint64_t ResolveFexHleImportThunk(
         return AllocateBox64HleTrampoline(native_function, name);
     }
 
-
-
-
+    // The typed Funnel catalog is materialized before activation and is part
+    // of the sealed exact-HLE manifest. Dynamic PRX imports may reuse that
+    // canonical x64 stub, but may never admit new executable code after seal.
     const std::uint64_t canonical =
         Core::AeroLib::GetAndroidX64HleStubForNative(
             name.c_str(), native_function);
@@ -13373,7 +13677,7 @@ static const std::uint8_t kImtThunkTemplate38[38] = {
     0xcc};
 static constexpr std::size_t kImtDynSlabSize = 4 * 1024 * 1024;
 static constexpr std::uint64_t kImtDynSlabCookieDomain =
-    UINT64_C(0x494d54534c414258);
+    UINT64_C(0x494d54534c414258); // "IMTSLABX"
 static constexpr std::uint32_t kImtDynSlabProtection =
     PROT_READ | PROT_WRITE | PROT_EXEC;
 static constexpr std::uint32_t kImtDynSlabRangeFlags =
@@ -13458,9 +13762,9 @@ static bool ExecutorPublishImtDynamicSlabForActiveFex() {
     if (!RuntimeGuestFexActive()) {
         return true;
     }
-
-
-
+    // Before CommitActivation the refreshed mapped-entry snapshot owns the
+    // initial publication. A slab created by a late PRX load must instead be
+    // added to the live V5 registry before a patched guest target exposes it.
     if (Executor::Fex::ActiveApi() == nullptr) {
         NativeLog(ANDROID_LOG_INFO,
                   "[EXECUTOR_FEX_IMT_SLAB] phase=publish result=deferred_initial_snapshot "
@@ -13577,7 +13881,7 @@ extern "C" std::uint64_t executor_aot_got_install(std::uint64_t amodule) {
                                      256u * 1024u, 64u * 1024u, 4096u};
         for (std::size_t sp : spans) {
             if (mprotect(reinterpret_cast<void*>(page), sp,
-                         PROT_READ | PROT_WRITE | PROT_EXEC) == 0) {
+                         HostProtectionForGuestCode(PROT_READ | PROT_WRITE | PROT_EXEC)) == 0) {
                 break;
             }
         }
@@ -13592,7 +13896,7 @@ static bool ExecutorMonoSetupImtPool() {
     if (g_imt_pool_ready.load(std::memory_order_acquire)) {
         return true;
     }
-    g_imt_dyn_slab = mmap(nullptr, kImtDynSlabSize, kImtDynSlabProtection,
+    g_imt_dyn_slab = mmap(nullptr, kImtDynSlabSize, HostProtectionForGuestCode(kImtDynSlabProtection),
                           MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (g_imt_dyn_slab == MAP_FAILED) {
         g_imt_dyn_slab = nullptr;
@@ -14062,14 +14366,14 @@ static int ExecutorInstallManagedSpawnProbe(void* seg_host, const std::size_t se
     const auto patch_page = patch_address & ~patch_page_mask;
     if (mprotect(reinterpret_cast<void*>(patch_page),
                  static_cast<std::size_t>(patch_page_size),
-                 PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+                 HostProtectionForGuestCode(PROT_READ | PROT_WRITE | PROT_EXEC)) != 0) {
         return -8;
     }
     std::memcpy(bytes + kCompileEntryOff, patch.data(), patch.size());
     __builtin___clear_cache(reinterpret_cast<char*>(bytes + kCompileEntryOff),
                             reinterpret_cast<char*>(bytes + kCompileEntryOff + patch.size()));
     (void)mprotect(reinterpret_cast<void*>(patch_page),
-                   static_cast<std::size_t>(patch_page_size), PROT_READ | PROT_EXEC);
+                   static_cast<std::size_t>(patch_page_size), HostProtectionForGuestCode(PROT_READ | PROT_EXEC));
     NativeLog(ANDROID_LOG_INFO,
               "[EXECUTOR_MANAGED_COACH_PROBE_INSTALL] result=patched route=managed base=0x%llx "
               "compilerEntry=0x%llx trampoline=0x%llx tokens=%zu",
@@ -14101,7 +14405,7 @@ static void ExecutorStartManagedSpawnProbePoller() {
                 unsigned char mapped = 0;
                 void* page = reinterpret_cast<void*>(
                     kMonoBase2 & ~static_cast<std::uint64_t>(page_size - 1));
-                if (mincore(page, static_cast<std::size_t>(page_size), &mapped) == 0) {
+                if (LSX4_HOST_MINCORE(page, static_cast<std::size_t>(page_size), &mapped) == 0) {
                     const auto first = *reinterpret_cast<volatile const std::uint8_t*>(
                         kMonoBase2 + kCompileEntryOff);
                     if (first == 0x55 || first == 0x49) {
@@ -14331,7 +14635,7 @@ extern "C" int executor_lsx4_probe_mono_aot_get_method(const std::uint64_t addre
     const auto page_mask = static_cast<std::uintptr_t>(page_size - 1);
     const auto page = static_cast<std::uintptr_t>(address) & ~page_mask;
     if (mprotect(reinterpret_cast<void*>(page), static_cast<std::size_t>(page_size),
-                 PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+                 HostProtectionForGuestCode(PROT_READ | PROT_WRITE | PROT_EXEC)) != 0) {
         return -7;
     }
     const std::uint64_t trampoline = reinterpret_cast<std::uint64_t>(code);
@@ -14346,7 +14650,7 @@ extern "C" int executor_lsx4_probe_mono_aot_get_method(const std::uint64_t addre
     __builtin___clear_cache(reinterpret_cast<char*>(entry),
                             reinterpret_cast<char*>(entry + patch.size()));
     (void)mprotect(reinterpret_cast<void*>(page), static_cast<std::size_t>(page_size),
-                   PROT_READ | PROT_EXEC);
+                   HostProtectionForGuestCode(PROT_READ | PROT_EXEC));
     installed_at.store(address, std::memory_order_release);
     NativeLog(ANDROID_LOG_INFO,
               "[EXECUTOR_MANAGED_AOT_PROBE_INSTALL] result=patched address=0x%llx "
@@ -15667,7 +15971,7 @@ extern "C" int executor_lsx4_patch_stack_chk_calls(void* module_base, std::size_
                 (patch_addr + len + 0xfff) & ~static_cast<std::uintptr_t>(0xfff);
             const auto page_span = page_end - page;
             if (::mprotect(reinterpret_cast<void*>(page), page_span,
-                           PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+                           HostProtectionForGuestCode(PROT_READ | PROT_WRITE | PROT_EXEC)) != 0) {
                 NativeLog(ANDROID_LOG_ERROR,
                           "[EXECUTOR_STACK_CANARY_PATCH] imported mprotect failed module=%s "
                           "off=0x%zx len=%zu span=0x%zx errno=%d",
@@ -15677,7 +15981,7 @@ extern "C" int executor_lsx4_patch_stack_chk_calls(void* module_base, std::size_
             std::memset(bytes + j, 0x90, len);
             __builtin___clear_cache(reinterpret_cast<char*>(bytes + j),
                                     reinterpret_cast<char*>(bytes + j + len));
-            (void)::mprotect(reinterpret_cast<void*>(page), page_span, PROT_READ | PROT_EXEC);
+            (void)::mprotect(reinterpret_cast<void*>(page), page_span, HostProtectionForGuestCode(PROT_READ | PROT_EXEC));
             ++patched;
             break;
         }
@@ -15889,7 +16193,7 @@ struct CurThreadCap {
 CurThreadCap g_cur_thread_cap{};
 std::uint8_t* g_mono_base_for_cap = nullptr;
 bool g_per_thread_tls = false;
-extern "C" std::size_t executor_pthread_mono_by_index_offset() __attribute__((weak));
+extern "C" std::size_t executor_pthread_mono_by_index_offset() LSX4_OPTIONAL_HOST_IMPORT;
 extern "C" const void* executor_get_captured_current_thread(unsigned real_key,
                                                             const std::uint64_t* per_thread_by_index) {
     std::uint8_t* base = g_mono_base_for_cap;
@@ -16107,14 +16411,14 @@ static bool ExecutorInstallCurrentThreadSetForce(std::uint8_t* bytes, std::size_
                 for (int i = 0; i < 1200; ++i) {
                     unsigned char vec = 0;
                     void* page = reinterpret_cast<void*>(kMonoBase2 & ~static_cast<std::uint64_t>(ps - 1));
-                    if (mincore(page, static_cast<std::size_t>(ps), &vec) == 0 &&
+                    if (LSX4_HOST_MINCORE(page, static_cast<std::size_t>(ps), &vec) == 0 &&
                         b2[0x10eb20] == 0x55) {
                         ForceSetPersist("[forceset] base2 0x%llx mapped - installing capture trampoline",
                                         (unsigned long long)kMonoBase2);
                         ExecutorInstallCurrentThreadSetForce(b2, 0x1f0dd4);
                         break;
                     }
-                    if (mincore(page, static_cast<std::size_t>(ps), &vec) == 0 &&
+                    if (LSX4_HOST_MINCORE(page, static_cast<std::size_t>(ps), &vec) == 0 &&
                         b2[0x10eb20] == 0x49) {
                         break;
                     }
@@ -17695,13 +17999,13 @@ extern "C" int executor_lsx4_install_imt_dynamic_fix(void* seg_host, std::size_t
         }
         {
             constexpr std::size_t kLicOff = 0x37350;
-
-
-
-
-
-
-
+            // Substituting a zero-returning stub for an unresolved internal call
+            // turns a missing binding into a wrong answer: the caller gets null and
+            // carries on. Unity's LoadLevelAsync did exactly that - a null target,
+            // an AsyncOperation reported complete, no scene, no Awake, and a
+            // coroutine waiting forever on a load that never happened. A defence
+            // that intercepts legitimate guest behaviour must be opt-in, so the
+            // default is now off and the marker turns it ON for A/B work.
             bool isf_enabled = false;
             if (std::FILE* df = std::fopen(
                     "/data/data/app.lsx4.android/files/run-enable-icall-slot-fill", "r")) {
@@ -18556,7 +18860,7 @@ extern "C" void executor_lsx4_android_publish_guest_gc_register_roots(
         return;
     }
 #ifdef __ANDROID__
-    const auto tid = static_cast<std::uint32_t>(::syscall(SYS_gettid));
+    const auto tid = static_cast<std::uint32_t>(::LSX4_CURRENT_HOST_TID());
 #else
     const auto tid = static_cast<std::uint32_t>(
         std::hash<std::thread::id>{}(std::this_thread::get_id()));
@@ -18984,7 +19288,7 @@ extern "C" int executor_lsx4_install_mono_value_copy_probe(void* target_addr) {
     const std::uint64_t pg = 0x1000;
     const std::uint64_t pstart = reinterpret_cast<std::uint64_t>(t) & ~(pg - 1);
     const std::uint64_t pend = (reinterpret_cast<std::uint64_t>(t) + 16 + pg - 1) & ~(pg - 1);
-    ::mprotect(reinterpret_cast<void*>(pstart), pend - pstart, PROT_READ | PROT_WRITE | PROT_EXEC);
+    ::mprotect(reinterpret_cast<void*>(pstart), pend - pstart, HostProtectionForGuestCode(PROT_READ | PROT_WRITE | PROT_EXEC));
     std::uint8_t tp[13];
     std::size_t j = 0;
     const std::uint64_t prg = reinterpret_cast<std::uint64_t>(pr);
@@ -18992,7 +19296,7 @@ extern "C" int executor_lsx4_install_mono_value_copy_probe(void* target_addr) {
     tp[j++] = 0x41; tp[j++] = 0xff; tp[j++] = 0xe3;
     std::memcpy(t, tp, sizeof(tp));
     __builtin___clear_cache(reinterpret_cast<char*>(t), reinterpret_cast<char*>(t + 16));
-    ::mprotect(reinterpret_cast<void*>(pstart), pend - pstart, PROT_READ | PROT_EXEC);
+    ::mprotect(reinterpret_cast<void*>(pstart), pend - pstart, HostProtectionForGuestCode(PROT_READ | PROT_EXEC));
     if (std::FILE* lf = std::fopen(
             "/data/data/app.lsx4.android/files/executor-mono-exports.log", "a")) {
         std::fprintf(lf, "MVC_PROBE target=%p tail=0x%llx buf=0x%llx pr=%p prlen=%zu\n", target_addr,
@@ -19019,7 +19323,7 @@ static int AbortNoRetEnabled() {
 static std::uint64_t AbortNoopStub() {
     static std::uint64_t s = 0;
     if (s == 0) {
-        void* p = mmap(nullptr, 64, PROT_READ | PROT_WRITE | PROT_EXEC,
+        void* p = mmap(nullptr, 64, HostProtectionForGuestCode(PROT_READ | PROT_WRITE | PROT_EXEC),
                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (p != MAP_FAILED) {
             auto* b = static_cast<std::uint8_t*>(p);
@@ -19642,7 +19946,7 @@ bool PatchGuestCode(const std::uint64_t address, const std::span<const std::uint
     const auto page_end = (address + patch.size() + page_mask) & ~page_mask;
     const auto span_size = static_cast<std::size_t>(page_end - page_begin);
     auto* page = reinterpret_cast<void*>(page_begin);
-    if (mprotect(page, span_size, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+    if (mprotect(page, span_size, HostProtectionForGuestCode(PROT_READ | PROT_WRITE | PROT_EXEC)) != 0) {
         NativeLog(ANDROID_LOG_INFO, "[EXECUTOR_GUEST_PATCH] %s mprotect rwx failed errno=%d",
                   label ? label : "<unnamed>", errno);
         return false;
@@ -19650,7 +19954,7 @@ bool PatchGuestCode(const std::uint64_t address, const std::span<const std::uint
     std::memcpy(reinterpret_cast<void*>(address), patch.data(), patch.size());
     __builtin___clear_cache(reinterpret_cast<char*>(address),
                             reinterpret_cast<char*>(address + patch.size()));
-    if (mprotect(page, span_size, PROT_READ | PROT_EXEC) != 0) {
+    if (mprotect(page, span_size, HostProtectionForGuestCode(PROT_READ | PROT_EXEC)) != 0) {
         NativeLog(ANDROID_LOG_INFO, "[EXECUTOR_GUEST_PATCH] %s mprotect rx failed errno=%d",
                   label ? label : "<unnamed>", errno);
     }
@@ -19663,7 +19967,17 @@ std::string GuestBytesHex(const std::uint64_t address, const std::size_t size) {
     if (!address || size == 0) {
         return "";
     }
+#if defined(LSX4_APPLE_RUNTIME)
+    // Debug descriptions must not fault or publish/modify watched guest pages.
+    // Mach read-overwrite fails closed for unmapped and protected ranges.
+    std::vector<std::uint8_t> snapshot(size);
+    if (!Lsx4::Translation::ReadProcessGuestMemory(address, snapshot.data(), size)) {
+        return "<unreadable>";
+    }
+    const auto* data = snapshot.data();
+#else
     const auto* data = reinterpret_cast<const std::uint8_t*>(address);
+#endif
     std::ostringstream out;
     for (std::size_t i = 0; i < size; ++i) {
         if (i != 0) {
@@ -20038,9 +20352,9 @@ bool IsGuestExecutableAddress(const std::uint64_t address,
     }
 
 #ifdef __ANDROID__
-
-
-
+    // Dynamic executable ranges are a mapped-backend contract.  Restrict the
+    // reverse bridge to Current/FEX so legacy native/Box64 paths never claim
+    // anonymous host callbacks they cannot dispatch.
     if ((RuntimeGuestJitActive() || RuntimeGuestFexActive()) &&
         ExecutorImtDynamicSlabContainsExecutableAddress(address)) {
         return true;
@@ -20049,6 +20363,19 @@ bool IsGuestExecutableAddress(const std::uint64_t address,
         executor_lsx4_android_is_live_dynamic_guest_executable_address != nullptr &&
         executor_lsx4_android_is_live_dynamic_guest_executable_address(address) == 1) {
         return true;
+    }
+#elif defined(LSX4_APPLE_RUNTIME)
+    // Apple owns anonymous guest mappings in MemoryManager, unlike Android's
+    // host-mmap registry. Consult its locked live mapping metadata so Mono/JIT
+    // callbacks take the reverse bridge; native, RW-only and retired addresses
+    // must retain the host/unavailable route.
+    if (RuntimeGuestJitActive() || RuntimeGuestFexActive()) {
+        Libraries::Kernel::OrbisVirtualQueryInfo info{};
+        if (Core::Memory::Instance()->VirtualQuery(address, 0, &info) == 0 &&
+            info.is_committed && address >= info.start && address < info.end &&
+            (info.protection & static_cast<s32>(Core::MemoryProt::CpuExec)) != 0) {
+            return true;
+        }
     }
 #endif
     return false;
@@ -20245,7 +20572,7 @@ std::uint64_t AllocateUnityFrameProbeTrampoline(const std::size_t size) {
     if (!g_box64_hle_trampoline_slab) {
         g_box64_hle_trampoline_slab =
             mmap(nullptr, ExecutorBox64HleTrampolineSlabSize,
-                 PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                 HostProtectionForGuestCode(PROT_READ | PROT_WRITE | PROT_EXEC), MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (g_box64_hle_trampoline_slab == MAP_FAILED) {
             g_box64_hle_trampoline_slab = nullptr;
             return 0;
@@ -23572,7 +23899,7 @@ std::string BuildRelocateStatus(const std::filesystem::path& path, Core::Linker&
 int RegisterBox64ModuleSegments(void* module_ptr);
 
 int LoadAndroidAppMediaModulesForLive(Core::Linker& linker, const std::filesystem::path& launch_path) {
-#ifndef __ANDROID__
+#if !defined(__ANDROID__) && !defined(LSX4_APPLE_FEX)
     (void)linker;
     (void)launch_path;
     return 0;
@@ -23599,9 +23926,9 @@ int LoadAndroidAppMediaModulesForLive(Core::Linker& linker, const std::filesyste
     }
     std::sort(candidates.begin(), candidates.end());
 
-
-
-
+    // Arm before any media initializer can create a Mono worker or install its
+    // SIGUSR1 action.  This preserves the target-thread safe-point contract for
+    // Inside while non-Mono titles never enter its global pending-signal lock.
     const auto mono_candidate = std::find_if(
         candidates.begin(), candidates.end(),
         [](const auto& path) { return IsMonoPs4ModulePath(path); });
@@ -23894,10 +24221,10 @@ int RegisterBox64ModuleSegments(void* module_ptr) {
         return LSX4_FEX_STATUS_OK;
     }
 
-
-
-
-
+    // The in-process Current JIT discovers executable code directly from the
+    // emulator's mapped modules.  This bridge exists for external translators;
+    // its historical failure was deliberately ignored by the kernel loader.
+    // Make that no-op explicit now that every loader path checks the result.
     if (RuntimeGuestJitActive()) {
         NativeLog(ANDROID_LOG_INFO,
                   "[EXECUTOR_JIT_REGISTER_MODULE] result=not_required path=%s",
@@ -23951,12 +24278,12 @@ int RegisterBox64ModuleSegments(void* module_ptr) {
                       module->file.string().c_str());
             return LSX4_FEX_STATUS_INVALID_ARGUMENT;
         }
-
-
-
-
-
-
+        // A sysmodule may be loaded concurrently by more than one guest
+        // worker.  The adapter rejects a bulk mutation when another publisher
+        // advances the generation between our snapshot and commit.  Serialize
+        // in-process publishers and still refresh/retry the explicit stale
+        // generation status so an independent backend mutation cannot turn a
+        // valid PRX load into a spurious failure.
         std::scoped_lock publication_lock(g_fex_executable_range_mutation_mutex);
         constexpr std::uint32_t MaxGenerationAttempts = 4;
         int status = LSX4_FEX_STATUS_INVALID_STATE;
@@ -24068,7 +24395,7 @@ int RegisterBox64ModuleSegments(void* module_ptr) {
     if (g_box64_note_named_module) {
         std::uint64_t module_base = 0;
         std::uint64_t module_end = 0;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_FEX)
         const std::uint64_t x64_stub_slab_base = Core::AeroLib::GetAndroidX64ZeroStubSlabBase();
         const std::uint64_t x64_stub_slab_size = Core::AeroLib::GetAndroidX64ZeroStubSlabSize();
 #else
@@ -24101,7 +24428,7 @@ int RegisterBox64ModuleSegments(void* module_ptr) {
     return rc;
 }
 
-bool ProcessPendingLoadExecLocked(std::unique_lock<RuntimeStatusMutex>& lock,
+bool ProcessPendingLoadExecLocked(std::unique_lock<std::mutex>& lock,
                                   std::string previous_mapped_entry_info) {
     LoadExecRequestSnapshot request = SnapshotLoadExecRequest();
     if (!request.requested) {
@@ -25349,9 +25676,9 @@ void ConfigureJitPersistentCacheForLaunch(
     const auto cpu_profile = Executor::CpuTuning::Get();
     const bool cache_enabled =
         cpu_profile.persistent_cache != Executor::CpuTuning::PersistentCacheMode::Off;
-
-
-
+    // The Vulkan pipeline cache is owned by the renderer, not by the selected
+    // guest CPU backend.  Keep it active for FEX launches as well; only the
+    // translated-code artifact store below is specific to the independent JIT.
     Config::setPipelineCacheEnabled(pipeline_cache_enabled);
     Config::setPipelineCacheArchived(false);
     if (!jit_launch) {
@@ -25387,8 +25714,8 @@ void ConfigureJitPersistentCacheForLaunch(
         const auto cache_root = std::filesystem::path(g_root) / "cache" / "jit";
         const auto rebuild_target = cache_root / effective_cache_title;
         std::error_code remove_error;
-
-
+        // cache_title is normalized to a single title-id/hash component.  Keep
+        // the destructive operation constrained to that exact child.
         if (rebuild_target.parent_path().lexically_normal() ==
             cache_root.lexically_normal()) {
             std::filesystem::remove_all(rebuild_target, remove_error);
@@ -25584,6 +25911,31 @@ void* EnsureBox64InitialStack() {
     return g_box64_initial_stack;
 }
 
+#if defined(LSX4_APPLE_RUNTIME)
+extern "C" bool executor_lsx4_apple_initial_stack_fixture() {
+    const auto base = reinterpret_cast<std::uint64_t>(EnsureBox64InitialStack());
+    if (base == 0) return false;
+    const auto top = base + ExecutorBox64InitialStackSize;
+    std::array<std::uint8_t,16> saved{}, expected{}, observed{};
+    std::memcpy(saved.data(),reinterpret_cast<void*>(top-16),16);
+    for (std::size_t i=0;i<expected.size();++i) expected[i]=static_cast<std::uint8_t>(i*17+9);
+    const bool bounds = IsAppleOwnedInitialStackSpan(base,1) &&
+        IsAppleOwnedInitialStackSpan(top-16,16) &&
+        !IsAppleOwnedInitialStackSpan(base-1,2) &&
+        !IsAppleOwnedInitialStackSpan(top-4,8) &&
+        !IsAppleOwnedInitialStackSpan(top,1) &&
+        !IsAppleOwnedInitialStackSpan(UINT64_MAX-3,8) &&
+        !IsAppleOwnedInitialStackSpan(base,0);
+    const bool write = ExecutorJitWriteGuestBytes(top-16,expected.data(),16);
+    const bool read = ExecutorJitReadGuestBytes(top-16,observed.data(),16) && observed==expected;
+    observed.fill(0);
+    const bool stable = ExecutorJitReadGuestBytesStable(top-16,observed.data(),16) && observed==expected;
+    std::memcpy(reinterpret_cast<void*>(top-16),saved.data(),16);
+    std::fprintf(stderr,"[APPLE_INITIAL_STACK_TEST] bounds=%u write=%u read=%u stable=%u\n",bounds,write,read,stable);
+    return bounds && write && read && stable;
+}
+#endif
+
 void* AllocateBox64LifecycleStack(const char* label, std::uint64_t& stack_base,
                                   std::uint64_t& stack_size) {
     stack_base = 0;
@@ -25647,7 +25999,7 @@ void* EnsureBox64ExitStub() {
     std::memcpy(code, ExitCode.data(), ExitCode.size());
     __builtin___clear_cache(static_cast<char*>(code),
                             static_cast<char*>(code) + ExitCode.size());
-    if (mprotect(code, page_size, PROT_READ | PROT_EXEC) != 0) {
+    if (mprotect(code, page_size, HostProtectionForGuestCode(PROT_READ | PROT_EXEC)) != 0) {
         munmap(code, page_size);
         return nullptr;
     }
@@ -25702,19 +26054,19 @@ void PrepareEntryParamsForModule(Core::Module& module) {
         }
     }
 
-
-
-
-
+    // The entry ABI deliberately passes a host-owned immutable parameter
+    // block.  Admit only that block and its argv strings to the Current JIT
+    // memory policy; the tightened guest-range filter must not fall back to
+    // accepting arbitrary host VMAs.
     RegisterBox64GuestReadableRange(&params, sizeof(params),
                                     "mapped_entry_params");
     for (int index = 0; index < params.argc; ++index) {
         const char* const argument = params.argv[index];
         if (argument != nullptr) {
-
-
-
-
+            // FEX may lower an ordinary x86 load to an acquire/exclusive
+            // helper whose naturally aligned container is wider than the
+            // string itself. Keep that widened read inside one stable,
+            // immutable host-owned slot and register the complete slot.
             RegisterBox64GuestReadableRange(
                 g_entry_arg_storage[index].data(),
                 g_entry_arg_storage[index].size(), "mapped_entry_argv");
@@ -25964,7 +26316,7 @@ bool BuildMappedEntryRequestFromModule(Core::Module& module, ExecutorBox64Mapped
             return false;
         }
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_FEX)
     const std::uint64_t x64_stub_slab_base = Core::AeroLib::GetAndroidX64ZeroStubSlabBase();
     const std::uint64_t x64_stub_slab_size = Core::AeroLib::GetAndroidX64ZeroStubSlabSize();
 #else
@@ -26429,7 +26781,12 @@ bool EnsureMappedEntryGnmDriverBootstrap(
         return false;
     }
 
+#if defined(LSX4_APPLE_RUNTIME)
+    const std::uintptr_t GnmDriverVirtualAddress = Common::AlignUp(
+        Core::Memory::Instance()->SystemReservedVirtualBase(), GnmDriverDmemAlignment);
+#else
     constexpr std::uintptr_t GnmDriverVirtualAddress = 0xfe0000000ULL;
+#endif
     void* addr = reinterpret_cast<void*>(GnmDriverVirtualAddress);
     const s32 map_result = Libraries::Kernel::sceKernelMapNamedDirectMemory(
         &addr, GnmDriverDmemSize, 0x13, 0, phys_addr,
@@ -26442,7 +26799,20 @@ bool EnsureMappedEntryGnmDriverBootstrap(
         error = "SceGnmDriver direct-memory map failed";
         return false;
     }
-    if (reinterpret_cast<std::uintptr_t>(addr) != GnmDriverVirtualAddress) {
+#if defined(LSX4_APPLE_RUNTIME)
+    // iOS uses a host-selected guest arena. A guest libc allocation may occupy
+    // the initial hint; consume the address returned by the shared mapper.
+    // No other runtime entry stores or consumes the Android canonical VA.
+    const auto mapped_address = reinterpret_cast<std::uintptr_t>(addr);
+    const bool invalid_virtual_mapping = !addr ||
+        mapped_address % GnmDriverDmemAlignment != 0 ||
+        !Core::Memory::Instance()->IsValidMapping(mapped_address, GnmDriverDmemSize) ||
+        !Core::Memory::Instance()->IsWritableMapping(mapped_address, GnmDriverDmemSize);
+#else
+    const bool invalid_virtual_mapping =
+        reinterpret_cast<std::uintptr_t>(addr) != GnmDriverVirtualAddress;
+#endif
+    if (invalid_virtual_mapping) {
         const s32 unmap_result =
             Libraries::Kernel::sceKernelMunmap(addr, GnmDriverDmemSize);
         NativeLog(unmap_result == 0 ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR,
@@ -26468,11 +26838,11 @@ bool EnsureMappedEntryProcessBootstrap(std::string& error) {
         return false;
     }
 
-
-
-
-
-
+    // A deferred guest-libc lifecycle has not made its large aligned
+    // first-fit allocation yet. Reserving GNM at zero would push that
+    // allocation to the next alignment boundary and strand the low prefix.
+    // Use the highest aligned GNM slot without assuming a title-specific
+    // libc arena size; ordinary JIT/Box64 and HLE-libc paths stay first-fit.
     const bool preserve_deferred_guest_libc_first_fit =
         RuntimeGuestFexActive() &&
         g_fault_signal_owner.load(std::memory_order_acquire) !=
@@ -27656,9 +28026,9 @@ executor_lsx4_android_release_guest_thread(void* guest_thread,
 
     Lsx4FexThreadIdentityV3 identity =
         MakeFexThreadIdentity(guest_thread, pthread_handle);
-
-
-
+    // A zero host TID makes this final identity stable and retry-safe after
+    // the exiting host thread has unbound. guest_thread + pthread_handle are
+    // retained until Funnel accepts this release result.
     identity.host_tid = 0;
     const int status = api->release_guest_thread(api->backend_context, &identity);
     NativeLog(status == LSX4_FEX_STATUS_OK ? ANDROID_LOG_INFO
@@ -27977,8 +28347,8 @@ extern "C" void* executor_lsx4_android_run_guest_thread(void* thread,
                       reinterpret_cast<void*>(request.exit_func));
             return nullptr;
         }
-
-
+        // FEX owns callback return handling: its dispatcher reserves 16 bytes
+        // below this RSP and writes the private CALLBACKRET trampoline there.
         const std::uint64_t callback_rsp = aligned_stack_top - sizeof(std::uint64_t);
 
         Lsx4FexThreadIdentityV3 identity{
@@ -27987,7 +28357,7 @@ extern "C" void* executor_lsx4_android_run_guest_thread(void* thread,
             .guest_thread = reinterpret_cast<std::uint64_t>(guest_thread),
             .pthread_handle = static_cast<std::uint64_t>(
                 guest_thread->native_thr.GetHandle()),
-            .host_tid = static_cast<std::int64_t>(syscall(SYS_gettid)),
+            .host_tid = static_cast<std::int64_t>(LSX4_FEX_HOST_TID()),
             .backend_thread = 0,
         };
         int status = fex_api->bind_host_thread(fex_api->backend_context, &identity);
@@ -28091,11 +28461,11 @@ int RunFexGuestModuleLifecycle(Core::Module& module, const std::uint64_t args,
         return LSX4_FEX_STATUS_INVALID_STATE;
     }
 
-
-
-
-
-
+    // A live sceSysmodule load reaches this path from inside an FEX HLE thunk.
+    // That host thread is already bound to the outer guest invocation, so a
+    // blind nested bind is invalid and an unconditional unbind would detach it.
+    // Reuse the current binding when present; bootstrap callers still acquire
+    // and release their own binding through the same scoped contract.
     ScopedFexCallbackBinding binding{api};
     const int bind_status = binding.status();
     if (bind_status != LSX4_FEX_STATUS_OK) {
@@ -28266,14 +28636,14 @@ int RunFexGuestModuleLifecycle(Core::Module& module, const std::uint64_t args,
     ScopedBox64GuestEntryActive guest_entry_scope("module_lifecycle_fex");
     bool ran_any = false;
     int status = LSX4_FEX_STATUS_OK;
-
-
-
-
-
-
-
-
+    // DT_INIT is the module's canonical lifecycle wrapper, including when its
+    // value is zero and the wrapper starts at the module base.  Orbis modules
+    // commonly expose the constructor ranges that this wrapper itself walks;
+    // invoking an array entry directly and then skipping DT_INIT leaves the
+    // rest of the wrapper unexecuted (for example libc's classic-locale
+    // publication).  Conversely, running both duplicates constructors.  Match
+    // Module::Start and the JIT route: prefer exactly one canonical call and
+    // use raw arrays only for modules that have no DT_INIT tag at all.
     if (module.dynamic_info.has_init) {
         const std::uint64_t canonical_start =
             module.GetBaseAddress() + module.dynamic_info.init_virtual_addr;
@@ -28870,6 +29240,10 @@ executor_lsx4_android_register_guest_signal_handler(int signum,
                   "[EXECUTOR_LIVE_SIGNAL_BRIDGE] stage=register_guest_signal "
                   "result=jit_register_ok signum=%d handler=%p flags=0x%x",
                   signum, reinterpret_cast<void*>(handler), flags);
+#if defined(LSX4_APPLE_RUNTIME)
+        if (signum == OrbisSigUsr1 && handler > 1)
+            RequireFexHleSignalSafepoints("current-kernel-signal-registration");
+#endif
         return 0;
     }
     if (RuntimeGuestFexActive()) {
@@ -29101,10 +29475,10 @@ executor_lsx4_android_run_guest_signal_handler(std::uint64_t handler,
                                                   std::uint64_t arg1,
                                                   std::uint64_t arg2,
                                                   std::uint64_t* guest_result) {
-
-
-
-
+    // This bridge can be reached from a host signal context.  Do not enter the
+    // lock-backed dynamic interval classifier here; normal callback, once and
+    // pthread routes validate membership before dispatch, while the signal
+    // backend validates its already-registered executable target.
     if (RuntimeGuestJitActive()) {
         if (handler == 0) {
             NativeLog(ANDROID_LOG_INFO,
@@ -29604,9 +29978,9 @@ std::string NormalizeGuestBackendDriverVersion(std::string_view value) {
 }
 
 void SelectGuestOptimizationProfileLocked() {
-
-
-
+    // The Java signal is available before FEX creation, while the renderer's
+    // VkPhysicalDeviceProperties remain authoritative for Vulkan quirks. Never
+    // let a stale app-side identity make SM8650 inherit an A840 route.
     if (Common::IsSnapdragon8Gen3Host()) {
         g_guest_cpu_backend_hardware_profile = "adreno-750";
     }
@@ -29752,10 +30126,10 @@ void SelectCurrentGuestCpuBackendLocked(const char* const reason, const bool sup
 void SelectStrandedFexGuestCpuBackendLocked(
     const Executor::Fex::LoaderStatus& status,
     const char* const fallback_reason) {
-
-
-
-
+    // An ActivationStranded adapter may already own process-global signal or
+    // FEX state and has no deactivate contract.  Keep the poison visible for
+    // the lifetime of this process; a later settings/load call must not make
+    // Current publish itself beside that adapter.
     g_runtime_guest_backend.store(
         Executor::GuestCpuBackend::FexExperimental, std::memory_order_release);
     g_guest_cpu_backend_supported = false;
@@ -29814,7 +30188,7 @@ bool CommitFexFaultSignalOwnerLocked() {
     return expected == FaultSignalOwner::Fex;
 }
 
-}
+} // namespace
 
 namespace {
 
@@ -29825,8 +30199,8 @@ bool FexExactStoreWatchMarkerExists() {
     constexpr const char* markers[] = {
         "/data/data/app.lsx4.android/files/lsx4-home/diag-fex-exact-store-watch",
         "/data/user/0/app.lsx4.android/files/lsx4-home/diag-fex-exact-store-watch",
-
-
+        // Keep the existing PM4 marker as an alias for the current lighting-CB
+        // diagnostic workflow.
         "/data/data/app.lsx4.android/files/lsx4-home/diag-pm4-resource-write-watch",
         "/data/user/0/app.lsx4.android/files/lsx4-home/diag-pm4-resource-write-watch",
         "/data/data/app.lsx4.android/files/lsx4-home/diag-fex-pm4-header-store-watch",
@@ -29998,10 +30372,10 @@ bool EnableFexExactStoreWatchFromMarker() {
     if (!FexExactStoreWatchMarkerExists()) {
         return false;
     }
-
-
-
-
+    // The initial DCB address is not exposed before guest code constructs it.
+    // For a single diagnostic A750 run, arm the executor GPU-VA arena before
+    // the first translated block executes.  The generic marker keeps begin/end
+    // empty so a narrower runtime range may still be supplied by a caller.
     constexpr std::uint64_t kPm4DiagnosticBegin = UINT64_C(0x300000000);
     constexpr std::uint64_t kPm4DiagnosticEnd = UINT64_C(0x310000000);
     const bool pm4_header_watch = FexPm4HeaderStoreWatchMarkerExists();
@@ -30049,7 +30423,7 @@ bool EnableFexExactStoreWatchFromMarker() {
     return enabled;
 }
 
-}
+} // namespace
 
 extern "C" bool executor_lsx4_android_fex_exact_store_watch_arm(
     const std::uint64_t begin, const std::uint64_t end) {
@@ -30098,9 +30472,9 @@ extern "C" const char* executor_lsx4_runtime_probe_vulkan_driver_axis_v2(
 #if !defined(LSX4_EXTERNAL_FUNNEL_BASELINE_COMPAT)
     Vulkan::DriverAxis::Configure(requested_turnip != 0, native_library_dir,
                                   turnip_library_dir, report_path, turnip_sha256);
-
-
-
+    // Keep the system loader resident for the lifetime of the disposable probe
+    // process. DriverAxis uses this exact entry point as its fallback and asks
+    // libadrenotools to substitute only the vendor HAL beneath it.
     static void* system_vulkan = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
     const auto system_gipa = system_vulkan == nullptr
                                  ? nullptr
@@ -30246,7 +30620,12 @@ int SetGuestCpuBackend(const int requested_backend, const char* const adapter_pa
     }
 
     const std::filesystem::path adapter = adapter_path ? adapter_path : "";
-    if (adapter.empty() || !std::filesystem::is_regular_file(adapter)) {
+#if defined(LSX4_APPLE_FEX)
+    const bool embedded_adapter = adapter == "@apple-embedded-fex-v3";
+#else
+    constexpr bool embedded_adapter = false;
+#endif
+    if (adapter.empty() || (!embedded_adapter && !std::filesystem::is_regular_file(adapter))) {
         SelectCurrentGuestCpuBackendLocked("adapter-missing", false);
         return static_cast<int>(Executor::GuestCpuBackend::Current);
     }
@@ -30302,11 +30681,11 @@ int SetGuestCpuBackend(const int requested_backend, const char* const adapter_pa
         .reserved0 = 0,
         .identity = cpu_profile.identity,
     };
-
-
-
-
-
+    // Diagnostic, default-off SMC validation A/B.  FULL keeps FEX's normal
+    // page invalidation and additionally validates the live guest bytes before
+    // executing a cached block.  This distinguishes a missed in-session code
+    // invalidation from an unrelated scheduler/task-lifetime stall without
+    // changing the default profile or weakening the x86 memory model.
     const auto full_smc_validation_marker =
         root / "run-enable-fex-full-smc-validation-ab";
     const bool full_smc_validation_requested =
@@ -30341,11 +30720,11 @@ int SetGuestCpuBackend(const int requested_backend, const char* const adapter_pa
     const std::uint64_t cpu_disabled_isa =
         Executor::CpuTuning::EffectiveJitDisableMask(cpu_profile);
     preflight.host_isa_feature_mask &= ~cpu_disabled_isa;
-
-
-
-
-
+    // Diagnostic, default-off atomic lowering A/B.  Keep the x86 memory model
+    // strict while selecting FEX's architectural LDAXR/STLXR implementation
+    // instead of the optional ARM LSE CAS instructions.  This is deliberately
+    // a host-ISA mask rather than a title/profile rule so the generated code
+    // and its cache namespace continue to describe the actual lowering used.
     const auto disable_fex_lse_atomics_marker =
         root / "run-disable-fex-lse-atomics-ab";
     const bool disable_fex_lse_atomics_requested =
@@ -30366,10 +30745,10 @@ int SetGuestCpuBackend(const int requested_backend, const char* const adapter_pa
         preflight.host_os_feature_mask &= ~LSX4_FEX_HOST_OS_SVE_CONTEXT;
         preflight.max_sve_vector_bytes = 0;
     }
-
-
-
-
+    // The independent JIT uses 256-bit SVE lowering and therefore keeps its
+    // VL>=32 gate. FEX has a distinct, correct SVE128 lowering, so pass the
+    // managed feature through on VL16 hosts instead of forcing its older NEON
+    // conversion path.
     if (!Executor::Jit::HostSve2EnabledForWidth(16)) {
         preflight.host_isa_feature_mask &=
             ~(LSX4_FEX_HOST_ISA_SVE | LSX4_FEX_HOST_ISA_SVE2);
@@ -30477,8 +30856,8 @@ int SetGuestCpuBackend(const int requested_backend, const char* const adapter_pa
               "authoritative=cpu-profile",
               legacy_relax_vector_tso_marker ? 1 : 0,
               legacy_relax_memcpy_tso_marker ? 1 : 0);
-
-
+    // Linking controls dispatcher bypass; block geometry controls only the
+    // translation region limit. Short Safe blocks can still be linked.
     const bool exact_multiblock_requested = cpu_profile.block_linking != 0;
     if (exact_multiblock_requested) {
         preflight.configure_flags |= LSX4_FEX_CONFIG_EXACT_MULTIBLOCK_AB;
@@ -30491,9 +30870,9 @@ int SetGuestCpuBackend(const int requested_backend, const char* const adapter_pa
                LSX4_FEX_CONFIG_EXACT_MULTIBLOCK_AB) != 0
                   ? 1
                   : 0);
-
-
-
+    // Persistent translated-code caching and W36 RIP-seed prewarming are
+    // separate controls. W36 was retained source-default-OFF and must never
+    // be promoted merely because a normal preset enables its JIT cache.
     const auto persistent_rip_seed_marker =
         root / "run-enable-fex-persistent-rip-seed";
     const bool persistent_rip_seed_requested =
@@ -30514,12 +30893,12 @@ int SetGuestCpuBackend(const int requested_backend, const char* const adapter_pa
                   ? 1
                   : 0,
               persistent_rip_seed_marker.string().c_str());
-
-
-
-
-
-
+    // Dynamic register elision crossed the generic HLE ABI boundary in Isaac:
+    // internal_strcpy_s received 0x20 instead of its guest source pointer and
+    // crashed before the first rendered frame.  Preservation is therefore the
+    // correctness default for every title and host.  Keep elision available
+    // only as an explicit same-binary experiment; never infer safety from a
+    // title, SoC, or CPU aggressiveness profile.
     const auto enable_terminal_thunk_dynamic_reg_elision_marker =
         root / "run-enable-fex-terminal-thunk-dynamic-reg-elision";
     const bool terminal_thunk_dynamic_reg_elision_requested =
@@ -30663,9 +31042,9 @@ int SetGuestCpuBackend(const int requested_backend, const char* const adapter_pa
         preserve_hle_pending_set_lookup_marker.string().c_str());
     const bool maxinst_512_requested =
         cpu_profile.jit_block_size == Executor::CpuTuning::BlockSizeMode::Mega;
-
-
-
+    // Safe maps to the retained Bloodborne D102 exact-Multiblock geometry.
+    // Keeping the legacy 256 flag in the immutable handshake also isolates
+    // its cache identity from the 512-instruction Mega profile.
     const bool maxinst_256_requested =
         cpu_profile.jit_block_size == Executor::CpuTuning::BlockSizeMode::Safe;
     if (exact_multiblock_requested && maxinst_512_requested) {
@@ -30698,12 +31077,12 @@ int SetGuestCpuBackend(const int requested_backend, const char* const adapter_pa
     NativeLog(ANDROID_LOG_INFO,
               "[EXECUTOR_FEX_STRONG_MEMORY_PREFLIGHT] forceSoftware=%d",
               force_software_tso ? 1 : 0);
-
-
-
-
-
-
+    // Match ADPF's producer budget to the 60 Hz presentation target. The old
+    // 33.333 ms default asked Android to provision only a 30 Hz workload and
+    // became a backend-independent frame-rate limiter; the interim FEX-only
+    // 25 ms policy still requested merely 40 Hz. Keep the relaxed target only
+    // as an explicit diagnostic mode, accepting either marker spelling so
+    // existing test setups remain reproducible.
     const bool relaxed_adpf_target = std::filesystem::is_regular_file(
         root / "run-disable-adpf-60hz-target") ||
         std::filesystem::is_regular_file(root / "run-disable-adpf-40hz-target");
@@ -30749,9 +31128,9 @@ int SetGuestCpuBackend(const int requested_backend, const char* const adapter_pa
     if (!Executor::Fex::Preflight(preflight)) {
         const auto status = Executor::Fex::Status();
         if (status.state == Executor::Fex::LoaderState::ActivationStranded) {
-
-
-
+            // The adapter may already own process-global FEX state. Keep this
+            // process poisoned so initialize() rejects it before publishing
+            // Current as the immutable signal owner. Restart is mandatory.
             SelectStrandedFexGuestCpuBackendLocked(
                 status,
                 status.error.empty()
@@ -30820,10 +31199,10 @@ extern "C" const char* executor_lsx4_runtime_guest_cpu_backend_status() {
 }
 
 extern "C" int executor_lsx4_runtime_initialize(const char* root_dir, const char*) {
-
-
-
-
+    // Android may keep the runtime DSO loaded across Activity/title changes.
+    // Establish an empty audio/decoder session before publishing a new runtime
+    // root; this is intentionally a full teardown, not the background pause
+    // path used while a title is still alive.
     Libraries::AudioOut::ResetForTitleSession();
     Libraries::Ajm::ResetForTitleSession();
     std::lock_guard lock(g_lock);
@@ -30866,9 +31245,9 @@ extern "C" int executor_lsx4_runtime_initialize(const char* root_dir, const char
                       static_cast<unsigned>(fex_status.state));
             return -2;
         }
-
-
-
+        // FEX needs the final module/HLE executable-range snapshot before its
+        // process-lifetime adapter can be activated. Keep the public owner
+        // unselected until mapped-entry stages and validates that runtime.
         NativeLog(ANDROID_LOG_INFO, "[EXECUTOR_GUEST_BACKEND] FEX configured; immutable "
                                     "fault-signal owner deferred until activation commit");
     } else if (!PublishFaultSignalOwnerLocked(FaultSignalOwner::Current)) {
@@ -31644,11 +32023,11 @@ extern "C" int executor_lsx4_runtime_initialize(const char* root_dir, const char
         NativeLog(ANDROID_LOG_INFO, "[EXECUTOR_PATCH_SHADERS] source=sentinel path=%s",
                   patch_shaders_sentinel.string().c_str());
     }
-
-
-
-
-
+    // Readback contract tracing installs protection/fault telemetry and must never leak from a
+    // diagnostic session into normal gameplay. The old persistent marker is deliberately retired:
+    // clean it at process startup, and require an explicitly re-armed one-shot marker for each
+    // diagnostic run. Consume the one-shot marker before enabling the environment gate so a failed
+    // cleanup cannot leave production sessions permanently traced.
     unsetenv("EXECUTOR_READBACK_CONTRACT_TRACE");
     const auto legacy_readback_contract_trace_sentinel =
         std::filesystem::path(g_root) / "run-readback-contract-trace";
@@ -32874,7 +33253,7 @@ extern "C" int executor_lsx4_runtime_set_touchpad(int pressed, float x, float y)
 }
 
 extern "C" int executor_lsx4_runtime_audio_init() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     SDL_SetMainReady();
     const bool ok = SDL_InitSubSystem(SDL_INIT_AUDIO);
     NativeLog(ANDROID_LOG_INFO, "[EXECUTOR_AUDIO] SDL_InitSubSystem(SDL_INIT_AUDIO) ok=%d error=%s",
@@ -32908,9 +33287,9 @@ extern "C" void executor_lsx4_install_jit_signal_handlers();
 extern "C" int executor_lsx4_runtime_set_paused(const int enabled) {
     const bool paused = enabled != 0;
     std::lock_guard lifecycle_lock{g_runtime_lifecycle_lock};
-
-
-
+    // Keep the direct PS1 frame-loop lease synchronized even when a PS4
+    // signal transition is rejected or the native aggregate is idempotent.
+    // Otherwise a rejected pre-launch pause could strand the next PS1 title.
     Executor::Ps1Classic::SetPaused(paused);
     if (g_runtime_pause_requested == paused &&
         g_runtime_pause_effective == paused) {
@@ -32919,16 +33298,16 @@ extern "C" int executor_lsx4_runtime_set_paused(const int enabled) {
         return 0;
     }
 
-
-
-
+    // Preserve the desired state even before a PS1 core becomes active. Its
+    // frame loop starts behind this gate, so a background launch cannot execute
+    // a burst of frames before the Activity returns.
     const bool ps1_active = Executor::Ps1Classic::IsActive();
     if (paused) {
-
-
-
-
-
+        // Runtime-ready may race ahead of mapped-entry signal setup when an
+        // external Activity covers the app during launch. Establish the
+        // selected backend's existing SIGSLEEP owner here, before publishing a
+        // paused epoch; otherwise an empty pre-launch guest list would reject
+        // the only pause transition and the later guest could escape.
         if (!ps1_active && !Core::HasSleepSignalHandler()) {
             if (RuntimeGuestJitActive()) {
                 executor_lsx4_install_jit_signal_handlers();
@@ -32936,13 +33315,7 @@ extern "C" int executor_lsx4_runtime_set_paused(const int enabled) {
                 (void)Core::Signals::Instance();
             }
         }
-        if (!ps1_active) {
-
-
-            Libraries::AudioOut::SetSessionPaused(true);
-        }
         if (!ps1_active && !DebugState.TryPauseGuestThreads()) {
-            Libraries::AudioOut::SetSessionPaused(false);
             ++g_runtime_pause_rejected;
             g_runtime_pause_last_result = -3;
             NativeLog(ANDROID_LOG_ERROR,
@@ -32952,16 +33325,18 @@ extern "C" int executor_lsx4_runtime_set_paused(const int enabled) {
                           g_runtime_guest_backend.load(std::memory_order_acquire)));
             return g_runtime_pause_last_result;
         }
+        if (!ps1_active) {
+            Libraries::AudioOut::SetSessionPaused(true);
+        }
         g_runtime_pause_requested = true;
         g_runtime_pause_effective = true;
         ++g_runtime_pause_transitions;
     } else {
-        // Wake guest lock owners before inline audio consumption can acquire
-
+        // Make host output ready before guest producers can run again.
+        Libraries::AudioOut::SetSessionPaused(false);
         if (DebugState.IsGuestThreadsPaused()) {
             DebugState.ResumeGuestThreads();
         }
-        Libraries::AudioOut::SetSessionPaused(false);
         g_runtime_pause_requested = false;
         g_runtime_pause_effective = false;
         ++g_runtime_resume_transitions;
@@ -33259,7 +33634,11 @@ extern "C" int executor_lsx4_runtime_audio_probe_tone() {
 
 extern "C" const char* executor_lsx4_runtime_audio_status() {
     static std::string info;
+#if defined(LSX4_APPLE_RUNTIME)
+    info = std::string(R"({"backend":"lsx4-audioout-sdl3","appleExplicitInit":true,"androidExplicitInit":false,)") +
+#else
     info = std::string(R"({"backend":"lsx4-audioout-aaudio-first","androidExplicitInit":true,)") +
+#endif
            R"("hleInit":"runtime-controlled","lastInitResult":)" +
            std::to_string(g_audio_init_last_result.load(std::memory_order_acquire)) +
            R"(,"lastProbeResult":)" +
@@ -33268,26 +33647,28 @@ extern "C" const char* executor_lsx4_runtime_audio_status() {
 }
 
 void RefreshAndroidVulkanWindowLocked() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (!g_surface_attached || !g_native_window || g_surface_width <= 0 || g_surface_height <= 0) {
-
-
-        if (g_android_vulkan_window) {
-            g_android_vulkan_window->UpdateAndroidSurface(0, 0, nullptr);
+        if (g_window == g_android_vulkan_window.get()) {
+            g_window = nullptr;
         }
+        g_android_vulkan_window.reset();
         NativeLog(ANDROID_LOG_INFO,
                   "[EXECUTOR_VULKAN_WSI] nativeSurfaceAttached=NO windowBridgeReady=NO "
                   "phase=android_window_detached");
         return;
     }
 
-    if (!g_android_vulkan_window) {
-        g_android_vulkan_window =
-            std::make_unique<Frontend::WindowSDL>(g_surface_width, g_surface_height, g_native_window);
-    } else {
-        g_android_vulkan_window->UpdateAndroidSurface(g_surface_width, g_surface_height,
-                                                     g_native_window);
+#if defined(LSX4_APPLE_RUNTIME)
+    // Presenter holds a reference to this window. Resizes must preserve it.
+    if (g_android_vulkan_window &&
+        g_android_vulkan_window->GetWindowInfo().render_surface == g_native_window) {
+        g_android_vulkan_window->SetNativeSurfaceSize(g_surface_width, g_surface_height);
+        return;
     }
+#endif
+    g_android_vulkan_window =
+        std::make_unique<Frontend::WindowSDL>(g_surface_width, g_surface_height, g_native_window);
     g_window = g_android_vulkan_window.get();
     NativeLog(ANDROID_LOG_INFO,
               "[EXECUTOR_VULKAN_WSI] nativeSurfaceAttached=YES windowBridgeReady=YES "
@@ -33295,6 +33676,22 @@ void RefreshAndroidVulkanWindowLocked() {
               g_surface_width, g_surface_height, g_native_window, g_window);
 #endif
 }
+
+#if defined(LSX4_APPLE_RUNTIME)
+extern "C" int executor_lsx4_runtime_attach_metal_surface(void* layer, int width, int height) {
+    std::lock_guard lock(g_lock);
+    if (!layer || width <= 0 || height <= 0) return -1;
+    // Changing surface ownership while the shared renderer is alive requires
+    // its teardown; the UIKit bridge retains one view for this process session.
+    if (g_surface_attached && g_native_window != layer) return -2;
+    g_native_window = layer;
+    g_surface_width = width;
+    g_surface_height = height;
+    g_surface_attached = true;
+    RefreshAndroidVulkanWindowLocked();
+    return 0;
+}
+#endif
 
 extern "C" int executor_lsx4_runtime_attach_surface(void* native_window) {
     std::lock_guard lock(g_lock);
@@ -33518,11 +33915,15 @@ extern "C" const char* executor_lsx4_runtime_jit_status() {
 extern "C" const char* executor_lsx4_runtime_fex_proof_metrics() {
     static thread_local std::string snapshot;
     const auto boot_time_ns = []() noexcept -> std::uint64_t {
+#if defined(LSX4_APPLE_RUNTIME)
+        return Lsx4::Apple::ContinuousTimeNanoseconds();
+#else
         timespec value{};
         return ::clock_gettime(CLOCK_BOOTTIME, &value) == 0
                    ? static_cast<std::uint64_t>(value.tv_sec) * UINT64_C(1000000000) +
                          static_cast<std::uint64_t>(value.tv_nsec)
                    : 0;
+#endif
     };
 
     const std::uint64_t before_ns = boot_time_ns();
@@ -33599,11 +34000,15 @@ extern "C" const char* executor_lsx4_runtime_fex_proof_metrics() {
 extern "C" const char* executor_lsx4_runtime_proof_counters() {
     static thread_local std::string snapshot;
     const auto boot_time_ns = []() noexcept -> std::uint64_t {
+#if defined(LSX4_APPLE_RUNTIME)
+        return Lsx4::Apple::ContinuousTimeNanoseconds();
+#else
         timespec value{};
         return ::clock_gettime(CLOCK_BOOTTIME, &value) == 0
                    ? static_cast<std::uint64_t>(value.tv_sec) * UINT64_C(1000000000) +
                          static_cast<std::uint64_t>(value.tv_nsec)
                    : 0;
+#endif
     };
 
     const std::uint64_t before_ns = boot_time_ns();
@@ -34095,8 +34500,8 @@ extern "C" int executor_lsx4_runtime_hud_stats(std::uint64_t* values,
 #if defined(LSX4_EXTERNAL_FUNNEL_BASELINE_COMPAT)
     std::fill(values + 99, values + kValueCount, 0);
 #else
-
-
+    // Exact FSR proof ABI.  The active flags and dimensions describe the most
+    // recently encoded present; frame values are cumulative dispatch counters.
     values[99] = mobile.fsr_active;
     values[100] = mobile.rcas_active;
     values[101] = mobile.fsr_source_width;
@@ -34106,8 +34511,8 @@ extern "C" int executor_lsx4_runtime_hud_stats(std::uint64_t* values,
     values[105] = VideoCore::IsManagedMobileFsrEnabled() ? 1 : 0;
     values[106] = VideoCore::IsManagedMobileRcasEnabled() ? 1 : 0;
     values[107] = mobile.rcas_frames;
-
-
+    // Generic upscaler proof ABI v1. This extends, without changing, the
+    // established 0..107 FSR-compatible layout.
     values[108] = 1;
     values[109] = mobile.upscaler_requested_mode;
     values[110] = mobile.upscaler_effective_mode;
@@ -34115,8 +34520,8 @@ extern "C" int executor_lsx4_runtime_hud_stats(std::uint64_t* values,
     values[112] = mobile.upscaler_fallback_reason;
     values[113] = mobile.temporal_native_inputs;
 #endif
-
-
+    // CPU tuning proof ABI v1. Requested values are normalized before they
+    // reach this point, so these are the exact process-effective settings.
     const auto cpu_profile = Executor::CpuTuning::Get();
     values[114] = 1;
     values[115] = cpu_profile.identity;
@@ -34215,9 +34620,9 @@ extern "C" void executor_lsx4_android_wait_guest_worker_slot(void* thread,
         return;
     }
     const auto limit = Executor::CpuTuning::Get().max_guest_workers;
-
-
-
+    // Auto is normally resolved before guest creation. Treat zero as
+    // unbounded defensively so an embedding that omitted configuration cannot
+    // park its first worker forever.
     if (limit == 0) {
         return;
     }
@@ -34374,22 +34779,22 @@ extern "C" int executor_lsx4_runtime_launch_game(const char* path);
 extern "C" int executor_lsx4_runtime_relocate_imports();
 extern "C" int executor_lsx4_runtime_run_embedded_box64_mapped_entry();
 extern "C" int executor_lsx4_runtime_run_jit_mapped_entry();
-extern "C" int executor_lsx4_prepare_fex_signal_handlers() __attribute__((weak));
-extern "C" int executor_lsx4_rollback_prepared_fex_signal_handlers() __attribute__((weak));
+extern "C" int executor_lsx4_prepare_fex_signal_handlers() LSX4_OPTIONAL_HOST_IMPORT;
+extern "C" int executor_lsx4_rollback_prepared_fex_signal_handlers() LSX4_OPTIONAL_HOST_IMPORT;
 
 extern "C" int executor_lsx4_runtime_launch_game_jit(const char* path) {
     executor_lsx4_runtime_reset_title_session();
     const std::filesystem::path direct_path = path ? path : "";
     if (Executor::Ps1Classic::IsPackage(direct_path)) {
-
-
-
+        // PS1 Launch owns an asynchronous worker and returns as soon as it is
+        // started. Its explicit Stop/next-session reset owns audio teardown;
+        // a scope guard here would stop the title immediately after launch.
         return Executor::Ps1Classic::Launch(direct_path, std::filesystem::path(g_root));
     }
 
-
-
-
+    // The PS4 mapped-entry route is synchronous: when it returns, no title owns
+    // an AudioOut port or AJM context. Cover normal exit and every partial
+    // launch failure without adding checks to an audio/JIT hot path.
     struct SessionResetGuard {
         ~SessionResetGuard() {
             executor_lsx4_runtime_reset_title_session();
@@ -35182,9 +35587,9 @@ bool BuildExecutorFexMappedEntryRequest(
         return false;
     }
 
-
-
-
+    // The FEX bridge validates every host mapping it is allowed to dereference.
+    // Besides module text this includes the guest stack, the private exit stub,
+    // entry parameters, and (when present) the HLE frame pools.
     storage.segments.reserve(source.segment_count + 5);
     std::vector<Lsx4FexExecutableRangeV5> base_executable_ranges;
     base_executable_ranges.reserve(source.segment_count);
@@ -35482,9 +35887,9 @@ bool BuildExecutorFexMappedEntryRequest(
         .struct_size = sizeof(Lsx4FexMappedEntryRequestV5),
         .abi_version = LSX4_FEX_MAPPED_ENTRY_ABI_V5,
         .request_flags = 0,
-
-
-
+        // The in-process bridge has no timeout worker and deliberately rejects
+        // non-zero values.  Copying the Box64 watchdog timeout here made every
+        // FEX request fail validation before entering guest code.
         .timeout_ms = 0,
         .entry = source.entry,
         .proc_param = source.proc_param,
@@ -35736,20 +36141,20 @@ extern "C" int executor_lsx4_runtime_run_jit_mapped_entry() {
                 return -21;
             }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+            // The coherent SM8650 route predates FEX buffer-capture
+            // acknowledgement and deferred write epochs.  Device A/B evidence
+            // showed that its software-TSO host needs the synchronous
+            // PageManager path: the deferred route reduced Bloodborne to about
+            // 2 FPS, while the synchronous route sustained 8-11 FPS with intact
+            // SRT resources. The currently measured A840/Gen5 runtime also
+            // fell back to software TSO after the hardware-TSO request returned
+            // EINVAL; it stays outside this route because the policy is scoped
+            // to the exact SM8650 host identity, not because Gen5 is assumed to
+            // provide hardware TSO. Keep the proven synchronous SM8650 path as
+            // the default. This
+            // marker is a diagnostic A/B only: it lets one launch exercise the
+            // full deferred-epoch publication handshake without changing the
+            // production route or rebuilding the APK.
             const bool sm8650_deferred_write_epoch_ab_requested =
                 sm8650_software_tso_memory_path &&
                 std::filesystem::exists(
@@ -35789,12 +36194,12 @@ extern "C" int executor_lsx4_runtime_run_jit_mapped_entry() {
                 std::filesystem::exists(
                     std::filesystem::path(g_root) /
                     "run-enable-fex-deferred-bulk-guest-writes");
-
-
-
-
-
-
+            // The page-token bulk path is no longer an automatic part of the
+            // SM8650 software-TSO profile.  Device evidence showed millions of
+            // per-page admissions/protection changes without preserving a
+            // coherent Bloodborne snapshot.  Keep it as an explicit
+            // diagnostic A/B only; the established synchronous HLE bulk path
+            // remains the default, exactly as it already is on A840/Gen5.
             const bool deferred_bulk_guest_writes_enabled =
                 sm8650_software_tso_memory_path &&
                 deferred_write_epoch_enabled &&
@@ -35873,9 +36278,9 @@ extern "C" int executor_lsx4_runtime_run_jit_mapped_entry() {
                           fex_status.error.c_str());
                 return -21;
             }
-
-
-
+            // This must run before the first guest block is compiled. The FEX
+            // emitter only inserts exact-store checks in marker-enabled
+            // diagnostic launches; ordinary launches emit no extra code.
             (void)EnableFexExactStoreWatchFromMarker();
             if (FexGuestStoreTraceMarkerExists()) {
                 StartFexGuestStoreTracePoller();
@@ -35962,7 +36367,7 @@ extern "C" int executor_lsx4_runtime_run_jit_mapped_entry() {
                                           ? static_cast<std::uint64_t>(
                                                 primary_guest_thread->native_thr.GetHandle())
                                           : 0,
-                    .host_tid = static_cast<std::int64_t>(syscall(SYS_gettid)),
+                    .host_tid = static_cast<std::int64_t>(LSX4_FEX_HOST_TID()),
                     .backend_thread = 0,
                 };
                 if (primary_guest_thread != nullptr) {
@@ -35974,11 +36379,11 @@ extern "C" int executor_lsx4_runtime_run_jit_mapped_entry() {
                         Core::SetTcbBase(primary_guest_thread->tcb);
                     }
                 }
-
-
-
-
-
+                // std::thread inherits the launching Android thread's signal
+                // mask. FEX uses its committed interrupt signal to leave the
+                // dispatcher and service invalidation. Establish the native
+                // JIT path's empty mask before bind_host_thread: binding creates
+                // the persistent FEX thread and may itself need that wake path.
                 sigset_t empty_signal_mask;
                 sigemptyset(&empty_signal_mask);
                 const int signal_mask_rc =

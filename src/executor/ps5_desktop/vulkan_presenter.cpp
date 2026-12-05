@@ -437,8 +437,8 @@ Gen5ComputePipelineKey MakeGen5ComputePipelineKey(
     key.push_constant_offset = push_constant_offset;
     key.push_constant_size = push_constant_size;
 
-
-
+    // Two hashes make the common lookup cheap; SameGen5ComputeSpirv still
+    // compares every word before a bundle is reused, so collisions fail closed.
     auto low = UINT64_C(1469598103934665603);
     auto high = UINT64_C(1099511628211);
     for (const auto word : spirv) {
@@ -992,9 +992,9 @@ bool QueueOptimizedPipeline(
         job.bindings.assign(bindings.begin(), bindings.end());
         for (std::size_t index = 0;
              index < job.bindings.size(); ++index) {
-
-
-
+            // Immutable sampler arrays are copied into key.bindings. Current
+            // Gen5 descriptors never use them; reject rather than queue a job
+            // holding guest pointers if that contract changes.
             if (job.bindings[index].pImmutableSamplers != nullptr) {
                 g_async_pipeline_stats.queue_drops.fetch_add(
                     1u, std::memory_order_relaxed);
@@ -1115,9 +1115,9 @@ const Gen5ComputePipelineBundle* AcquireGen5ComputePipelineBundle(
         presenter.device, VK_NULL_HANDLE, key, spirv,
         bindings, asynchronous, bundle);
     if (result != VK_SUCCESS && asynchronous) {
-
-
-
+        // A driver may reject DISABLE_OPTIMIZATION for a particular shader.
+        // Synchronously compile the normal form so the draw/dispatch is never
+        // dropped merely because the optional background tier is active.
         result = BuildGen5ComputePipelineBundle(
             presenter.device, VK_NULL_HANDLE, key, spirv,
             bindings, false, bundle);
@@ -1145,9 +1145,9 @@ const Gen5ComputePipelineBundle* AcquireGen5ComputePipelineBundle(
             [](const auto& left, const auto& right) {
                 return left.last_use < right.last_use;
             });
-
-
-
+        // Preserve Vulkan lifetime until DestroyPresenter has completed its
+        // existing vkDeviceWaitIdle. Direct compute submission semantics stay
+        // untouched; only the 256-entry lookup working set is LRU-bounded.
         presenter.gen5_compute_pipeline_retired_bundles.push_back(
             least->bundle);
         least->bundle = {};
@@ -2830,8 +2830,8 @@ VkResult SubmitCommandBuffersAndRetire(
                 1u, std::memory_order_relaxed);
             return VK_SUCCESS;
         }
-
-
+        // A failed host timeline wait must not allow local resources to be
+        // destroyed while the queue still owns them.
         g_readback_batch_stats.fallbacks.fetch_add(
             1u, std::memory_order_relaxed);
         return vkQueueWaitIdle(presenter.queue);
@@ -4061,7 +4061,7 @@ GuestTargetResource* EnsureGuestTarget(
     }
     GuestTargetResource candidate{};
     const auto cleanup_candidate = [&] {
-
+        // Candidate memory is not resident/accounted until publication.
         candidate.allocation_size = 0u;
         DestroyGuestTargetResource(presenter, candidate);
     };
@@ -5286,9 +5286,9 @@ bool SubmitGuestFrame(Presenter& presenter,
     if (!legacy_single_pass &&
         render_batch && frame.preserve_target &&
         !frame.clear_target && !preserve_target) {
-
-
-
+        // This is a delta against a render-target version that is no longer
+        // resident. Replaying its unbounded draw history produces a stale
+        // fullscreen effect; wait for the next explicit clear/full frame.
         return true;
     }
     const auto first_draw =
@@ -5359,9 +5359,9 @@ bool SubmitGuestFrame(Presenter& presenter,
                 return upload.draw != nullptr &&
                     upload.draw->opaque;
             })) {
-
-
-
+        // A render target is persistent until an explicit clear. A
+        // blend-only command buffer without its base is an incomplete
+        // continuation (typically bloom/UI), not a presentable frame.
         return true;
     }
     if (render_batch &&
@@ -6047,7 +6047,7 @@ bool ExecuteVulkanGen5ComputeBuffers(
         return false;
     }
     for (const auto& binding : program.descriptors) {
-
+        // Buffers, FlattenedSrt and UserData are storage-buffer bindings.
         if (binding.kind != 0u && binding.kind != 16u &&
             binding.kind != 17u) {
             return false;
@@ -6723,7 +6723,7 @@ bool GetGen5SwizzlePattern(
         }
         return true;
     }
-
+    // Oberon RB+ 64 KiB Z_X/R_X exact single-sample equations.
     constexpr std::array<std::array<std::uint8_t, 16>, 5>
         render_axis{{
             {1,1,1,1,2,2,2,2,3,3,3,3,1,2,3,3},
@@ -6750,7 +6750,7 @@ bool GetGen5SwizzlePattern(
         auto xb = render_xbit[bpp_log][index];
         auto yb = render_ybit[bpp_log][index];
         if (mode == 24u && index < 8u) {
-
+            // Z_X interleaves x/y in the low byte.
             if (index >= bpp_log) {
                 const auto relative = index - bpp_log;
                 axis = (relative & 1u) == 0u ? 1u : 2u;
@@ -6764,7 +6764,7 @@ bool GetGen5SwizzlePattern(
         } else if (axis == 2u) {
             set(index, 0u, x(yb));
         } else if (axis == 3u) {
-
+            // The RB+ high bits combine one X and one/two Y bits.
             std::uint32_t ym = x(yb);
             if (index == 8u) {
                 ym |= x(7u);
@@ -6943,10 +6943,10 @@ bool ExecuteVulkanGen5ComputeImages(
     const bool coalesce_stages =
         g_driver_optimization_enabled ||
         g_readback_batch_enabled;
-
-
-
-
+    // Upload, split dispatches and readback belong to one ordered guest
+    // packet and can share a command buffer.  Guest-visible writeback below
+    // remains the hard retirement boundary.  With both toggles OFF the
+    // original submit/fence/reset sequence is preserved exactly.
 
     struct NativeImage {
         VkImage image{};

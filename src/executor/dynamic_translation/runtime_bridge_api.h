@@ -41,7 +41,7 @@ extern "C" std::uint64_t executor_jit_get_hle_stub_for_native(
     const char* label, std::uint64_t native_function);
 extern "C" std::uint64_t executor_jit_stable_libc_strcmp();
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 extern "C" int executor_lsx4_android_dispatch_deferred_guest_signal(
     std::int32_t native_sig, std::int32_t si_code, std::int32_t si_errno,
     std::int32_t source_pid, std::uint32_t source_uid,

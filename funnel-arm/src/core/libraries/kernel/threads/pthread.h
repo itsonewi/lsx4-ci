@@ -71,7 +71,7 @@ struct PthreadMutex {
     u64 : 64;
     PthreadMutexFlags m_flags;
     TimedMutex m_lock;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     long m_owner_host_tid;
     std::atomic<u64> m_lock_generation{0};
 #endif
@@ -338,16 +338,37 @@ struct Pthread {
     int event_mask;
     std::string name;
     BinarySemaphore wake_sema{0};
+    std::mutex wake_sema_mutex;
+    bool wake_sema_posted{};
     SleepQueue* sleepqueue;
     void* wchan;
     PthreadMutex* mutex_obj;
     bool will_sleep;
     bool has_user_waiters;
     int nwaiter_defer;
-    BinarySemaphore* defer_waiters[MaxDeferWaiters];
+    Pthread* defer_waiters[MaxDeferWaiters];
     std::atomic<std::uint64_t> spurious_cond_wakes{0};
     std::atomic<std::uint64_t> wake_release_count{0};
     const char* last_wake_site{""};
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    // The legacy path protects these fields with
+    // g_mono_suspend_pending_signal_lock.  Exact hardware profiles may instead
+    // use this target-owned lock so unrelated guest threads never serialize on
+    // every HLE enter/leave.  Signal-set mutation remains globally exclusive
+    // and takes this lock second.  The ordinary JIT path never updates this
+    // state.
+    std::mutex fex_hle_state_lock;
+    // The exact A840 profile may publish depth and signal flags as independent
+    // lock-free words. Signal traffic therefore never invalidates the hot
+    // enter/leave depth cache line transaction. Keeping the legacy fields
+    // alongside them makes the optimization reversible in the same binary and
+    // avoids changing other hardware profiles.
+    alignas(4) std::atomic<u32> fex_hle_atomic_depth{0};
+    alignas(4) std::atomic<u32> fex_hle_atomic_flags{0};
+    u32 fex_hle_dispatch_depth{};
+    bool fex_hle_sigusr1_pending{};
+    bool fex_hle_sigusr1_delivery_in_progress{};
+#endif
     std::uint64_t mono_by_index[32]{};
 
     bool InCritical() const noexcept {
@@ -364,13 +385,32 @@ struct Pthread {
 
     void WakeAll() {
         for (int i = 0; i < nwaiter_defer; i++) {
-            defer_waiters[i]->release();
+            defer_waiters[i]->PostWake("cond-deferred");
         }
         nwaiter_defer = 0;
     }
 
+    void PostWake(const char* site) {
+        std::scoped_lock wake_lock{wake_sema_mutex};
+        last_wake_site = site != nullptr ? site : "wake";
+        if (wake_sema_posted) {
+            return;
+        }
+        wake_sema_posted = true;
+        wake_sema.release();
+    }
+
     void ClearWake() {
-        void(wake_sema.try_acquire());
+        std::scoped_lock wake_lock{wake_sema_mutex};
+        if (wake_sema_posted && wake_sema.try_acquire()) {
+            wake_sema_posted = false;
+        }
+    }
+
+    void WaitWake() {
+        wake_sema.acquire();
+        std::scoped_lock wake_lock{wake_sema_mutex};
+        wake_sema_posted = false;
     }
 
     bool Sleep(const OrbisKernelTimespec* abstime, u64 usec) {
@@ -378,14 +418,20 @@ struct Pthread {
         if (nwaiter_defer > 0) {
             WakeAll();
         }
+        bool acquired = false;
         if (abstime == THR_RELTIME) {
-            return wake_sema.try_acquire_for(std::chrono::microseconds(usec));
+            acquired = wake_sema.try_acquire_for(std::chrono::microseconds(usec));
         } else if (abstime != nullptr) {
-            return wake_sema.try_acquire_until(abstime->TimePoint());
+            acquired = wake_sema.try_acquire_until(abstime->TimePoint());
         } else {
+            acquired = true;
             wake_sema.acquire();
-            return true;
         }
+        if (acquired) {
+            std::scoped_lock wake_lock{wake_sema_mutex};
+            wake_sema_posted = false;
+        }
+        return acquired;
     }
 
     int SetAffinity(const Cpuset* cpuset);

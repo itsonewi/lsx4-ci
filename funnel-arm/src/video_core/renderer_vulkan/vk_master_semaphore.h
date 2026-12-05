@@ -5,8 +5,11 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <deque>
+#include <mutex>
 #include <thread>
 #include <queue>
+#include <vector>
 #include "common/types.h"
 #include "video_core/renderer_vulkan/vk_common.h"
 
@@ -45,6 +48,14 @@ public:
         return semaphore.get();
     }
 
+    [[nodiscard]] bool UsesTimelineSemaphore() const noexcept {
+        return uses_timeline_semaphore;
+    }
+
+    // Returns a fence owned by the virtual-timeline fallback. The scheduler
+    // must attach it to the queue submission that completes `tick`.
+    [[nodiscard]] vk::Fence PrepareSubmitFence(u64 tick);
+
     void Refresh();
 
     void Wait(u64 tick);
@@ -58,8 +69,20 @@ public:
     }
 
 protected:
+    struct LegacyFencePoint {
+        u64 tick{};
+        vk::UniqueFence fence;
+    };
+
+    void RefreshLegacyLocked();
+
     const Instance& instance;
+    bool uses_timeline_semaphore{};
     vk::UniqueSemaphore semaphore;
+    std::deque<LegacyFencePoint> legacy_pending_fences;
+    std::vector<vk::UniqueFence> legacy_free_fences;
+    std::mutex legacy_fence_mutex;
+    std::condition_variable legacy_fence_cv;
     std::atomic<u64> gpu_tick{0};
     std::atomic<u64> current_tick{1};
     std::atomic_bool device_lost{false};

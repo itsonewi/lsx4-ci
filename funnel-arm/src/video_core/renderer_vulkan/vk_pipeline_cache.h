@@ -14,6 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -48,9 +49,12 @@ struct Info;
 
 namespace VideoCore {
 class BufferCache;
+class PageManager;
 }
 
 namespace Vulkan {
+
+struct ProgramHotThreadState;
 
 class Instance;
 class Scheduler;
@@ -106,12 +110,111 @@ struct AsyncPipelineCompileStats {
 [[nodiscard]] AsyncPipelineCompileStats GetAsyncPipelineCompileStats() noexcept;
 void ResetAsyncPipelineCompileStats() noexcept;
 
+// Last renderer-thread publication of the live pipeline/SRT residency classes.
+// The proof receiver reads only this lock-free copy: it never walks mutable
+// renderer containers from Android's broadcast thread.
+struct PipelineResidencyTelemetrySnapshot {
+    u64 sequence{};
+    u64 program_entries{};
+    u64 graphics_pipeline_entries{};
+    u64 compute_pipeline_entries{};
+    u64 new_pipelines{};
+    u64 shader_identity_entries{};
+    u64 srt_objects{};
+    u64 srt_retained_bytes{};
+    u64 descriptor_layouts{};
+    u64 push_descriptor_layouts{};
+    u64 legacy_descriptor_layouts{};
+    u64 descriptor_bindings{};
+    u64 max_descriptor_bindings{};
+    u64 max_push_descriptors{};
+    u64 max_update_after_bind_descriptors{};
+};
+
+[[nodiscard]] PipelineResidencyTelemetrySnapshot
+GetPipelineResidencyTelemetrySnapshot() noexcept;
+
+struct RendererCacheResidencyTelemetrySnapshot {
+    u64 sequence{};
+    u64 texture_guest_bytes{};
+    u64 texture_image_entries{};
+    u64 texture_image_view_entries{};
+    u64 texture_sampler_entries{};
+    u64 buffer_resident_bytes{};
+    u64 buffer_utility_bytes{};
+    u64 buffer_entries{};
+    u64 image_creations{};
+    u64 mutable_image_creations{};
+    u64 extended_usage_image_creations{};
+    u64 color_storage_image_creations{};
+    u64 depth_image_creations{};
+    u64 block_image_creations{};
+    u64 image_allocation_bytes{};
+    u64 max_image_allocation_bytes{};
+    u64 bounded_format_list_image_creations{};
+    u64 bounded_format_list_entries{};
+    u64 max_bounded_format_list_entries{};
+    u64 image_view_creations{};
+    u64 reinterpreted_image_view_creations{};
+    u64 storage_image_view_creations{};
+};
+
+void PublishRendererCacheResidencyTelemetry(
+    u64 texture_guest_bytes, u64 texture_image_entries,
+    u64 texture_image_view_entries, u64 texture_sampler_entries,
+    u64 buffer_resident_bytes, u64 buffer_utility_bytes,
+    u64 buffer_entries) noexcept;
+[[nodiscard]] RendererCacheResidencyTelemetrySnapshot
+GetRendererCacheResidencyTelemetrySnapshot() noexcept;
+
+struct UtilityRingUsageTelemetrySnapshot {
+    u64 capacity_bytes{};
+    u64 requested_bytes{};
+    u64 request_count{};
+    u64 max_request_bytes{};
+    u64 max_mapped_end{};
+    u64 wrap_count{};
+    u64 forced_wait_count{};
+    u64 failed_request_count{};
+};
+
+struct UploadReservationTelemetrySnapshot {
+    u64 transaction_count{};
+    u64 completed_transaction_count{};
+    u64 failed_transaction_count{};
+    u64 measurement_count{};
+    u64 retry_count{};
+    u64 full_span_candidate_bytes{};
+    u64 dirty_bytes{};
+    u64 avoided_bytes{};
+    u64 max_full_span_candidate_bytes{};
+    u64 max_dirty_bytes{};
+};
+
+struct RendererUtilityRingTelemetrySnapshot {
+    u64 sequence{};
+    UtilityRingUsageTelemetrySnapshot staging;
+    UtilityRingUsageTelemetrySnapshot stream;
+    UtilityRingUsageTelemetrySnapshot download;
+    UtilityRingUsageTelemetrySnapshot device;
+    UploadReservationTelemetrySnapshot upload_reservation;
+};
+
+void PublishRendererUtilityRingTelemetry(
+    const RendererUtilityRingTelemetrySnapshot& snapshot) noexcept;
+[[nodiscard]] RendererUtilityRingTelemetrySnapshot
+GetRendererUtilityRingTelemetrySnapshot() noexcept;
+
 struct Program {
     struct Module {
         vk::ShaderModule module;
         Shader::StageSpecialization spec;
         ShaderBinaryTier tier{ShaderBinaryTier::Optimized};
         u64 generation{1};
+        // A permutation can have different translated resource/output metadata.
+        // Keep it at a stable address: pipelines and hot-cache results retain
+        // Info pointers while the small-vector of modules may grow.
+        std::unique_ptr<Shader::Info> info{};
     };
     static constexpr size_t MaxPermutations = 8;
     using ModuleList = boost::container::small_vector<Module, MaxPermutations>;
@@ -125,7 +228,11 @@ struct Program {
         std::array<u32, Shader::NUM_USER_DATA_REGS> specialization_user_data{};
         u32 specialization_user_data_mask{};
         std::vector<u32> flattened_user_data{};
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        u64 runtime_info_identity{};
+#else
         Shader::RuntimeInfo runtime_info{};
+#endif
         Shader::Backend::Bindings binding_start{};
         Shader::SrtMemoryRanges srt_ranges{};
         std::vector<u8> srt_source_bytes{};
@@ -135,7 +242,11 @@ struct Program {
         bool valid{};
     };
     static constexpr size_t NumSpecializationSnapshotWays = 4;
-    static constexpr size_t NumSpecializationSnapshotSets = 512;
+    // Keep a small exact cache next to each shader program. The old 512-set
+    // table admitted 2,048 heap-backed snapshots per program, so a few
+    // hundred programs could retain several hundred thousand ~1 KiB records.
+    // The process-wide cache below supplies the second-level capacity.
+    static constexpr size_t NumSpecializationSnapshotSets = 32;
     static_assert((NumSpecializationSnapshotSets & (NumSpecializationSnapshotSets - 1)) == 0);
     static constexpr size_t NumSpecializationSnapshotSlots =
         NumSpecializationSnapshotWays * NumSpecializationSnapshotSets;
@@ -143,6 +254,11 @@ struct Program {
         specialization_snapshots{};
     std::array<u8, NumSpecializationSnapshotSets> specialization_snapshot_next_way{};
     size_t specialization_snapshot_count{};
+    // Exact number of this program's snapshots currently owned by the
+    // process-wide victim cache. It lets the hot primary-miss path prove that
+    // a global hash lookup cannot succeed without weakening any snapshot key,
+    // byte, generation, dirty-range or lifetime validation.
+    size_t srt_victim_snapshot_count{};
 
     [[nodiscard]] static size_t SpecializationSnapshotSet(const u64 identity_key) {
         u64 mixed = identity_key;
@@ -201,15 +317,74 @@ struct Program {
         : info{stage, l_stage, params} {}
 
     void AddPermut(vk::ShaderModule module, Shader::StageSpecialization&& spec,
+                   std::unique_ptr<Shader::Info> info,
                    ShaderBinaryTier tier = ShaderBinaryTier::Optimized) {
-        modules.emplace_back(module, std::move(spec), tier, 1);
+        ASSERT(info);
+        spec.info = info.get();
+        modules.emplace_back(
+            Module{module, std::move(spec), tier, 1, std::move(info)});
     }
 
     void InsertPermut(vk::ShaderModule module, Shader::StageSpecialization&& spec,
-                      size_t perm_idx,
+                      std::unique_ptr<Shader::Info> info, size_t perm_idx,
                       ShaderBinaryTier tier = ShaderBinaryTier::Optimized) {
+        ASSERT(info);
+        spec.info = info.get();
         modules.resize(std::max(modules.size(), perm_idx + 1));
-        modules[perm_idx] = {module, std::move(spec), tier, 1};
+        modules[perm_idx] =
+            Module{module, std::move(spec), tier, 1, std::move(info)};
+    }
+
+    Shader::Info& ActivatePermut(size_t perm_idx,
+                                 const Shader::ShaderParams& params,
+                                 const bool recycle_flattened_scratch = false) {
+        ASSERT(perm_idx < modules.size() && modules[perm_idx].info);
+        auto& selected = *modules[perm_idx].info;
+        selected.pgm_base = params.Base();
+        selected.user_data = params.user_data;
+        selected.flattened_ud_lease.reset();
+        if (recycle_flattened_scratch) {
+            // The selected permutation needs the exact freshly flattened
+            // payload, while Program::info only needs reusable storage for the
+            // next miss. Swapping preserves the payload byte-for-byte and
+            // returns the selected permutation's old allocation to the
+            // scratch instead of destroying it and reallocating on the next
+            // RefreshFlatBuf call.
+            selected.flattened_ud_buf.swap(info.flattened_ud_buf);
+        } else {
+            selected.flattened_ud_buf = std::move(info.flattened_ud_buf);
+        }
+        return selected;
+    }
+
+    Shader::Info& ActivateCachedPermut(
+        size_t perm_idx, const Shader::ShaderParams& params,
+        const std::vector<u32>& flattened_user_data) {
+        ASSERT(perm_idx < modules.size() && modules[perm_idx].info);
+        auto& selected = *modules[perm_idx].info;
+        selected.pgm_base = params.Base();
+        selected.user_data = params.user_data;
+        selected.flattened_ud_lease.reset();
+        // Cache hits already own the exact flattened payload. Copy it directly
+        // into the stable per-permutation Info so vector capacity is reused.
+        // Routing it through Program::info would allocate an intermediate
+        // vector and then destroy the selected permutation's previous storage
+        // on every shader-stage hit.
+        selected.flattened_ud_buf.assign(flattened_user_data.begin(),
+                                         flattened_user_data.end());
+        return selected;
+    }
+
+    Shader::Info& ActivateCachedPermutLease(
+        size_t perm_idx, const Shader::ShaderParams& params,
+        std::shared_ptr<const std::vector<u32>> flattened_user_data) {
+        ASSERT(perm_idx < modules.size() && modules[perm_idx].info);
+        ASSERT(flattened_user_data);
+        auto& selected = *modules[perm_idx].info;
+        selected.pgm_base = params.Base();
+        selected.user_data = params.user_data;
+        selected.flattened_ud_lease = std::move(flattened_user_data);
+        return selected;
     }
 };
 
@@ -217,7 +392,8 @@ class PipelineCache {
 public:
     explicit PipelineCache(const Instance& instance, Scheduler& scheduler,
                            AmdGpu::Liverpool* liverpool,
-                           VideoCore::BufferCache& buffer_cache);
+                           VideoCore::BufferCache& buffer_cache,
+                           VideoCore::PageManager& page_manager);
     ~PipelineCache();
 
     void WarmUp();
@@ -235,13 +411,40 @@ public:
     void InvalidateSrtSnapshots();
     void InvalidateShaderIdentityRange(VAddr address, u64 size);
     void InvalidateShaderIdentityReadbackRange(VAddr address, u64 size);
+    [[nodiscard]] bool BeginHleCleanBufferWrite(VAddr address,
+                                                u64 size) noexcept;
+    void EndHleCleanBufferWrite(VAddr address, u64 size) noexcept;
     void AdvanceShaderIdentitySubmit();
 
-    using Result = std::tuple<const Shader::Info*, vk::ShaderModule,
-                              std::optional<Shader::Gcn::FetchShaderData>, u64>;
-    Result GetProgram(Shader::Stage stage, Shader::LogicalStage l_stage,
-                      const Shader::ShaderParams& params, Shader::Backend::Bindings& binding,
-                      bool refresh_runtime_info = true);
+    struct Result {
+        const Shader::Info* info{};
+        vk::ShaderModule module{};
+        // D84 can borrow the immutable fetch-shader payload through the
+        // stable Program plus its permutation index. The default-OFF path
+        // keeps an owned copy so the previous result semantics remain
+        // available for a same-APK control.
+        std::optional<Shader::Gcn::FetchShaderData> owned_fetch_shader{};
+        const Program* fetch_shader_program{};
+        size_t fetch_shader_module_index{};
+        u64 hash{};
+        bool borrowed_fetch_shader{};
+
+        [[nodiscard]] const std::optional<Shader::Gcn::FetchShaderData>&
+        FetchShaderData() const {
+            if (!borrowed_fetch_shader) {
+                return owned_fetch_shader;
+            }
+            ASSERT(fetch_shader_program != nullptr);
+            ASSERT(fetch_shader_module_index < fetch_shader_program->modules.size());
+            return fetch_shader_program->modules[fetch_shader_module_index]
+                .spec.fetch_shader_data;
+        }
+    };
+    std::optional<Result> GetProgram(Shader::Stage stage, Shader::LogicalStage l_stage,
+                                     const Shader::ShaderParams& params,
+                                     Shader::Backend::Bindings& binding,
+                                     bool refresh_runtime_info = true,
+                                     ProgramHotThreadState* call_scope_program_hot_state = nullptr);
 
     std::optional<vk::ShaderModule> ReplaceShader(vk::ShaderModule module,
                                                   std::span<const u32> spv_code);
@@ -257,6 +460,26 @@ public:
 
 private:
     struct AsyncShaderPayload;
+
+    // Marker-on guest-backed shader metadata is read as one transaction from
+    // stage discovery through every SRT/fetch/tessellation snapshot. Nested
+    // GetShaderParams calls reuse the outer admission instead of recursively
+    // locking std::shared_timed_mutex.
+    class HleCleanBufferGuestReadScope final {
+    public:
+        explicit HleCleanBufferGuestReadScope(const PipelineCache& owner_);
+        ~HleCleanBufferGuestReadScope();
+
+        HleCleanBufferGuestReadScope(
+            const HleCleanBufferGuestReadScope&) = delete;
+        HleCleanBufferGuestReadScope& operator=(
+            const HleCleanBufferGuestReadScope&) = delete;
+
+    private:
+        const PipelineCache* owner{};
+        std::optional<std::shared_lock<std::shared_timed_mutex>> lock{};
+        bool active{};
+    };
 
     using BackgroundWarmUpInfos =
         std::array<std::unique_ptr<Shader::Info>, MaxShaderStages>;
@@ -288,6 +511,9 @@ private:
     void MarkHostPipelineCacheDirty();
     void ResetPipelineBuildState();
     void EnsureAsyncPipelineMode();
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    void MaybePublishResidencyTelemetry(bool force = false) noexcept;
+#endif
     void StartAsyncPipelineWorkers();
     void StopAsyncPipelineWorkers();
     void PublishAsyncPipelineResults();
@@ -305,8 +531,8 @@ private:
         GraphicsPipeline::SerializationSupport sdata, bool optimized);
     bool QueueAsyncComputePipeline(
         const ComputePipelineKey& key, const Shader::Info& info,
-        vk::ShaderModule module, ComputePipeline::SerializationSupport sdata,
-        bool optimized);
+        const std::array<u32, 3>& workgroup_size, vk::ShaderModule module,
+        ComputePipeline::SerializationSupport sdata, bool optimized);
     void AsyncPipelineWorker(std::stop_token stop_token, u32 worker_index);
     bool RefreshGraphicsKey(std::optional<AmdGpu::PrimitiveType> host_primitive_override);
     bool RefreshGraphicsStages(bool refresh_runtime_info = true);
@@ -321,7 +547,12 @@ private:
                                    Shader::Backend::Bindings& binding,
                                    std::shared_ptr<AsyncShaderPayload>*
                                        optimization_payload = nullptr);
-    const Shader::RuntimeInfo& BuildRuntimeInfo(Shader::Stage stage, Shader::LogicalStage l_stage);
+    const Shader::RuntimeInfo* BuildRuntimeInfo(Shader::Stage stage,
+                                                Shader::LogicalStage l_stage);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    [[nodiscard]] u64 InternRuntimeInfoIdentity(Shader::LogicalStage l_stage,
+                                                const Shader::RuntimeInfo& info);
+#endif
     bool CaptureSrtSourceBytes(std::span<const Shader::SrtMemoryRange> ranges,
                                std::vector<u8>& bytes) const;
     bool CaptureSrtBackingBytes(std::span<const Shader::SrtMemoryRange> ranges,
@@ -329,15 +560,20 @@ private:
     bool DoSrtSourceBytesMatch(std::span<const Shader::SrtMemoryRange> ranges,
                                std::span<const u8> source_bytes) const;
     bool AreSrtMemoryRangesGpuClean(std::span<const Shader::SrtMemoryRange> ranges) const;
-    Program::SpecializationSnapshot* FindSrtVictimSnapshot(const Program& program,
+    Program::SpecializationSnapshot* FindSrtVictimSnapshot(Program& program,
                                                            u64 identity_key);
     std::unique_ptr<Program::SpecializationSnapshot> RetainSrtVictimSnapshot(
-        const Program& program, std::unique_ptr<Program::SpecializationSnapshot> snapshot);
+        Program& program, std::unique_ptr<Program::SpecializationSnapshot> snapshot);
     const std::optional<Shader::Gcn::FetchShaderData>& ResolveFetchShader(
         Program& program, const Shader::Info& info);
     std::optional<Shader::TessellationDataConstantBuffer> ResolveTessConstants(
         const Shader::Info& info);
-    Shader::ShaderParams GetShaderParams(const u32* user_data, const u32* code);
+    std::optional<Shader::ShaderParams> GetShaderParams(
+        const u32* user_data, const u32* code, Shader::Stage stage);
+    [[nodiscard]] u64 WaitForStableHleCleanBufferRead() const noexcept;
+    [[nodiscard]] bool IsHleCleanBufferReadStable(u64 generation) const noexcept;
+    [[nodiscard]] bool RetainHleShaderReadResidency(VAddr address,
+                                                    u64 size);
     [[nodiscard]] bool WasCpuRangeInvalidatedSinceLocked(VAddr address, u64 size,
                                                          u64 sequence) const;
     [[nodiscard]] bool AreSrtMemoryRangesCpuStableSince(
@@ -349,6 +585,7 @@ private:
     Scheduler& scheduler;
     AmdGpu::Liverpool* liverpool;
     VideoCore::BufferCache* buffer_cache;
+    VideoCore::PageManager* page_manager;
     DescriptorHeap desc_heap;
     vk::UniquePipelineCache pipeline_cache;
     std::vector<u8> async_pipeline_cache_seed{};
@@ -366,6 +603,29 @@ private:
     tsl::robin_map<ComputePipelineKey, std::unique_ptr<ComputePipeline>> compute_pipelines;
     tsl::robin_map<GraphicsPipelineKey, std::unique_ptr<GraphicsPipeline>> graphics_pipelines;
     std::array<Shader::RuntimeInfo, MaxShaderStages> runtime_infos{};
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    // RuntimeInfo is rebuilt from zeroed register state. Keep exact byte
+    // representatives off the per-draw path and use their unique serials in
+    // the large TLS/SRT caches. Hash collisions are resolved by memcmp before
+    // a serial can be reused; eviction can therefore only cause a safe miss.
+    static constexpr size_t RuntimeInfoIdentitySetCount = 16;
+    static constexpr size_t RuntimeInfoIdentityWayCount = 4;
+    struct RuntimeInfoIdentityEntry {
+        Shader::RuntimeInfo info{};
+        u64 hash{};
+        u64 identity{};
+        bool valid{};
+    };
+    using RuntimeInfoIdentitySet =
+        std::array<RuntimeInfoIdentityEntry, RuntimeInfoIdentityWayCount>;
+    std::array<std::array<RuntimeInfoIdentitySet, RuntimeInfoIdentitySetCount>,
+               MaxShaderStages>
+        runtime_info_identity_cache{};
+    std::array<std::array<u8, RuntimeInfoIdentitySetCount>, MaxShaderStages>
+        runtime_info_identity_next_way{};
+    std::array<u64, MaxShaderStages> runtime_info_identities{};
+    u64 runtime_info_identity_sequence{};
+#endif
     std::array<const Shader::Info*, MaxShaderStages> infos{};
     std::array<vk::ShaderModule, MaxShaderStages> modules{};
     std::optional<Shader::Gcn::FetchShaderData> fetch_shader{};
@@ -381,7 +641,7 @@ private:
     std::optional<AmdGpu::PrimitiveType> last_graphics_primitive_override{};
     bool last_graphics_lookup_resolved{};
     u32 num_new_pipelines{};
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     struct GraphicsPipelineTelemetry {
         u64 lookups{};
         u64 refreshes{};
@@ -392,11 +652,15 @@ private:
         u64 refresh_failures{};
         u64 irrelevant_state_hits{};
         u64 user_data_only_refreshes{};
+        u64 structural_signature_reuses{};
         u64 last_logged_generation_miss{};
         u64 last_logged_dirty_program{};
         u64 last_logged_dirty_user_data{};
         u64 last_logged_dirty_other{};
     } graphics_pipeline_telemetry{};
+    u32 residency_telemetry_last_new_pipelines{};
+    u64 residency_telemetry_refreshes{};
+    bool residency_telemetry_initialized{};
 #endif
 
     u64 srt_snapshot_lookups{};
@@ -409,15 +673,23 @@ private:
     u64 srt_snapshot_primary_hits{};
     u64 srt_snapshot_victim_lookups{};
     u64 srt_snapshot_victim_hits{};
+    u64 srt_snapshot_victim_owner_skips{};
     u64 srt_snapshot_identity_misses{};
     u64 srt_snapshot_identity_mismatches{};
     u64 srt_snapshot_victim_insertions{};
     u64 srt_snapshot_victim_replacements{};
     u64 srt_snapshot_victim_evictions{};
+    u64 srt_snapshot_capacity_rejections{};
+    size_t srt_snapshot_object_count{};
+    size_t srt_snapshot_retained_bytes{};
     bool immutable_srt_snapshot_cache_enabled{};
+    bool stable_srt_epoch_hit_enabled{};
+    bool program_hot_exact_multiversion_enabled{};
+    bool program_hot_mru_probe_enabled{};
+    u64 stable_srt_epoch_hits{};
     mutable std::vector<u8> srt_backing_validation_scratch{};
     struct SrtVictimKey {
-        const Program* program{};
+        Program* program{};
         u64 identity_key{};
 
         friend bool operator==(const SrtVictimKey&, const SrtVictimKey&) = default;
@@ -434,6 +706,7 @@ private:
         std::unique_ptr<Program::SpecializationSnapshot> snapshot{};
         bool referenced{};
     };
+    static constexpr size_t MaxSrtSnapshotObjects = 32768;
     static constexpr size_t MaxSrtVictimSnapshots = 8192;
     tsl::robin_map<SrtVictimKey, SrtVictimEntry, SrtVictimKeyHash> srt_snapshot_victims{};
     std::deque<SrtVictimKey> srt_snapshot_victim_clock{};
@@ -470,11 +743,20 @@ private:
     static constexpr size_t ShaderIdentityInvalidationHistorySize = 4096;
     bool shader_identity_cache_enabled{};
     bool immutable_shader_identity_cache_enabled{};
+    bool shader_signature_word_prefilter_enabled{};
     tsl::robin_map<VAddr, ShaderIdentityMetadata> shader_identity_cache;
     std::array<ShaderIdentityInvalidation, ShaderIdentityInvalidationHistorySize>
         shader_identity_invalidation_history{};
     // Lock-free publication for the overwhelmingly common "nothing changed" lookup path.
     std::atomic<u64> shader_identity_published_generation{};
+    bool async_shader_retranslation_disabled{};
+    bool hle_clean_buffer_guard_enabled{};
+    std::atomic<u64> hle_clean_buffer_write_generation{};
+    std::atomic<u32> hle_clean_buffer_active_writers{};
+    mutable std::shared_timed_mutex hle_clean_buffer_shader_scan_mutex;
+    mutable std::atomic<u64> hle_clean_buffer_scan_watchdogs{};
+    tsl::robin_map<VAddr, u64> hle_shader_read_residency_max_size{};
+    std::vector<std::pair<VAddr, u64>> hle_shader_read_residency_leases{};
     u64 shader_identity_submits{};
     u64 shader_identity_lookups{};
     u64 shader_identity_hits{};
@@ -525,6 +807,7 @@ private:
     struct AsyncComputePayload {
         ComputePipelineKey key{};
         const Shader::Info* info{};
+        std::array<u32, 3> workgroup_size{};
         vk::ShaderModule module{};
         ComputePipeline::SerializationSupport sdata{};
     };
@@ -534,7 +817,6 @@ private:
     struct AsyncPipelineJob {
         AsyncPipelinePayload payload{};
         AsyncPipelineTier tier{AsyncPipelineTier::Fast};
-        std::chrono::steady_clock::time_point queued_at{};
     };
     struct AsyncGraphicsResult {
         std::shared_ptr<AsyncGraphicsPayload> payload{};
@@ -604,8 +886,10 @@ private:
     std::jthread async_shader_worker{};
     std::deque<AsyncPipelineJob> async_pipeline_jobs{};
     std::deque<AsyncPipelineResult> async_pipeline_results{};
+    std::atomic_bool async_pipeline_results_ready{false};
     std::deque<std::shared_ptr<AsyncShaderPayload>> async_shader_jobs{};
     std::deque<AsyncShaderResult> async_shader_results{};
+    std::atomic_bool async_shader_results_ready{false};
     std::unordered_set<GraphicsPipelineKey> pending_fast_graphics_pipelines{};
     std::unordered_set<GraphicsPipelineKey> pending_optimized_graphics_pipelines{};
     std::unordered_set<ComputePipelineKey> pending_fast_compute_pipelines{};

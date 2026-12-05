@@ -60,6 +60,11 @@ void FsrRcasInputH(inout AH1 r, inout AH1 g, inout AH1 b) { }
 
 void CurrFilter(AU2 pos)
 {
+    // Dispatches cover 16x16 regions. Output extents such as 480x270 and
+    // 960x544 are not always multiples of 16, so explicitly discard the tail.
+    if (pos.x >= Sample.y || pos.y >= Sample.z)
+        return;
+
     #if SAMPLE_EASU
     AH3 c;
     FsrEasuH(c, pos, Const0, Const1, Const2, Const3);

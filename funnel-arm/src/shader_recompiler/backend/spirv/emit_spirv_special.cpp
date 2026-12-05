@@ -1,11 +1,55 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstdlib>
+
 #include "shader_recompiler/backend/spirv/emit_spirv_instructions.h"
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
 #include "shader_recompiler/ir/debug_print.h"
 
 namespace Shader::Backend::SPIRV {
+
+namespace {
+
+bool DiagnosticForceVertexAttr0FromPosition() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("EXECUTOR_DIAGNOSTIC_VS_ATTR0_FROM_POSITION");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled;
+}
+
+void ForceVertexAttr0FromPosition(EmitContext& ctx) {
+    if (!DiagnosticForceVertexAttr0FromPosition() || ctx.stage != Stage::Vertex ||
+        ctx.l_stage != LogicalStage::Vertex ||
+        !ctx.info.stores.GetAny(IR::Attribute::Position0) ||
+        !ctx.info.stores.GetAny(IR::Attribute::Param0) ||
+        ctx.output_params[0].num_components == 0) {
+        return;
+    }
+
+    const Id type{ctx.F32[1]};
+    const Id position{ctx.OpLoad(ctx.F32[4], ctx.output_position)};
+    const Id x{ctx.OpCompositeExtract(type, position, 0u)};
+    const Id y{ctx.OpCompositeExtract(type, position, 1u)};
+    const Id w{ctx.OpCompositeExtract(type, position, 3u)};
+    const Id half{ctx.ConstF32(0.5f)};
+    const Id uv_x{ctx.OpFAdd(type, ctx.OpFMul(type, ctx.OpFDiv(type, x, w), half), half)};
+    const Id uv_y{ctx.OpFAdd(type, ctx.OpFMul(type, ctx.OpFDiv(type, y, w), half), half)};
+
+    EmitSetAttribute(ctx, IR::Attribute::Param0, uv_x, 0u);
+    if (ctx.output_params[0].num_components > 1) {
+        EmitSetAttribute(ctx, IR::Attribute::Param0, uv_y, 1u);
+    }
+    if (ctx.output_params[0].num_components > 2) {
+        EmitSetAttribute(ctx, IR::Attribute::Param0, ctx.f32_zero_value, 2u);
+    }
+    if (ctx.output_params[0].num_components > 3) {
+        EmitSetAttribute(ctx, IR::Attribute::Param0, ctx.ConstF32(1.0f), 3u);
+    }
+}
+
+} // namespace
 
 void EmitPrologue(EmitContext& ctx) {
     if (ctx.stage == Stage::Fragment) {
@@ -72,10 +116,15 @@ void EmitEpilogue(EmitContext& ctx) {
     if (ctx.stage == Stage::Vertex && ctx.runtime_info.vs_info.clip_disable) {
         ConvertPositionToClipSpace(ctx);
     }
+    ForceVertexAttr0FromPosition(ctx);
 }
 
 void EmitDiscard(EmitContext& ctx) {
-    ctx.OpDemoteToHelperInvocationEXT();
+    if (ctx.profile.supported_spirv >= 0x00010600) {
+        ctx.OpDemoteToHelperInvocationEXT();
+    } else {
+        ctx.OpKill();
+    }
 }
 
 void EmitDiscardCond(EmitContext& ctx, Id condition) {
@@ -84,8 +133,12 @@ void EmitDiscardCond(EmitContext& ctx, Id condition) {
     ctx.OpSelectionMerge(merge_label, spv::SelectionControlMask::MaskNone);
     ctx.OpBranchConditional(condition, kill_label, merge_label);
     ctx.AddLabel(kill_label);
-    ctx.OpDemoteToHelperInvocationEXT();
-    ctx.OpBranch(merge_label);
+    if (ctx.profile.supported_spirv >= 0x00010600) {
+        ctx.OpDemoteToHelperInvocationEXT();
+        ctx.OpBranch(merge_label);
+    } else {
+        ctx.OpKill();
+    }
     ctx.AddLabel(merge_label);
 }
 

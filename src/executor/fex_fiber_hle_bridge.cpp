@@ -13,11 +13,11 @@ namespace Executor::Fex {
 namespace {
 
 constexpr std::array<std::string_view, 5> ContextReplacingFiberNids{
-    "a0LLrZWac0M",
-    "PFT2S-tJ7Uk",
-    "B0ZX2hx9DMw",
-    "avfGJ94g36Q",
-    "ZqhZFuzKT6U",
+    "a0LLrZWac0M", // sceFiberRun
+    "PFT2S-tJ7Uk", // sceFiberSwitch
+    "B0ZX2hx9DMw", // sceFiberReturnToThread
+    "avfGJ94g36Q", // sceFiberRunImpl / TraceFiberRunImpl
+    "ZqhZFuzKT6U", // sceFiberSwitchImpl / TraceFiberSwitchImpl
 };
 
 void FillCpuFrameFromFexContext(const Lsx4FexGuestContextV3& context,
@@ -30,11 +30,11 @@ void FillCpuFrameFromFexContext(const Lsx4FexGuestContextV3& context,
     frame.gs_origin = context.gs_base;
     frame.dispatch_phase = 0;
 
-
-
-
-
-
+    // V3 exposes only the low 128 bits of each vector. They are useful to the
+    // HLE snapshot, but Commit() deliberately does not mark XMM_VALID: applying
+    // a saved low half while retaining an unrelated live YMM upper half would
+    // create a state which never existed. Until the ABI carries full FP/x87 and
+    // YMM state, adapter import preserves the complete currently-live FP state.
     if ((context.context_flags & LSX4_FEX_CONTEXT_XMM_VALID) != 0) {
         frame.simd_control = context.mxcsr;
         for (std::size_t index = 0; index < frame.vectors.size(); ++index) {
@@ -60,7 +60,7 @@ Lsx4FexGuestContextV3 MakeCommitContext(
     return context;
 }
 
-}
+} // namespace
 
 bool IsContextReplacingFiberNid(const std::string_view name) noexcept {
     return std::find(ContextReplacingFiberNids.begin(), ContextReplacingFiberNids.end(), name) !=
@@ -103,10 +103,10 @@ ScopedFiberHleContextBridge::ScopedFiberHleContextBridge(
         Lsx4::Translation::IntegerRegister::Stack)] = guest_rsp + sizeof(std::uint64_t);
     continuation_state_.dispatch_phase = 0;
 
-
-
-
-
+    // Preserve a containing publisher when a synthetic caller nests the port.
+    // Production enters this bridge only at FEX HLE depth one, where both are
+    // normally empty. The replacement bit is thread-local, so it is explicitly
+    // saved and restored together with the two storage pointers.
     inherited_replacement_request_ =
         Lsx4::Translation::ConsumeLiveStateReplacementRequest();
     previous_live_storage_ =
@@ -160,4 +160,4 @@ std::int32_t ScopedFiberHleContextBridge::Commit() noexcept {
     return status_;
 }
 
-}
+} // namespace Executor::Fex

@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <cstddef>
+
 namespace Core::Loader {
 class SymbolsResolver;
 }
@@ -10,6 +12,7 @@ class SymbolsResolver;
 namespace Libraries::Piglet {
 
 void RegisterLib(Core::Loader::SymbolsResolver* sym);
+bool PrewarmAndroidPigletDlsymHleTargets(std::size_t* materialized_count);
 void* ResolveSymbolByName(const char* name);
 void SetGuestSwapExpected(bool enabled, const char* reason);
 

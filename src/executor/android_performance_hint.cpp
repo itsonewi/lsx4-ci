@@ -35,9 +35,9 @@
 namespace Executor::AndroidPerformanceHint {
 namespace {
 
-
-
-
+// sceGnmSubmitDone is the guest producer-cycle boundary. Present cadence is
+// unsuitable here because retained/reused frames may be presented at 60 Hz
+// while the guest producer is running below its target.
 constexpr std::int64_t FullRateProducerCycleDurationNs = 16'666'667;
 constexpr std::int64_t RelaxedProducerCycleDurationNs = 33'333'333;
 constexpr std::int64_t MaximumReportedProducerCycleDurationNs = 1'000'000'000;
@@ -222,11 +222,11 @@ CriticalThreadRole ClassifyCriticalThread(std::string_view name) {
     if (lowered.find("gpucomm") != std::string::npos) {
         return CriticalThreadRole::GpuCommand;
     }
-
-
-
-
-
+    // Linux truncates /proc/<pid>/task/<tid>/comm to 15 characters, so
+    // UnityGfxDeviceWorker is observed as UnityGfxDeviceW. Match the stable
+    // engine-role prefix and keep it separate from GpuComm: both participate
+    // in the frame's latency chain and selecting only the busier one leaves
+    // the other outside the ADPF session.
     if (lowered.starts_with("unitygfx")) {
         return CriticalThreadRole::GraphicsWorker;
     }
@@ -439,9 +439,9 @@ void ApplyCriticalThreadScheduling(State& state, const ThreadSet& threads) {
         if (!state.original_uclamp_min.contains(tid)) {
             state.original_uclamp_min.emplace(tid, current_uclamp_min);
         }
-
-
-
+        // Treat the LSX4 value as a floor. OEM game modes can already assign a
+        // stronger boost, and replacing that value with 512 would be a
+        // self-inflicted performance regression.
         const std::uint32_t target_uclamp_min =
             std::max(current_uclamp_min, CriticalThreadUclampMin);
         errno = 0;
@@ -521,12 +521,12 @@ bool CreateSession(State& state, const ThreadSet& threads) {
 
 void RefreshThreads(State& state,
                     const std::chrono::steady_clock::time_point now) {
-
-
-
-
-
-
+    // A rejected session is still subject to the refresh cadence.  Some
+    // vendor implementations expose the ADPF API but reject every session;
+    // retrying from each present turns the fallback path into a hot loop that
+    // scans /proc/self/task, allocates the candidate set and logs a warning
+    // once per frame.  Keep retrying so transient service failures recover,
+    // but never faster than ThreadRefreshPeriod.
     if (now < state.next_thread_refresh) {
         return;
     }
@@ -563,7 +563,7 @@ void RefreshThreads(State& state,
 
 #endif
 
-}
+} // namespace
 
 void SetFullRate60HzTarget(const bool enabled) noexcept {
     const std::int64_t target = enabled ? FullRateProducerCycleDurationNs
@@ -699,10 +699,10 @@ void ReportProducerCycleComplete() noexcept {
 }
 
 void ReportFramePresented() noexcept {
-
-
+    // Compatibility for the PS5 renderer. The PS4 renderer reports its guest
+    // producer boundary explicitly from sceGnmSubmitDone instead.
     MaintainSessionThreads();
     ReportProducerCycleComplete();
 }
 
-}
+} // namespace Executor::AndroidPerformanceHint

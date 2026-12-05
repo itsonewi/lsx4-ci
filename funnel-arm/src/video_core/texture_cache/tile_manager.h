@@ -27,12 +27,15 @@ public:
         vk::Buffer buffer{};
         VmaAllocation allocation{};
         u64 bucket{};
+        u64 capacity{};
         bool reused{};
+        bool recording_reused{};
     };
     struct Result {
         vk::Buffer buffer{};
         u32 offset{};
         ScratchBuffer scratch{};
+        u64 recording_tick{};
     };
 
     explicit TileManager(const Vulkan::Instance& instance, Vulkan::Scheduler& scheduler,
@@ -50,7 +53,9 @@ private:
 
     vk::Pipeline GetTilingPipeline(const ImageInfo& info, bool is_tiler);
     ScratchBuffer GetScratchBuffer(u32 size);
+    ScratchBuffer GetDetileScratchBuffer(u32 size, u64 recording_tick);
     void RetireScratchBuffer(ScratchBuffer scratch);
+    void RetireDetileScratchBuffer(ScratchBuffer scratch, u64 recording_tick);
 
 private:
     const Vulkan::Instance& instance;

@@ -245,6 +245,7 @@ void ExecutorGnmCaptureRecordShader(u32 stage, u64 hash, u64 guest_addr, u32 cod
 void ExecutorReplaySetActive(bool active);
 bool ExecutorReplayActive();
 bool ExecutorReplayForcePsConst();
+bool ExecutorDiagnosticForcePsConstSolid();
 void ExecutorReplayWaitGpuIdle();
 bool ExecutorReplayIsRelocated(u64 addr);
 u64 ExecutorReplayRelocate(u64 addr);

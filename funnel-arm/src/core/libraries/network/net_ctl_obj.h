@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <array>
 #include <mutex>
 #include "common/types.h"
 
@@ -34,6 +35,10 @@ public:
 public:
     std::array<NetCtlCallbackForNpToolkit, 8> nptool_callbacks{};
     std::array<NetCtlCallback, 8> callbacks{};
+    std::array<bool, 8> nptool_callback_pending{};
+    std::array<bool, 8> callback_pending{};
+    bool connection_state_initialized = false;
+    bool last_connected = false;
     std::mutex m_mutex;
 };
 }

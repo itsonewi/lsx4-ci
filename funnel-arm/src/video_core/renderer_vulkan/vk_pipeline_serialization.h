@@ -19,7 +19,7 @@ void RegisterShaderMeta(const Shader::Info& info,
 void RegisterShaderBinary(std::vector<u32>&& spv, u64 pgm_hash, size_t perm_idx,
                           ShaderBinaryTier tier);
 [[nodiscard]] bool LoadShaderBinary(std::vector<u32>& spv, u64 pgm_hash,
-                                    size_t perm_idx,
+                                    size_t perm_idx, u32 max_spirv_version,
                                     ShaderBinaryTier* loaded_tier = nullptr);
 [[nodiscard]] bool IsShaderBinaryTierKnownInvalid(u64 pgm_hash, size_t perm_idx,
                                                   ShaderBinaryTier tier);

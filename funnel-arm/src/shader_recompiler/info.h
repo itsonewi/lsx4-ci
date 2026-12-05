@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <memory>
 #include <span>
 #include <vector>
 #include <boost/container/static_vector.hpp>
@@ -121,6 +122,11 @@ struct Info : InfoPersistent {
 
     std::span<const u32> user_data;
     std::vector<u32> flattened_ud_buf;
+    // Exact ProgramHot hits may lease an immutable flattened payload instead
+    // of copying it into flattened_ud_buf on every stage refresh.  The owned
+    // vector remains the miss/rebuild storage and is also retained as the
+    // allocation-capacity fallback.
+    std::shared_ptr<const std::vector<u32>> flattened_ud_lease;
     PersistentSrtInfo srt_info;
 
     AttributeFlags loads{};
@@ -140,6 +146,8 @@ struct Info : InfoPersistent {
     bool uses_lane_id{};
     bool uses_group_quad{};
     bool uses_group_ballot{};
+    bool uses_group_vote{};
+    bool uses_subgroup_ops{};
     IR::Type shared_types{};
     bool uses_fp16{};
     bool uses_fp64{};
@@ -160,7 +168,19 @@ struct Info : InfoPersistent {
 
     template <typename T>
     inline T ReadUdSharp(u32 sharp_idx) const noexcept {
-        return *reinterpret_cast<const T*>(&flattened_ud_buf[sharp_idx]);
+        const auto flattened = FlattenedUserData();
+        constexpr size_t SharpDwords =
+            (sizeof(T) + sizeof(u32) - 1) / sizeof(u32);
+        ASSERT(sharp_idx <= flattened.size() &&
+               SharpDwords <= flattened.size() - sharp_idx);
+        return *reinterpret_cast<const T*>(&flattened[sharp_idx]);
+    }
+
+    [[nodiscard]] std::span<const u32> FlattenedUserData() const noexcept {
+        if (flattened_ud_lease) {
+            return *flattened_ud_lease;
+        }
+        return flattened_ud_buf;
     }
 
     template <typename T>
@@ -215,6 +235,7 @@ struct Info : InfoPersistent {
         if (memory_ranges) {
             memory_ranges->clear();
         }
+        flattened_ud_lease.reset();
         flattened_ud_buf.resize(srt_info.flattened_bufsize_dw);
         ASSERT(flattened_ud_buf.size() >= NUM_USER_DATA_REGS);
         std::fill(flattened_ud_buf.begin() + NUM_USER_DATA_REGS, flattened_ud_buf.end(), 0u);

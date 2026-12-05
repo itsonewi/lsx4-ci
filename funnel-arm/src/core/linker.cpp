@@ -1,9 +1,11 @@
+#include "executor/optional_host_import.h"
 // SPDX-FileCopyrightText: Copyright 2025-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "common/alignment.h"
 #include "common/arch.h"
 #include "common/assert.h"
+#include "common/cpu_tuning_policy.h"
 #include "common/config.h"
 #include "common/elf_info.h"
 #include "common/logging/log.h"
@@ -34,12 +36,13 @@
 #include <signal.h>
 #include <sys/mman.h>
 #endif
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 #include <android/log.h>
 extern "C" int executor_lsx4_android_run_main_entry(std::uint64_t entry_addr,
                                                        void* params,
                                                        void* exit_func);
 extern "C" int executor_lsx4_probe_env_newline_icall_table(std::uint64_t mono_base);
+extern "C" int executor_lsx4_probe_mono_aot_get_method(std::uint64_t address);
 extern "C" void executor_conformance_note_reloc_audit(std::uint64_t relative,
                                                        std::uint64_t imagebase_addends,
                                                        std::uint64_t icall_hits,
@@ -48,7 +51,11 @@ extern "C" int executor_lsx4_patch_stack_chk_calls(void* module_base, std::size_
                                                        std::uint64_t stack_chk_plt,
                                                        const char* module_name);
 extern "C" void executor_lsx4_android_register_guest_gc_sideband_range(
-    const void* base, std::size_t size, const char* label) __attribute__((weak));
+    const void* base, std::size_t size, const char* label) LSX4_OPTIONAL_HOST_IMPORT;
+extern "C" int executor_lsx4_android_register_box64_module_segments(void* module)
+    LSX4_OPTIONAL_HOST_IMPORT;
+extern "C" int executor_lsx4_android_patch_box64_hle_imports(void* module)
+    LSX4_OPTIONAL_HOST_IMPORT;
 
 static bool ExecutorGcGuestRootsMarkerEnabled() {
     static const bool enabled = [] {
@@ -66,6 +73,19 @@ static bool ExecutorGcGuestRootsMarkerEnabled() {
 static bool ExecutorVerboseLinkerTraceEnabled() {
     const char* env = std::getenv("EXECUTOR_VERBOSE_LINKER_TRACE");
     return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
+}
+
+static bool ExecutorPluginRelocationTraceEnabled() {
+    static const bool enabled = [] {
+        std::FILE* marker = std::fopen(
+            "/data/data/app.lsx4.android/files/lsx4-home/run-trace-plugin-relocs", "r");
+        if (marker == nullptr) {
+            return false;
+        }
+        std::fclose(marker);
+        return true;
+    }();
+    return enabled;
 }
 
 static void ExecutorAuditLibcFamilyOwner(const char* nid, const char* importer,
@@ -141,7 +161,7 @@ namespace Core {
 
 static void ExecutorLinkerTrace(const char* stage, const std::filesystem::path& path,
                                 const std::string& detail = {}) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (!ExecutorVerboseLinkerTraceEnabled()) {
         return;
     }
@@ -178,7 +198,7 @@ static PS4_SYSV_ABI void* RunMainEntry [[noreturn]] (EntryParams* params) {
 }
 #else
 static PS4_SYSV_ABI void* RunMainEntry(EntryParams* params) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (params != nullptr) {
         const int rc = executor_lsx4_android_run_main_entry(
             params->entry_addr, params, reinterpret_cast<void*>(ProgramExitFunc));
@@ -333,6 +353,7 @@ s32 Linker::LoadModule(const std::filesystem::path& elf_name, bool is_dynamic) {
     ExecutorLinkerTrace("emplace_begin", elf_name,
                         std::string("next_index=") + std::to_string(m_modules.size()));
     m_modules.emplace_back(std::move(module));
+    PublishModuleAddressSnapshotLocked();
     ExecutorLinkerTrace("emplace_done", elf_name,
                         std::string("index=") + std::to_string(m_modules.size() - 1));
 
@@ -345,17 +366,63 @@ s32 Linker::LoadModule(const std::filesystem::path& elf_name, bool is_dynamic) {
 s32 Linker::LoadAndStartModule(const std::filesystem::path& path, u64 args, const void* argp,
                                int* pRes) {
     u32 handle = FindByName(path);
-    if (handle != -1) {
-        return handle;
-    }
-    handle = LoadModule(path, true);
-    if (handle == -1) {
-        return -1;
+    const bool newly_loaded = handle == static_cast<u32>(-1);
+    if (newly_loaded) {
+        handle = LoadModule(path, true);
+        if (handle == static_cast<u32>(-1)) {
+            return -1;
+        }
     }
     auto* module = GetModule(handle);
-    RelocateAnyImports(module);
+    if (module == nullptr) {
+        return -1;
+    }
+    const auto lifecycle = module->lifecycle_state.load(std::memory_order_acquire);
+    if (lifecycle == Module::LifecycleState::Started) {
+        return handle;
+    }
+    if (lifecycle == Module::LifecycleState::Starting) {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        __android_log_print(
+            ANDROID_LOG_ERROR, "LSX4Native",
+            "[EXECUTOR_DYNAMIC_MODULE_TRANSACTION] stage=lifecycle "
+            "result=already_starting path=%s handle=0x%x",
+            path.string().c_str(), handle);
+#endif
+        return -1;
+    }
 
-    if (module->tls.image_size != 0) {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    if (executor_lsx4_android_register_box64_module_segments != nullptr) {
+        const int register_status =
+            executor_lsx4_android_register_box64_module_segments(module);
+        if (register_status != 0) {
+            __android_log_print(
+                ANDROID_LOG_ERROR, "LSX4Native",
+                "[EXECUTOR_DYNAMIC_MODULE_TRANSACTION] stage=publish_exec_ranges "
+                "result=failed path=%s handle=0x%x status=%d",
+                path.string().c_str(), handle, register_status);
+            return -1;
+        }
+    }
+#endif
+    RelocateAnyImports(module);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    if (executor_lsx4_android_patch_box64_hle_imports != nullptr) {
+        const int patch_status =
+            executor_lsx4_android_patch_box64_hle_imports(module);
+        if (patch_status != 0) {
+            __android_log_print(
+                ANDROID_LOG_ERROR, "LSX4Native",
+                "[EXECUTOR_DYNAMIC_MODULE_TRANSACTION] stage=patch_hle_imports "
+                "result=failed path=%s handle=0x%x status=%d",
+                path.string().c_str(), handle, patch_status);
+            return -1;
+        }
+    }
+#endif
+
+    if (newly_loaded && module->tls.image_size != 0) {
         AdvanceGenerationCounter();
     }
 
@@ -365,27 +432,64 @@ s32 Linker::LoadAndStartModule(const std::filesystem::path& path, u64 args, cons
     if (pRes) {
         *pRes = ret;
     }
+    if (module->lifecycle_state.load(std::memory_order_acquire) !=
+        Module::LifecycleState::Started) {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        __android_log_print(
+            ANDROID_LOG_ERROR, "LSX4Native",
+            "[EXECUTOR_DYNAMIC_MODULE_TRANSACTION] stage=lifecycle "
+            "result=transport_failed path=%s handle=0x%x status=%d",
+            path.string().c_str(), handle, ret);
+#endif
+        return -1;
+    }
 
     return handle;
 }
 
+void Linker::PublishModuleAddressSnapshotLocked() {
+    auto snapshot = std::make_unique<ModuleAddressSnapshot>();
+    snapshot->modules.reserve(m_modules.size());
+    for (const auto& module : m_modules) {
+        snapshot->modules.push_back(module.get());
+    }
+    const ModuleAddressSnapshot* const published = snapshot.get();
+    m_module_address_snapshots.emplace_back(std::move(snapshot));
+    m_module_address_snapshot.store(published, std::memory_order_release);
+}
+
 Module* Linker::FindByAddress(VAddr address) {
-    for (auto& module : m_modules) {
+    // Guest unwind may reach this lookup from the host signal context.  A
+    // mutex would deadlock if the signal interrupted LoadModule, while reading
+    // m_modules directly races its vector reallocation.  LoadModule therefore
+    // publishes immutable append-only snapshots and retains every generation.
+    const ModuleAddressSnapshot* const snapshot =
+        m_module_address_snapshot.load(std::memory_order_acquire);
+    if (snapshot == nullptr) {
+        return nullptr;
+    }
+    for (Module* const module : snapshot->modules) {
         const VAddr base = module->GetBaseAddress();
         if (address >= base && address < base + module->aligned_base_size) {
-            return module.get();
+            return module;
         }
     }
     return nullptr;
 }
 
 void Linker::Relocate(Module* module) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     const bool executor_trace_mono_rela =
         module && module->file.filename().string() == "mono-ps4.sprx";
     u64 executor_relative_count = 0;
     u64 executor_relative_imagebase_addend_count = 0;
     u64 executor_icall_rela_hits = 0;
+    const std::string executor_module_name = module ? module->file.filename().string() : "";
+    const bool executor_trace_plugin_rela =
+        ExecutorPluginRelocationTraceEnabled() &&
+        (executor_module_name == "SavedGames.prx" ||
+         executor_module_name == "UnityNpToolkit.prx" ||
+         executor_module_name == "libSceNpToolkit.prx");
 #endif
     module->ForEachRelocation([&](elf_relocation* rel, u32 i, bool is_jmp_rel) {
         const u32 num_relocs = module->dynamic_info.relocation_table_size / sizeof(elf_relocation);
@@ -409,7 +513,7 @@ void Linker::Relocate(Module* module) {
 
         switch (type) {
         case R_X86_64_RELATIVE: {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             if (executor_trace_mono_rela) {
                 ++executor_relative_count;
                 constexpr u64 kMonoTypeNamesOff = 0x1f5130;
@@ -424,7 +528,7 @@ void Linker::Relocate(Module* module) {
             }
 #endif
             rel_value = rel_base_virtual_addr + addend;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             constexpr s64 kLinkedImageBase = 0x100000000ll;
             if (addend >= kLinkedImageBase &&
                 static_cast<u64>(addend - kLinkedImageBase) < module->aligned_base_size) {
@@ -499,7 +603,48 @@ void Linker::Relocate(Module* module) {
             LOG_INFO(Core_Linker, "UNK type {:#010x} rel symbol : {:#010x}", type, symbol);
         }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        if (executor_trace_plugin_rela && is_jmp_rel) {
+            const auto hash = rel_raw_name.find('#');
+            const std::string nid = hash == std::string::npos ? rel_raw_name
+                                                              : rel_raw_name.substr(0, hash);
+            std::string human;
+            if (const auto aeronid = AeroLib::FindByNid(nid.c_str())) {
+                human = aeronid->name ? aeronid->name : "";
+            }
+            std::string hle_name;
+            const bool native_hle = rel_value != 0 &&
+                                    AeroLib::IsAndroidX64NativeHleStub(rel_value, &hle_name);
+            const u64 stub_base = AeroLib::GetAndroidX64ZeroStubSlabBase();
+            const u64 stub_size = AeroLib::GetAndroidX64ZeroStubSlabSize();
+            const bool low_stub = rel_value >= stub_base && rel_value < stub_base + stub_size;
+            __android_log_print(
+                ANDROID_LOG_INFO, "LSX4Native",
+                "[EXECUTOR_PLUGIN_RELOC] module=%s index=%u raw=%s nid=%s human=%s "
+                "resolvedName=%s address=0x%llx resolved=%u lowStub=%u nativeHle=%u hle=%s",
+                executor_module_name.c_str(), i, rel_raw_name.empty() ? "-" : rel_raw_name.c_str(),
+                nid.empty() ? "-" : nid.c_str(), human.empty() ? "-" : human.c_str(),
+                rel_name.empty() ? "-" : rel_name.c_str(),
+                static_cast<unsigned long long>(rel_value), rel_is_resolved ? 1u : 0u,
+                low_stub ? 1u : 0u, native_hle ? 1u : 0u,
+                hle_name.empty() ? "-" : hle_name.c_str());
+            if (std::FILE* trace = std::fopen(
+                    "/data/data/app.lsx4.android/files/executor-plugin-relocs.log", "a")) {
+                std::fprintf(
+                    trace,
+                    "module=%s index=%u raw=%s nid=%s human=%s resolvedName=%s "
+                    "address=0x%llx resolved=%u lowStub=%u nativeHle=%u hle=%s\n",
+                    executor_module_name.c_str(), i,
+                    rel_raw_name.empty() ? "-" : rel_raw_name.c_str(),
+                    nid.empty() ? "-" : nid.c_str(), human.empty() ? "-" : human.c_str(),
+                    rel_name.empty() ? "-" : rel_name.c_str(),
+                    static_cast<unsigned long long>(rel_value), rel_is_resolved ? 1u : 0u,
+                    low_stub ? 1u : 0u, native_hle ? 1u : 0u,
+                    hle_name.empty() ? "-" : hle_name.c_str());
+                std::fclose(trace);
+            }
+        }
+
         if (executor_trace_mono_rela && is_jmp_rel && ExecutorVerboseLinkerTraceEnabled()) {
             const u64 plt_guess = rel_base_virtual_addr + 0xe0ull + static_cast<u64>(i) * 0x10ull;
             std::string nid_name;
@@ -526,7 +671,7 @@ void Linker::Relocate(Module* module) {
 #endif
 
         if (rel_is_resolved) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             u64 old_value = 0;
             std::memcpy(&old_value, reinterpret_cast<void*>(rel_virtual_addr), sizeof(old_value));
             const bool cusa_plt_probe =
@@ -560,7 +705,7 @@ void Linker::Relocate(Module* module) {
             }
 #endif
             std::memcpy(reinterpret_cast<void*>(rel_virtual_addr), &rel_value, sizeof(rel_value));
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             const bool imported_stack_chk_fail =
                 is_jmp_rel && (rel_raw_name.find("Ou3iL1abvng") != std::string::npos ||
                                rel_raw_name.find("__stack_chk_fail") != std::string::npos ||
@@ -600,7 +745,7 @@ void Linker::Relocate(Module* module) {
             LOG_INFO(Core_Linker, "Function not patched! {}", rel_name);
         }
     });
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (executor_trace_mono_rela) {
         constexpr u64 kLinkedImageBase = 0x100000000ull;
         constexpr u64 kMonoBase = 0x803190000ull;
@@ -679,7 +824,7 @@ const Module* Linker::FindExportedModule(const ModuleInfo& module, const Library
     return it == m_modules.end() ? nullptr : it->get();
 }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 static bool IsAndroidGuestLibcSurfaceName(const std::string& name) {
     return name == "libc" || name == "libSceLibcInternal";
 }
@@ -707,6 +852,22 @@ static const Loader::SymbolRecord* FindAndroidGuestLibcExport(
         }
     }
     return nullptr;
+}
+
+static const Loader::SymbolRecord* FindAndroidKernelUnityHleAlias(
+    const Loader::SymbolsResolver& symbols, const Loader::SymbolResolver& requested) {
+    if (requested.library != "libkernel_unity" && requested.module != "libkernel_unity") {
+        return nullptr;
+    }
+
+    Loader::SymbolResolver alias = requested;
+    if (alias.library == "libkernel_unity") {
+        alias.library = "libkernel";
+    }
+    if (alias.module == "libkernel_unity") {
+        alias.module = "libkernel";
+    }
+    return symbols.FindSymbol(alias);
 }
 
 static const Loader::SymbolRecord* FindAndroidMonoExportRelaxed(const Module& candidate,
@@ -778,8 +939,14 @@ bool Linker::Resolve(const std::string& name, Loader::SymbolType sym_type, Modul
     sr.library_version = library->version;
     sr.module = module->name;
     sr.type = sym_type;
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    const bool executor_trace_kernel_sync_nid =
+        std::getenv("EXECUTOR_LIGHT_ORACLE") != nullptr &&
+        (sr.name == "4czppHBiriw" || sr.name == "JTvBflhYazQ" ||
+         sr.name == "IOnSvHzqu6A" || sr.name == "7uhBFWRAS60");
+#endif
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (sr.name == "f7uOxY9mM1U" && sym_type != Loader::SymbolType::Function) {
         return_info->name = "__stack_chk_guard";
         return_info->virtual_address =
@@ -800,7 +967,7 @@ bool Linker::Resolve(const std::string& name, Loader::SymbolType sym_type, Modul
     }
 #endif
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (sym_type == Loader::SymbolType::Object) {
         if (const Loader::SymbolRecord* object_record = m_hle_symbols.FindSymbol(sr);
             object_record != nullptr && object_record->virtual_address != 0) {
@@ -821,7 +988,7 @@ bool Linker::Resolve(const std::string& name, Loader::SymbolType sym_type, Modul
     }
 #endif
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     const bool guest_owned_libc_allocator =
         sym_type == Loader::SymbolType::Function && Core::AeroLib::ExecutorUseRealLibcAlloc() &&
         Core::AeroLib::IsLibcAllocFamilyNid(sr.name.c_str());
@@ -920,12 +1087,32 @@ bool Linker::Resolve(const std::string& name, Loader::SymbolType sym_type, Modul
     }
 #endif
 
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    // Prefer-HLE changes resolver order only when a real HLE implementation
+    // exists. Required executor overrides above remain authoritative, while a
+    // missing HLE symbol still falls through to the loaded guest module.
+    if (Common::GetCpuTuningPolicy().hle_mode == 1) {
+        if (const auto* preferred_hle = m_hle_symbols.FindSymbol(sr);
+            preferred_hle != nullptr && preferred_hle->virtual_address != 0) {
+            *return_info = *preferred_hle;
+            if (sym_type == Loader::SymbolType::Function) {
+                const u64 x64_stub = Core::AeroLib::GetAndroidX64HleStubForNative(
+                    return_info->name.c_str(), preferred_hle->virtual_address);
+                if (x64_stub != 0) {
+                    return_info->virtual_address = x64_stub;
+                }
+            }
+            Core::Devtools::Widget::ModuleList::AddModule(sr.library);
+            return true;
+        }
+    }
+#endif
     const auto* p = FindExportedModule(*module, *library);
     if (p && p->export_sym.GetSize() > 0) {
         const auto* record = p->export_sym.FindSymbol(sr);
         if (record) {
             *return_info = *record;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             if (sr.name == "WqHfqjSXV0k" || sr.name == "8GjM2JWuepQ") {
                 {
                     Loader::SymbolResolver hr = sr;
@@ -970,6 +1157,13 @@ bool Linker::Resolve(const std::string& name, Loader::SymbolType sym_type, Modul
                                     "mono_add_internal_call=0x%llx",
                                     static_cast<unsigned long long>(hrec->virtual_address));
                             }
+                            break;
+                        }
+                    }
+                    hr.name = "6t5G5dYpMVg";
+                    for (const auto& candidate : m_modules) {
+                        if (const auto* hrec = FindAndroidMonoExportRelaxed(*candidate, hr)) {
+                            executor_lsx4_probe_mono_aot_get_method(hrec->virtual_address);
                             break;
                         }
                     }
@@ -1074,13 +1268,14 @@ bool Linker::Resolve(const std::string& name, Loader::SymbolType sym_type, Modul
                 return true;
             }
 #endif
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             const bool is_locale_export_frontier =
                 sr.module == "libc" &&
                 (sr.name == "9rMML086SEE" || sr.name == "hEQ2Yi4PJXA");
-            if (ExecutorVerboseLinkerTraceEnabled() &&
+            if ((ExecutorVerboseLinkerTraceEnabled() || executor_trace_kernel_sync_nid) &&
                 (sr.name == "-pnj3-7a6QA" || sr.library == "mono-ps4" ||
-                 sr.module == "mono-ps4" || is_locale_export_frontier)) {
+                 sr.module == "mono-ps4" || is_locale_export_frontier ||
+                 executor_trace_kernel_sync_nid)) {
                 __android_log_print(
                     ANDROID_LOG_INFO, "LSX4Native",
                     "[EXECUTOR_LINK_RESOLVE] source=export importer=%s nid=%s lib=%s mod=%s "
@@ -1090,7 +1285,7 @@ bool Linker::Resolve(const std::string& name, Loader::SymbolType sym_type, Modul
                     p->file.string().c_str());
             }
 #endif
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             ExecutorAuditLibcFamilyOwner(sr.name.c_str(), m->file.string().c_str(), "export",
                                          "guest-libc", return_info->virtual_address);
 #endif
@@ -1098,7 +1293,7 @@ bool Linker::Resolve(const std::string& name, Loader::SymbolType sym_type, Modul
         }
     }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (sr.library == "mono-ps4" || sr.module == "mono-ps4") {
         for (const auto& candidate : m_modules) {
             const auto* record = FindAndroidMonoExportRelaxed(*candidate, sr);
@@ -1127,7 +1322,7 @@ bool Linker::Resolve(const std::string& name, Loader::SymbolType sym_type, Modul
     }
 #endif
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (std::getenv("EXECUTOR_LIVE_EBOOT_LIBC_COMPARE_SPLIT") != nullptr &&
         sr.library == "libc" && sr.module == "libc" &&
         std::filesystem::path(m->file).filename() == "eboot.bin" &&
@@ -1170,11 +1365,29 @@ bool Linker::Resolve(const std::string& name, Loader::SymbolType sym_type, Modul
     }
 #endif
 
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    // Prefer-LLE is stricter than Auto: if the requested guest module is
+    // loaded but does not export this symbol, do not silently replace that
+    // missing LLE entry with HLE. If no guest module exists, HLE remains the
+    // only viable system implementation. Required executor ABI interposers
+    // above are intentionally unaffected.
+    if (Common::GetCpuTuningPolicy().hle_mode == 2 && p != nullptr) {
+        return false;
+    }
+#endif
+
     const auto* record = m_hle_symbols.FindSymbol(sr);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    bool used_kernel_unity_alias = false;
+    if (record == nullptr) {
+        record = FindAndroidKernelUnityHleAlias(m_hle_symbols, sr);
+        used_kernel_unity_alias = record != nullptr;
+    }
+#endif
     if (record) {
         *return_info = *record;
         Core::Devtools::Widget::ModuleList::AddModule(sr.library);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         if (sym_type == Loader::SymbolType::Function && record->virtual_address != 0) {
             const u64 x64_stub = Core::AeroLib::GetAndroidX64HleStubForNative(
                 return_info->name.c_str(), record->virtual_address);
@@ -1191,9 +1404,19 @@ bool Linker::Resolve(const std::string& name, Loader::SymbolType sym_type, Modul
                 return_info->virtual_address = x64_stub;
             }
         }
-        if (ExecutorVerboseLinkerTraceEnabled() &&
+        if (used_kernel_unity_alias &&
+            (ExecutorVerboseLinkerTraceEnabled() || executor_trace_kernel_sync_nid)) {
+            __android_log_print(
+                ANDROID_LOG_INFO, "LSX4Native",
+                "[EXECUTOR_LINK_RESOLVE] source=hle_kernel_unity_alias importer=%s nid=%s "
+                "lib=%s mod=%s addr=0x%llx name=%s",
+                m->file.string().c_str(), sr.name.c_str(), sr.library.c_str(), sr.module.c_str(),
+                static_cast<unsigned long long>(return_info->virtual_address),
+                return_info->name.c_str());
+        }
+        if ((ExecutorVerboseLinkerTraceEnabled() || executor_trace_kernel_sync_nid) &&
             (sr.name == "-pnj3-7a6QA" || sr.library == "mono-ps4" ||
-             sr.module == "mono-ps4")) {
+             sr.module == "mono-ps4" || executor_trace_kernel_sync_nid)) {
             __android_log_print(
                 ANDROID_LOG_INFO, "LSX4Native",
                 "[EXECUTOR_LINK_RESOLVE] source=hle importer=%s nid=%s lib=%s mod=%s addr=0x%llx",
@@ -1201,7 +1424,7 @@ bool Linker::Resolve(const std::string& name, Loader::SymbolType sym_type, Modul
                 static_cast<unsigned long long>(return_info->virtual_address));
         }
 #endif
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         ExecutorAuditLibcFamilyOwner(sr.name.c_str(), m->file.string().c_str(), "hle",
                                      "upstream-hle", return_info->virtual_address);
 #endif
@@ -1218,11 +1441,12 @@ bool Linker::Resolve(const std::string& name, Loader::SymbolType sym_type, Modul
     }
     LOG_WARNING(Core_Linker, "Linker: Stub resolved {} as {} (lib: {}, mod: {})", sr.name,
                 return_info->name, library->name, module->name);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorAuditLibcFamilyOwner(sr.name.c_str(), m->file.string().c_str(), "stub", "stub",
                                  return_info->virtual_address);
-    if (ExecutorVerboseLinkerTraceEnabled() &&
-        (sr.name == "-pnj3-7a6QA" || sr.library == "mono-ps4" || sr.module == "mono-ps4")) {
+    if ((ExecutorVerboseLinkerTraceEnabled() || executor_trace_kernel_sync_nid) &&
+        (sr.name == "-pnj3-7a6QA" || sr.library == "mono-ps4" || sr.module == "mono-ps4" ||
+         executor_trace_kernel_sync_nid)) {
         __android_log_print(
             ANDROID_LOG_INFO, "LSX4Native",
             "[EXECUTOR_LINK_RESOLVE] source=stub importer=%s nid=%s lib=%s mod=%s addr=0x%llx "
@@ -1256,7 +1480,7 @@ void* Linker::TlsGetAddr(u64 module_index, u64 offset) {
     Module* module = m_modules[module_index - 1].get();
     if (!addr) {
         const u32 init_image_size = module->tls.init_image_size;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         const size_t tls_size = module->tls.image_size ? module->tls.image_size : 1;
         const size_t alloc_size = Common::AlignUp(tls_size, size_t{0x1000});
         u8* dest = reinterpret_cast<u8*>(mmap(nullptr, alloc_size, PROT_READ | PROT_WRITE,
@@ -1287,7 +1511,7 @@ void* Linker::TlsGetAddr(u64 module_index, u64 offset) {
 void* Linker::AllocateTlsForThread(bool is_primary) {
     static constexpr size_t TcbSize = 0x40;
     static constexpr size_t TlsAllocAlign = 0x20;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     static constexpr size_t AndroidTlsTcbPrefix = 16_KB;
 #else
     static constexpr size_t AndroidTlsTcbPrefix = 0;
@@ -1302,7 +1526,7 @@ void* Linker::AllocateTlsForThread(bool is_primary) {
         const size_t tls_aligned = Common::AlignUp(total_tls_size, 16_KB);
         const int ret = Libraries::Kernel::sceKernelMapNamedFlexibleMemory(
             &addr_out, tls_aligned, 3, 0, "SceKernelPrimaryTcbTls");
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         if (ret == 0) {
             addr_out = reinterpret_cast<u8*>(addr_out) + AndroidTlsTcbPrefix;
         } else {
@@ -1324,7 +1548,7 @@ void* Linker::AllocateTlsForThread(bool is_primary) {
         ASSERT_MSG(ret == 0, "Unable to allocate TLS+TCB for the primary thread");
 #endif
     } else {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         const size_t host_aligned = Common::AlignUp(total_tls_size, 16_KB);
         void* raw_addr = mmap(nullptr, host_aligned, PROT_READ | PROT_WRITE,
                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -1341,7 +1565,7 @@ void* Linker::AllocateTlsForThread(bool is_primary) {
         }
 #endif
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (addr_out) {
         const size_t rooted_size = Common::AlignUp(total_tls_size, 16_KB);
         void* rooted_base = reinterpret_cast<u8*>(addr_out) - AndroidTlsTcbPrefix;
@@ -1362,7 +1586,7 @@ void* Linker::AllocateTlsForThread(bool is_primary) {
 }
 
 void Linker::FreeTlsForNonPrimaryThread(void* pointer, size_t dynamic_size) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (dynamic_size != 0) {
         const size_t alloc_size = Common::AlignUp(dynamic_size, size_t{0x1000});
         if (ExecutorGcGuestRootsMarkerEnabled()) {

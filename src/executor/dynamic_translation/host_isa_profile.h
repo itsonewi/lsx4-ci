@@ -61,13 +61,13 @@ struct HardwareTsoAttempt {
 
 [[nodiscard]] const HostIsaProfile& GetHostIsaProfile() noexcept;
 [[nodiscard]] std::uint32_t CurrentThreadSveVectorBytes() noexcept;
-
-
-
-
-
+/*
+ * PR_SET_MEM_MODEL is a per-thread contract.  This deliberately isn't cached:
+ * every host thread that is about to execute hardware-TSO FEX code must call
+ * it (or prove that the thread is already in TSO mode).
+ */
 [[nodiscard]] HardwareTsoAttempt TryEnableHardwareTsoForCurrentThread() noexcept;
-
+/* Restores DEFAULT only when the preceding probe changed this thread. */
 void RestoreHardwareTsoAfterProbe(const HardwareTsoAttempt& attempt) noexcept;
 
 }

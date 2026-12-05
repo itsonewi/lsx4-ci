@@ -11,15 +11,15 @@
 
 namespace Executor::Fex {
 
-
-
+// The two implementation entry points and the three public fiber entry points
+// are the only HLE targets which may replace the running guest context.
 [[nodiscard]] bool IsContextReplacingFiberNid(std::string_view name) noexcept;
 
-
-
-
-
-
+// Publishes an adapter-owned FEX context through the existing CpuFrame live-state
+// port for one fiber HLE invocation. The CpuFrames are members of this scoped
+// object, so no pointer escapes the callback. Commit() consumes a requested
+// replacement and hands it back to the adapter with set_guest_context; the
+// adapter remains the sole owner of the non-local resume/epoch transition.
 class ScopedFiberHleContextBridge final {
 public:
     ScopedFiberHleContextBridge(const Lsx4FexBackendApiV3* api,
@@ -39,10 +39,10 @@ public:
         return status_;
     }
 
-
-
-
-
+    // Must be called after the native HLE target returns, while still inside
+    // the first-level adapter callback. A successful context replacement does
+    // not jump here: the adapter observes its context epoch after validating
+    // the ordinary HLE result and selects its ResumeContext path.
     [[nodiscard]] std::int32_t Commit() noexcept;
 
     static constexpr std::uint32_t CommitContextFlags =
@@ -65,4 +65,4 @@ private:
     bool finished_{};
 };
 
-}
+} // namespace Executor::Fex

@@ -4,6 +4,9 @@
 #include "executor/dynamic_translation/host_isa_profile.h"
 
 #include <cerrno>
+#if defined(__APPLE__) && defined(__aarch64__)
+#include <sys/sysctl.h>
+#endif
 
 #if defined(__ANDROID__) && defined(__aarch64__)
 #include <android/log.h>
@@ -37,8 +40,42 @@ constexpr std::uint64_t Bit(const HostOsFeature feature) noexcept {
     return static_cast<std::uint64_t>(feature);
 }
 
+#if defined(__APPLE__) && defined(__aarch64__)
+HostIsaProfile DetectAppleHostIsaProfile() noexcept {
+    HostIsaProfile profile{};
+    struct Feature { const char* key; HostIsaFeature bit; };
+    constexpr Feature features[] = {
+        {"hw.optional.arm.FEAT_LSE", HostIsaFeature::Lse},
+        {"hw.optional.arm.FEAT_FlagM", HostIsaFeature::FlagM},
+        {"hw.optional.arm.FEAT_FlagM2", HostIsaFeature::FlagM2},
+        {"hw.optional.arm.FEAT_LRCPC", HostIsaFeature::Lrcpc},
+        {"hw.optional.arm.FEAT_LRCPC2", HostIsaFeature::Ilrcpc},
+        {"hw.optional.arm.FEAT_AES", HostIsaFeature::Aes},
+        {"hw.optional.arm.FEAT_PMULL", HostIsaFeature::Pmull},
+        {"hw.optional.arm.FEAT_SHA1", HostIsaFeature::Sha1},
+        {"hw.optional.arm.FEAT_SHA256", HostIsaFeature::Sha2},
+        {"hw.optional.arm.FEAT_CRC32", HostIsaFeature::Crc32},
+        {"hw.optional.arm.FEAT_AFP", HostIsaFeature::Afp},
+        {"hw.optional.arm.FEAT_FCMA", HostIsaFeature::Fcma},
+        {"hw.optional.arm.FEAT_FRINTTS", HostIsaFeature::Frintts},
+    };
+    const int saved_errno=errno;
+    for (const auto& feature : features) {
+        int value=0; size_t bytes=sizeof(value);
+        if (sysctlbyname(feature.key,&value,&bytes,nullptr,0)==0 && bytes==sizeof(value) && value==1)
+            profile.features |= Bit(feature.bit);
+    }
+    errno=saved_errno;
+    // No Linux HWCAP bits, SVE context, or per-thread hardware TSO are claimed.
+    return profile;
+}
+#endif
+
 HostIsaProfile DetectHostIsaProfile() noexcept {
     HostIsaProfile profile{};
+#if defined(__APPLE__) && defined(__aarch64__)
+    return DetectAppleHostIsaProfile();
+#endif
 #if defined(__ANDROID__) && defined(__aarch64__)
     profile.hwcap = getauxval(AT_HWCAP);
 #if defined(AT_HWCAP2)
@@ -206,8 +243,8 @@ HardwareTsoAttempt TryEnableHardwareTsoForCurrentThread() noexcept {
         attempt.set_result =
             prctl(PR_SET_MEM_MODEL, PR_SET_MEM_MODEL_TSO, 0, 0, 0);
         attempt.set_errno = attempt.set_result == -1 ? errno : 0;
-
-
+        // A successful SET is authoritative.  Some always-TSO kernels may
+        // continue to report DEFAULT from the diagnostic GET afterwards.
         attempt.enabled = attempt.set_result == 0;
         if (attempt.enabled) {
             errno = 0;

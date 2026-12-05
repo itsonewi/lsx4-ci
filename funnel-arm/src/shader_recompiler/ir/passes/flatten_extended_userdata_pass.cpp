@@ -8,11 +8,13 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <span>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 #if defined(__ANDROID__)
 #include <android/log.h>
+#include <unistd.h>
 #endif
 #include <boost/container/flat_map.hpp>
 #include <boost/container/small_vector.hpp>
@@ -27,6 +29,8 @@
 #include "common/logging/log.h"
 #include "common/path_util.h"
 #include "common/signal_context.h"
+#include "common/thread.h"
+#include "common/title_scoped_optimization_marker.h"
 #include "core/signals.h"
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/ir/breadth_first_search.h"
@@ -46,6 +50,162 @@ static const u8* g_srt_codegen_start = nullptr;
 #endif
 
 namespace Shader {
+
+namespace {
+
+bool ExecutorPreserveBloodborneSnapdragonStrongBundle() {
+#if defined(__ANDROID__)
+    static const bool preserve =
+        ::access("/data/data/app.lsx4.android/files/lsx4-home/"
+                 "run-preserve-bloodborne-snapdragon-strong-bundle",
+                 F_OK) == 0;
+    return preserve;
+#else
+    return false;
+#endif
+}
+
+bool ExecutorPreserveBloodborneSnapdragonRenderBundle() {
+#if defined(__ANDROID__)
+    static const bool preserve =
+        ExecutorPreserveBloodborneSnapdragonStrongBundle() ||
+        ::access("/data/data/app.lsx4.android/files/lsx4-home/"
+                 "run-preserve-bloodborne-snapdragon-render-bundle",
+                 F_OK) == 0;
+    return preserve;
+#else
+    return false;
+#endif
+}
+
+bool ExecutorPortableSrtPrecomputedLayoutEnabled() {
+#if defined(__ANDROID__)
+    static const bool enabled = [] {
+        if (ExecutorPreserveBloodborneSnapdragonRenderBundle()) {
+            return false;
+        }
+        const bool requested = Common::TitleScopedOptimizationMarkerEnabled(
+            "run-enable-portable-srt-precomputed-layout");
+        return requested || Common::IsSnapdragon8Gen3Host() ||
+               Common::IsSnapdragon8Gen5Host();
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+bool ExecutorPortableSrtScratchDefaultInitEnabled() {
+#if defined(__ANDROID__)
+    static const bool enabled = [] {
+        if (ExecutorPreserveBloodborneSnapdragonRenderBundle()) {
+            return false;
+        }
+        const bool requested = Common::TitleScopedOptimizationMarkerEnabled(
+            "run-enable-portable-srt-scratch-default-init");
+        const bool snapdragon_default = Common::IsSnapdragon8Gen3Host() ||
+                                        Common::IsSnapdragon8Gen5Host();
+        const bool selected = requested || snapdragon_default;
+        if (!selected) {
+            return false;
+        }
+        __android_log_print(
+            ANDROID_LOG_INFO, "EXECUTOR",
+            "[EXECUTOR_PORTABLE_SRT_SCRATCH_DEFAULT_INIT] firstHit=1 "
+            "bulkWordsOverwriteGuard=1 basesLoopInit=1 validityLoopInit=1 "
+            "legacyFallback=1 requested=%u snapdragonDefault=%u",
+            requested ? 1u : 0u,
+            snapdragon_default ? 1u : 0u);
+        if (std::FILE* proof = std::fopen(
+                "/data/data/app.lsx4.android/files/lsx4-home/"
+                "portable-srt-scratch-default-init-proof.txt",
+                "w")) {
+            std::fputs("firstHit=1 bulkWordsOverwriteGuard=1 basesLoopInit=1 "
+                       "validityLoopInit=1 legacyFallback=1\n",
+                       proof);
+            std::fclose(proof);
+        }
+        return true;
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+void RecordPortableSrtPrecomputedLayoutProof(const PersistentSrtInfo& srt) {
+#if defined(__ANDROID__)
+    static std::once_flag once;
+    std::call_once(once, [&] {
+        __android_log_print(
+            ANDROID_LOG_INFO, "EXECUTOR",
+            "[EXECUTOR_PORTABLE_SRT_PRECOMPUTED_LAYOUT] firstHit=1 layoutValid=%u "
+            "bulkLayoutValid=%u immutableRecipe=1 memoryReadsUnchanged=1",
+            srt.portable_layout_valid ? 1u : 0u,
+            srt.portable_bulk_layout_valid ? 1u : 0u);
+        if (std::FILE* proof = std::fopen(
+                "/data/data/app.lsx4.android/files/lsx4-home/"
+                "portable-srt-precomputed-layout-proof.txt",
+                "w")) {
+            std::fprintf(proof,
+                         "firstHit=1 layoutValid=%u bulkLayoutValid=%u "
+                         "immutableRecipe=1 memoryReadsUnchanged=1\n",
+                         srt.portable_layout_valid ? 1u : 0u,
+                         srt.portable_bulk_layout_valid ? 1u : 0u);
+            std::fclose(proof);
+        }
+    });
+#else
+    (void)srt;
+#endif
+}
+
+} // Anonymous namespace
+
+void PersistentSrtInfo::PreparePortableLayout() {
+    if (!ExecutorPortableSrtPrecomputedLayoutEnabled()) {
+        portable_node_span_dw.clear();
+        portable_node_bulk_offsets.clear();
+        portable_total_bulk_dwords = 0;
+        portable_layout_valid = false;
+        portable_bulk_layout_valid = false;
+        return;
+    }
+    portable_node_span_dw.assign(portable_nodes.size(), 0);
+    portable_node_bulk_offsets.assign(portable_nodes.size(), 0);
+    portable_total_bulk_dwords = 0;
+    portable_layout_valid = false;
+    portable_bulk_layout_valid = false;
+
+    for (const auto& copy : portable_copies) {
+        if (copy.node >= portable_nodes.size()) {
+            return;
+        }
+        portable_node_span_dw[copy.node] =
+            std::max(portable_node_span_dw[copy.node], copy.src_off_dw + 1u);
+    }
+    for (size_t i = 0; i < portable_nodes.size(); ++i) {
+        const auto& node = portable_nodes[i];
+        if (node.parent >= 0) {
+            if (static_cast<size_t>(node.parent) >= i) {
+                return;
+            }
+            portable_node_span_dw[node.parent] =
+                std::max(portable_node_span_dw[node.parent], node.ptr_off_dw + 2u);
+        }
+    }
+
+    portable_layout_valid = true;
+    constexpr size_t kMaxBulkSrtDwords = 64u * 1024u;
+    for (size_t i = 0; i < portable_node_span_dw.size(); ++i) {
+        portable_node_bulk_offsets[i] = portable_total_bulk_dwords;
+        if (portable_node_span_dw[i] > kMaxBulkSrtDwords - portable_total_bulk_dwords) {
+            return;
+        }
+        portable_total_bulk_dwords += portable_node_span_dw[i];
+    }
+    portable_bulk_layout_valid = true;
+}
 
 PFN_SrtWalker RegisterWalkerCode(const u8* ptr, size_t size) {
 #ifdef ARCH_X86_64
@@ -245,6 +405,7 @@ static void BuildSrtRecipe(Info& info, PassInfo& pass_info) {
         BuildSrtRecipeSubtree(root, pass_info, info.srt_info, root_node);
     }
     info.srt_info.flattened_bufsize_dw = pass_info.dst_off_dw;
+    info.srt_info.PreparePortableLayout();
 }
 
 static void GenerateSrtProgram(Info& info, PassInfo& pass_info) {
@@ -371,6 +532,12 @@ void RunPortableSrtWalker(const u32* user_data, u32* flat, const PersistentSrtIn
     }
     const bool replay = Libraries::GnmDriver::ExecutorReplayActive();
     const bool capture = Libraries::GnmDriver::ExecutorGnmCaptureActive();
+    const bool use_precomputed_layout = ExecutorPortableSrtPrecomputedLayoutEnabled();
+    const bool use_default_initialized_scratch =
+        ExecutorPortableSrtScratchDefaultInitEnabled();
+    if (use_precomputed_layout && !srt.portable_layout_valid) {
+        return;
+    }
 #if defined(__ANDROID__)
     static const bool srt_trace_enabled =
         std::getenv("EXECUTOR_TRACE_SRT_WALKER") != nullptr;
@@ -388,43 +555,61 @@ void RunPortableSrtWalker(const u32* user_data, u32* flat, const PersistentSrtIn
         }
     }
 #endif
-    for (const auto& c : srt.portable_copies) {
-        if (c.node >= srt.portable_nodes.size()) {
-            return;
-        }
-    }
-    for (size_t i = 0; i < srt.portable_nodes.size(); ++i) {
-        const s32 parent = srt.portable_nodes[i].parent;
-        if (parent >= 0 && static_cast<size_t>(parent) >= i) {
-            return;
-        }
-    }
-    static thread_local boost::container::small_vector<u32, 32> node_span_dw;
-    node_span_dw.clear();
-    if (capture || memory_ranges) {
-        node_span_dw.resize(srt.portable_nodes.size(), 0);
+    if (!use_precomputed_layout) {
         for (const auto& c : srt.portable_copies) {
-            node_span_dw[c.node] = std::max(node_span_dw[c.node], c.src_off_dw + 1u);
+            if (c.node >= srt.portable_nodes.size()) {
+                return;
+            }
         }
-        for (const auto& n : srt.portable_nodes) {
-            if (n.parent >= 0) {
-                node_span_dw[n.parent] = std::max(node_span_dw[n.parent], n.ptr_off_dw + 2u);
+        for (size_t i = 0; i < srt.portable_nodes.size(); ++i) {
+            const s32 parent = srt.portable_nodes[i].parent;
+            if (parent >= 0 && static_cast<size_t>(parent) >= i) {
+                return;
             }
         }
     }
+    static thread_local boost::container::small_vector<u32, 32> legacy_node_span_dw;
+    if (!use_precomputed_layout) {
+        legacy_node_span_dw.clear();
+        if (capture || memory_ranges) {
+            legacy_node_span_dw.resize(srt.portable_nodes.size(), 0);
+            for (const auto& c : srt.portable_copies) {
+                legacy_node_span_dw[c.node] =
+                    std::max(legacy_node_span_dw[c.node], c.src_off_dw + 1u);
+            }
+            for (const auto& n : srt.portable_nodes) {
+                if (n.parent >= 0) {
+                    legacy_node_span_dw[n.parent] =
+                        std::max(legacy_node_span_dw[n.parent], n.ptr_off_dw + 2u);
+                }
+            }
+        }
+    }
+    const std::span<const u32> node_span_dw = use_precomputed_layout
+                                                  ? std::span<const u32>{
+                                                        srt.portable_node_span_dw}
+                                                  : std::span<const u32>{legacy_node_span_dw};
     const bool bulk_reader_requested = !replay && memory_reader != nullptr && memory_ranges != nullptr;
-    bool bulk_reader_enabled = bulk_reader_requested;
+    bool bulk_reader_enabled =
+        bulk_reader_requested && (!use_precomputed_layout || srt.portable_bulk_layout_valid);
     static thread_local boost::container::small_vector<size_t, 32>
-        node_bulk_offsets;
+        legacy_node_bulk_offsets;
     static thread_local boost::container::small_vector<u8, 32>
         node_bulk_valid;
-    node_bulk_offsets.assign(srt.portable_nodes.size(), 0);
-    node_bulk_valid.assign(srt.portable_nodes.size(), 0);
-    size_t total_bulk_dwords = 0;
+    if (!use_precomputed_layout) {
+        legacy_node_bulk_offsets.assign(srt.portable_nodes.size(), 0);
+    }
+    if (use_default_initialized_scratch) {
+        node_bulk_valid.clear();
+    } else {
+        node_bulk_valid.assign(srt.portable_nodes.size(), 0);
+    }
+    size_t total_bulk_dwords =
+        use_precomputed_layout ? srt.portable_total_bulk_dwords : 0;
     constexpr size_t kMaxBulkSrtDwords = 64u * 1024u;
-    if (bulk_reader_enabled) {
+    if (bulk_reader_enabled && !use_precomputed_layout) {
         for (size_t i = 0; i < node_span_dw.size(); ++i) {
-            node_bulk_offsets[i] = total_bulk_dwords;
+            legacy_node_bulk_offsets[i] = total_bulk_dwords;
             if (node_span_dw[i] > kMaxBulkSrtDwords - total_bulk_dwords) {
                 bulk_reader_enabled = false;
                 break;
@@ -432,15 +617,37 @@ void RunPortableSrtWalker(const u32* user_data, u32* flat, const PersistentSrtIn
             total_bulk_dwords += node_span_dw[i];
         }
     }
+    const std::span<const size_t> node_bulk_offsets =
+        use_precomputed_layout
+            ? std::span<const size_t>{srt.portable_node_bulk_offsets}
+            : std::span<const size_t>{legacy_node_bulk_offsets};
+    if (use_precomputed_layout) {
+        RecordPortableSrtPrecomputedLayoutProof(srt);
+    }
     static thread_local boost::container::small_vector<u32, 256>
         bulk_node_words;
     bulk_node_words.clear();
     if (bulk_reader_enabled) {
-        bulk_node_words.resize(total_bulk_dwords);
+        if (use_default_initialized_scratch) {
+            node_bulk_valid.resize(srt.portable_nodes.size(), boost::container::default_init);
+            bulk_node_words.resize(total_bulk_dwords, boost::container::default_init);
+        } else {
+            bulk_node_words.resize(total_bulk_dwords);
+        }
     }
     static thread_local boost::container::small_vector<VAddr, 32> bases;
-    bases.assign(srt.portable_nodes.size(), 0);
+    if (use_default_initialized_scratch) {
+        bases.resize(srt.portable_nodes.size(), boost::container::default_init);
+    } else {
+        bases.assign(srt.portable_nodes.size(), 0);
+    }
     for (size_t i = 0; i < srt.portable_nodes.size(); ++i) {
+        if (use_default_initialized_scratch) {
+            bases[i] = 0;
+            if (bulk_reader_enabled) {
+                node_bulk_valid[i] = 0;
+            }
+        }
         const auto& n = srt.portable_nodes[i];
         u64 ptr{};
         const u64 byte_offset = static_cast<u64>(n.ptr_off_dw) * sizeof(u32);

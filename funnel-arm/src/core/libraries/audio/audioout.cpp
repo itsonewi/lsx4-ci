@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdarg>
 #include <cstdint>
+#include <cstring>
 #include <cstdlib>
 #include <limits>
 #include <memory>
@@ -21,6 +22,9 @@
 #define SDL_MAIN_HANDLED 1
 #ifdef __ANDROID__
 #include <android/log.h>
+#include <sys/syscall.h>
+#include <sys/system_properties.h>
+#include <unistd.h>
 #endif
 #include <SDL3/SDL_error.h>
 #include <SDL3/SDL_init.h>
@@ -30,6 +34,7 @@
 #include "common/config.h"
 #include "common/logging/log.h"
 #include "common/thread.h"
+#include "common/cpu_tuning_policy.h"
 #include "core/libraries/audio/audioout.h"
 #include "core/libraries/audio/audioout_backend.h"
 #include "core/libraries/audio/audioout_error.h"
@@ -38,6 +43,15 @@
 
 namespace Libraries::AudioOut {
 
+#ifdef __ANDROID__
+static_assert(sizeof(OrbisAudioOutParamExtendedInformation) == sizeof(u32));
+static_assert(Core::AeroLib::HleAbiDetail::TypeAbi<
+                  OrbisAudioOutParamExtendedInformation>::supported);
+static_assert(Core::AeroLib::HleAbiDetail::TypeAbi<
+                  OrbisAudioOutParamExtendedInformation>::classes[0] ==
+              Core::AeroLib::AndroidX64SysVClass::Integer);
+#endif
+
 std::array<std::shared_ptr<PortOut>, ORBIS_AUDIO_OUT_NUM_PORTS> port_table{};
 std::shared_mutex port_table_mutex;
 std::mutex port_allocation_mutex;
@@ -45,6 +59,8 @@ std::mutex port_allocation_mutex;
 static std::unique_ptr<AudioOutBackend> audio;
 static std::atomic<int> lazy_init{0};
 static std::atomic_bool host_output_enabled{true};
+static std::atomic_bool session_paused{false};
+static std::mutex audio_lifecycle_mutex;
 
 #ifdef __ANDROID__
 static void AndroidAudioOutLog(const char* format, ...);
@@ -90,6 +106,230 @@ static void AndroidAudioOutLog(const char* format, ...) {
     va_start(args, format);
     __android_log_vprint(ANDROID_LOG_INFO, "LSX4Native", format, args);
     va_end(args);
+}
+
+static void AndroidAudioProbeWarn(const char* format, ...) {
+    va_list args;
+    va_start(args, format);
+    __android_log_vprint(ANDROID_LOG_WARN, "LSX4AudioProbe", format, args);
+    va_end(args);
+}
+
+enum class AndroidAudioProbeMode : u8 {
+    Disabled,
+    All,
+    FirstS16Stereo48k1024,
+};
+
+static AndroidAudioProbeMode AndroidAudioProbeModeRequested() {
+    char value[PROP_VALUE_MAX]{};
+    if (__system_property_get("debug.lsx4.audio_probe", value) <= 0) {
+        return AndroidAudioProbeMode::Disabled;
+    }
+    if (value[0] == '1') {
+        return AndroidAudioProbeMode::All;
+    }
+    if (std::strcmp(value, "s16-2ch-48k-1024") == 0) {
+        return AndroidAudioProbeMode::FirstS16Stereo48k1024;
+    }
+    return AndroidAudioProbeMode::Disabled;
+}
+
+static bool AndroidAudioProbeMatches(const PortOut& port, const AndroidAudioProbeMode mode) {
+    if (mode == AndroidAudioProbeMode::All) {
+        return true;
+    }
+    return mode == AndroidAudioProbeMode::FirstS16Stereo48k1024 &&
+           !port.format_info.is_float && port.format_info.sample_size == sizeof(s16) &&
+           port.format_info.num_channels == 2 && port.sample_rate == 48000 &&
+           port.buffer_frames == 1024;
+}
+
+static u64 AndroidAudioProbeHash(const void* data, const size_t size) {
+    constexpr u64 Offset = UINT64_C(1469598103934665603);
+    constexpr u64 Prime = UINT64_C(1099511628211);
+    const auto* bytes = static_cast<const u8*>(data);
+    u64 hash = Offset;
+    size_t offset{};
+    for (; offset + sizeof(u64) <= size; offset += sizeof(u64)) {
+        u64 word{};
+        std::memcpy(&word, bytes + offset, sizeof(word));
+        hash ^= word;
+        hash *= Prime;
+    }
+    for (; offset < size; ++offset) {
+        hash ^= bytes[offset];
+        hash *= Prime;
+    }
+    return hash;
+}
+
+static void AndroidAudioProbeCopy(PortOut& port, const u8 slot, void* destination,
+                                  const void* source, const size_t size, const u64 sequence,
+                                  const s32 handle, const u64 arrival_ns) {
+    const AndroidAudioProbeMode mode = AndroidAudioProbeModeRequested();
+    const bool enabled = AndroidAudioProbeMatches(port, mode);
+    if (!enabled) {
+        port.diagnostic_probe_active = false;
+        port.diagnostic_probe_exhausted = false;
+        port.diagnostic_slot_probe_ordinal[slot] = 0;
+        std::memcpy(destination, source, size);
+        return;
+    }
+
+    const bool first_s16_block = mode == AndroidAudioProbeMode::FirstS16Stereo48k1024;
+    if (port.diagnostic_probe_exhausted) {
+        port.diagnostic_slot_probe_ordinal[slot] = 0;
+        std::memcpy(destination, source, size);
+        return;
+    }
+    if (first_s16_block && !port.diagnostic_probe_active) {
+        const auto* bytes = static_cast<const u8*>(source);
+        if (std::all_of(bytes, bytes + size, [](const u8 byte) { return byte == 0; })) {
+            port.diagnostic_slot_probe_ordinal[slot] = 0;
+            std::memcpy(destination, source, size);
+            return;
+        }
+    }
+
+    if (!port.diagnostic_probe_active && !port.diagnostic_probe_exhausted) {
+        port.diagnostic_slot_hash.fill(0);
+        port.diagnostic_slot_sequence.fill(0);
+        port.diagnostic_slot_probe_ordinal.fill(0);
+        port.diagnostic_previous_hash = 0;
+        port.diagnostic_two_back_hash = 0;
+        port.diagnostic_probe_ordinal = 0;
+        port.diagnostic_last_arrival_ns = 0;
+        port.diagnostic_last_submit_ns = 0;
+        port.diagnostic_arrival_delta_sum_ns = 0;
+        port.diagnostic_submit_delta_sum_ns = 0;
+        port.diagnostic_arrival_delta_min_ns = std::numeric_limits<u64>::max();
+        port.diagnostic_arrival_delta_max_ns = 0;
+        port.diagnostic_submit_delta_min_ns = std::numeric_limits<u64>::max();
+        port.diagnostic_submit_delta_max_ns = 0;
+        port.diagnostic_timing_samples = 0;
+        port.diagnostic_exact_n2_count = 0;
+        port.diagnostic_dup_arrival_late_count = 0;
+        port.diagnostic_dup_arrival_ontime_count = 0;
+        port.diagnostic_unique_arrival_late_count = 0;
+        port.diagnostic_unique_arrival_ontime_count = 0;
+        port.diagnostic_probe_active = true;
+    }
+    if (!port.diagnostic_probe_active) {
+        port.diagnostic_slot_probe_ordinal[slot] = 0;
+        std::memcpy(destination, source, size);
+        return;
+    }
+
+    const u64 probe_limit = first_s16_block ? 1 : 128;
+    const u64 ordinal = ++port.diagnostic_probe_ordinal;
+    const u64 submit_ns = AudioMonotonicNanoseconds();
+    const u64 arrival_delta_ns = port.diagnostic_last_arrival_ns == 0
+                                     ? 0
+                                     : arrival_ns - port.diagnostic_last_arrival_ns;
+    const u64 submit_delta_ns = port.diagnostic_last_submit_ns == 0
+                                    ? 0
+                                    : submit_ns - port.diagnostic_last_submit_ns;
+    const u64 wait_ns = submit_ns - arrival_ns;
+    const u64 old_sequence = port.diagnostic_slot_sequence[slot];
+    const u64 recycled_hash = old_sequence == 0 ? 0 : AndroidAudioProbeHash(destination, size);
+    const u64 guest_pre_hash = AndroidAudioProbeHash(source, size);
+    const bool exact_recycled = old_sequence + 2 == sequence &&
+                                std::memcmp(source, destination, size) == 0;
+    std::memcpy(destination, source, size);
+    const u64 guest_post_hash = AndroidAudioProbeHash(source, size);
+    const u64 copied_hash = AndroidAudioProbeHash(destination, size);
+    const bool same_previous = port.diagnostic_previous_hash != 0 &&
+                               guest_pre_hash == port.diagnostic_previous_hash;
+    const bool same_two_back = port.diagnostic_two_back_hash != 0 &&
+                               guest_pre_hash == port.diagnostic_two_back_hash;
+    const bool stable_copy = guest_pre_hash == guest_post_hash && guest_pre_hash == copied_hash;
+
+    const u64 expected_period_ns =
+        (UINT64_C(1000000000) * port.buffer_frames) / std::max<u32>(port.sample_rate, 1);
+    const bool has_timing_sample = arrival_delta_ns != 0 && submit_delta_ns != 0;
+    const bool arrival_late = has_timing_sample &&
+                              arrival_delta_ns > expected_period_ns + UINT64_C(2000000);
+    if (has_timing_sample) {
+        ++port.diagnostic_timing_samples;
+        port.diagnostic_arrival_delta_sum_ns += arrival_delta_ns;
+        port.diagnostic_submit_delta_sum_ns += submit_delta_ns;
+        port.diagnostic_arrival_delta_min_ns =
+            std::min(port.diagnostic_arrival_delta_min_ns, arrival_delta_ns);
+        port.diagnostic_arrival_delta_max_ns =
+            std::max(port.diagnostic_arrival_delta_max_ns, arrival_delta_ns);
+        port.diagnostic_submit_delta_min_ns =
+            std::min(port.diagnostic_submit_delta_min_ns, submit_delta_ns);
+        port.diagnostic_submit_delta_max_ns =
+            std::max(port.diagnostic_submit_delta_max_ns, submit_delta_ns);
+        if (exact_recycled) {
+            ++port.diagnostic_exact_n2_count;
+            if (arrival_late) {
+                ++port.diagnostic_dup_arrival_late_count;
+            } else {
+                ++port.diagnostic_dup_arrival_ontime_count;
+            }
+        } else if (arrival_late) {
+            ++port.diagnostic_unique_arrival_late_count;
+        } else {
+            ++port.diagnostic_unique_arrival_ontime_count;
+        }
+    }
+
+    port.diagnostic_slot_hash[slot] = copied_hash;
+    port.diagnostic_slot_sequence[slot] = sequence;
+    port.diagnostic_slot_probe_ordinal[slot] = ordinal;
+    port.diagnostic_two_back_hash = port.diagnostic_previous_hash;
+    port.diagnostic_previous_hash = guest_pre_hash;
+    port.diagnostic_last_arrival_ns = arrival_ns;
+    port.diagnostic_last_submit_ns = submit_ns;
+
+    if (ordinal <= 8 || same_previous || same_two_back || exact_recycled || !stable_copy) {
+        AndroidAudioProbeWarn(
+            "[EXECUTOR_AUDIO_SLOT_SUBMIT] ordinal=%llu seq=%llu slot=%u oldSeq=%llu "
+            "guestPre=%016llx guestPost=%016llx recycled=%016llx copied=%016llx "
+            "same1=%u same2=%u exactN2=%u stable=%u arrivalDeltaUs=%llu "
+            "submitDeltaUs=%llu waitUs=%llu late=%u handle=0x%x source=%p tid=%ld "
+            "frames=%u sampleRate=%u channels=%u sample=%s",
+            static_cast<unsigned long long>(ordinal),
+            static_cast<unsigned long long>(sequence), slot,
+            static_cast<unsigned long long>(old_sequence),
+            static_cast<unsigned long long>(guest_pre_hash),
+            static_cast<unsigned long long>(guest_post_hash),
+            static_cast<unsigned long long>(recycled_hash),
+            static_cast<unsigned long long>(copied_hash), same_previous ? 1u : 0u,
+            same_two_back ? 1u : 0u, exact_recycled ? 1u : 0u, stable_copy ? 1u : 0u,
+            static_cast<unsigned long long>(arrival_delta_ns / 1000),
+            static_cast<unsigned long long>(submit_delta_ns / 1000),
+            static_cast<unsigned long long>(wait_ns / 1000), arrival_late ? 1u : 0u, handle,
+            source, static_cast<long>(::syscall(SYS_gettid)), port.buffer_frames,
+            port.sample_rate, port.format_info.num_channels,
+            port.format_info.is_float ? "f32" : "s16");
+    }
+    if (ordinal >= probe_limit) {
+        const u64 samples = std::max<u64>(port.diagnostic_timing_samples, 1);
+        AndroidAudioProbeWarn(
+            "[EXECUTOR_AUDIO_TIMING_SUMMARY] blocks=%llu timing=%llu exactN2=%llu "
+            "dupLate=%llu dupOnTime=%llu uniqueLate=%llu uniqueOnTime=%llu "
+            "arrivalMinUs=%llu arrivalAvgUs=%llu arrivalMaxUs=%llu "
+            "submitMinUs=%llu submitAvgUs=%llu submitMaxUs=%llu expectedUs=%llu",
+            static_cast<unsigned long long>(ordinal),
+            static_cast<unsigned long long>(port.diagnostic_timing_samples),
+            static_cast<unsigned long long>(port.diagnostic_exact_n2_count),
+            static_cast<unsigned long long>(port.diagnostic_dup_arrival_late_count),
+            static_cast<unsigned long long>(port.diagnostic_dup_arrival_ontime_count),
+            static_cast<unsigned long long>(port.diagnostic_unique_arrival_late_count),
+            static_cast<unsigned long long>(port.diagnostic_unique_arrival_ontime_count),
+            static_cast<unsigned long long>(port.diagnostic_arrival_delta_min_ns / 1000),
+            static_cast<unsigned long long>(port.diagnostic_arrival_delta_sum_ns / samples / 1000),
+            static_cast<unsigned long long>(port.diagnostic_arrival_delta_max_ns / 1000),
+            static_cast<unsigned long long>(port.diagnostic_submit_delta_min_ns / 1000),
+            static_cast<unsigned long long>(port.diagnostic_submit_delta_sum_ns / samples / 1000),
+            static_cast<unsigned long long>(port.diagnostic_submit_delta_max_ns / 1000),
+            static_cast<unsigned long long>(expected_period_ns / 1000));
+        port.diagnostic_probe_active = false;
+        port.diagnostic_probe_exhausted = true;
+    }
 }
 #endif
 
@@ -241,6 +481,11 @@ public:
     }
 
     void EnsureStarted() {
+        const auto policy = Common::GetCpuTuningPolicy();
+        if (policy.subsystem_multithreading == 0 ||
+            policy.separate_audio_hle_thread == 0) {
+            return;
+        }
         std::scoped_lock lock{worker_mutex};
         if (worker.joinable()) {
             return;
@@ -250,7 +495,30 @@ public:
 
     void NotifyReady(const u32 count = 1) {
         pending_ready.fetch_add(count, std::memory_order_release);
-        ready_cv.notify_one();
+        const auto policy = Common::GetCpuTuningPolicy();
+        if (policy.subsystem_multithreading != 0 &&
+            policy.separate_audio_hle_thread != 0) {
+            EnsureStarted();
+            ready_cv.notify_one();
+        } else if (!session_paused.load(std::memory_order_acquire)) {
+            ProcessReadyBatch();
+        }
+    }
+
+    void NotifyLifecycleChange() {
+        const auto policy = Common::GetCpuTuningPolicy();
+        if (policy.subsystem_multithreading != 0 &&
+            policy.separate_audio_hle_thread != 0) {
+            ready_cv.notify_all();
+        } else if (!session_paused.load(std::memory_order_acquire) &&
+                   pending_ready.load(std::memory_order_acquire) != 0) {
+            ProcessReadyBatch();
+        }
+    }
+
+    void StopAndReset() {
+        Stop();
+        pending_ready.store(0, std::memory_order_release);
     }
 
 private:
@@ -263,6 +531,10 @@ private:
         float mix_gain{1.0f};
         bool mixed_to_main{};
         bool has_normalized_output{};
+#ifdef __ANDROID__
+        u64 expected_hash{};
+        u64 probe_ordinal{};
+#endif
 
         [[nodiscard]] void* Data() const {
             return port->output_buffers[slot].data();
@@ -327,6 +599,10 @@ private:
                 .submit_timestamp_ns = port->ready_timestamp_ns,
                 .deadline_ns = port->next_output_deadline_ns,
                 .mix_gain = PortMixGain(*port),
+#ifdef __ANDROID__
+                .expected_hash = port->diagnostic_slot_hash[slot],
+                .probe_ordinal = port->diagnostic_slot_probe_ordinal[slot],
+#endif
             });
             port->processing_slot = static_cast<s8>(slot);
             port->ready_slot = -1;
@@ -417,6 +693,22 @@ private:
             if (item.mixed_to_main) {
                 continue;
             }
+#ifdef __ANDROID__
+            u64 hash_before{};
+            if (item.probe_ordinal != 0) {
+                hash_before = AndroidAudioProbeHash(item.Data(), item.port->BufferSize());
+                if (item.probe_ordinal <= 8 || hash_before != item.expected_hash) {
+                    AndroidAudioProbeWarn(
+                        "[EXECUTOR_AUDIO_SLOT_ACQUIRE] ordinal=%llu seq=%llu slot=%u "
+                        "expected=%016llx actual=%016llx match=%u",
+                        static_cast<unsigned long long>(item.probe_ordinal),
+                        static_cast<unsigned long long>(item.sequence), item.slot,
+                        static_cast<unsigned long long>(item.expected_hash),
+                        static_cast<unsigned long long>(hash_before),
+                        hash_before == item.expected_hash ? 1u : 0u);
+                }
+            }
+#endif
             try {
                 std::scoped_lock backend_lock{item.port->backend_mutex};
                 if (item.port->impl) {
@@ -434,6 +726,21 @@ private:
             } catch (...) {
                 LOG_ERROR(Lib_AudioOut, "Shared audio scheduler output failed with unknown error");
             }
+#ifdef __ANDROID__
+            if (item.probe_ordinal != 0) {
+                const u64 hash_after =
+                    AndroidAudioProbeHash(item.Data(), item.port->BufferSize());
+                if (hash_after != hash_before) {
+                    AndroidAudioProbeWarn(
+                        "[EXECUTOR_AUDIO_SLOT_MUTATION] ordinal=%llu seq=%llu slot=%u "
+                        "before=%016llx after=%016llx",
+                        static_cast<unsigned long long>(item.probe_ordinal),
+                        static_cast<unsigned long long>(item.sequence), item.slot,
+                        static_cast<unsigned long long>(hash_before),
+                        static_cast<unsigned long long>(hash_after));
+                }
+            }
+#endif
         }
     }
 
@@ -452,7 +759,11 @@ private:
             (void)observation;
             port.processing_slot = -1;
             port.last_output_time = process_time;
-            if (period_ns == 0 || item.deadline_ns == 0 ||
+            // The reference scheduler advances its clock even when no guest buffer is ready.
+            // Do not repay such an empty missed tick by emitting later buffers in a burst.
+            const bool buffer_arrived_after_deadline =
+                item.deadline_ns != 0 && item.submit_timestamp_ns > item.deadline_ns;
+            if (period_ns == 0 || item.deadline_ns == 0 || buffer_arrived_after_deadline ||
                 scheduled_at_ns > item.deadline_ns + period_ns * UINT64_C(4)) {
                 port.next_output_deadline_ns = scheduled_at_ns + period_ns;
             } else {
@@ -460,6 +771,40 @@ private:
             }
             port_lock.unlock();
             port.output_cv.notify_all();
+        }
+    }
+
+    void ProcessReadyBatch() {
+        std::vector<BatchItem> batch;
+        batch.reserve(ORBIS_AUDIO_OUT_NUM_PORTS);
+        AcquireBatch(batch);
+        if (batch.empty()) {
+            return;
+        }
+        RecordAudioSchedulerWakeup();
+        std::ranges::sort(batch, {}, [](const BatchItem& item) {
+            return std::pair{item.port->sample_rate, item.port->buffer_frames};
+        });
+        for (size_t first = 0; first < batch.size();) {
+            size_t last = first + 1;
+            while (last < batch.size() &&
+                   batch[last].port->sample_rate == batch[first].port->sample_rate &&
+                   batch[last].port->buffer_frames == batch[first].port->buffer_frames) {
+                ++last;
+            }
+            const std::span<BatchItem> cadence_group{batch.data() + first, last - first};
+            const auto batch_started = std::chrono::steady_clock::now();
+            PaceBatch(cadence_group);
+            const u64 scheduled_at_ns = AudioMonotonicNanoseconds();
+            const u32 mixed_ports = MixBatch(cadence_group);
+            OutputBatch(cadence_group);
+            CompleteBatch(cadence_group, scheduled_at_ns);
+            RecordAudioSchedulerBatch(
+                static_cast<u32>(cadence_group.size()), mixed_ports,
+                static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                     std::chrono::steady_clock::now() - batch_started)
+                                     .count()));
+            first = last;
         }
     }
 
@@ -474,7 +819,8 @@ private:
             {
                 std::unique_lock ready_lock{ready_mutex};
                 ready_cv.wait(ready_lock, stop, [this] {
-                    return pending_ready.load(std::memory_order_acquire) != 0;
+                    return !session_paused.load(std::memory_order_acquire) &&
+                           pending_ready.load(std::memory_order_acquire) != 0;
                 });
             }
             if (stop.stop_requested()) {
@@ -486,6 +832,8 @@ private:
                 std::this_thread::yield();
                 continue;
             }
+            // The worker already owns this local batch, so process it here
+            // without touching pending_ready a second time.
             RecordAudioSchedulerWakeup();
             std::ranges::sort(batch, {}, [](const BatchItem& item) {
                 return std::pair{item.port->sample_rate, item.port->buffer_frames};
@@ -494,21 +842,18 @@ private:
                 size_t last = first + 1;
                 while (last < batch.size() &&
                        batch[last].port->sample_rate == batch[first].port->sample_rate &&
-                       batch[last].port->buffer_frames == batch[first].port->buffer_frames) {
-                    ++last;
-                }
-                const std::span<BatchItem> cadence_group{batch.data() + first, last - first};
-                const auto batch_started = std::chrono::steady_clock::now();
-                PaceBatch(cadence_group);
-                const u64 scheduled_at_ns = AudioMonotonicNanoseconds();
-                const u32 mixed_ports = MixBatch(cadence_group);
-                OutputBatch(cadence_group);
-                CompleteBatch(cadence_group, scheduled_at_ns);
+                       batch[last].port->buffer_frames == batch[first].port->buffer_frames) ++last;
+                const std::span<BatchItem> group{batch.data() + first, last - first};
+                const auto started = std::chrono::steady_clock::now();
+                PaceBatch(group);
+                const u64 scheduled = AudioMonotonicNanoseconds();
+                const u32 mixed = MixBatch(group);
+                OutputBatch(group);
+                CompleteBatch(group, scheduled);
                 RecordAudioSchedulerBatch(
-                    static_cast<u32>(cadence_group.size()), mixed_ports,
+                    static_cast<u32>(group.size()), mixed,
                     static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                         std::chrono::steady_clock::now() - batch_started)
-                                         .count()));
+                                         std::chrono::steady_clock::now() - started).count()));
                 first = last;
             }
         }
@@ -540,8 +885,83 @@ SharedAudioOutputScheduler& AudioScheduler() {
     return scheduler;
 }
 
+void SetSessionPaused(const bool paused) {
+    const bool previous = session_paused.exchange(paused, std::memory_order_acq_rel);
+    if (previous == paused) {
+        return;
+    }
+    AudioScheduler().NotifyLifecycleChange();
+#ifdef __ANDROID__
+    AndroidAudioOutLog("[LSX4_AUDIO_STATE] op=session_pause paused=%d", paused ? 1 : 0);
+#endif
+}
+
+bool IsSessionPaused() {
+    return session_paused.load(std::memory_order_acquire);
+}
+
+void ResetForTitleSession() {
+    std::scoped_lock lifecycle_lock{audio_lifecycle_mutex};
+    std::unique_lock allocation_lock{port_allocation_mutex};
+
+    std::array<std::shared_ptr<PortOut>, ORBIS_AUDIO_OUT_NUM_PORTS> retired_ports{};
+    {
+        std::shared_lock table_lock{port_table_mutex};
+        retired_ports = port_table;
+    }
+
+    // Wake every guest producer before joining the consumer. This is the only
+    // lifecycle path that sets closing; a pause leaves all queue state intact.
+    for (auto& port : retired_ports) {
+        if (!port) {
+            continue;
+        }
+        {
+            std::scoped_lock port_lock{port->mutex};
+            port->closing = true;
+            port->ready_slot = -1;
+        }
+        port->output_cv.notify_all();
+    }
+
+    AudioScheduler().StopAndReset();
+    session_paused.store(false, std::memory_order_release);
+
+    {
+        std::unique_lock table_lock{port_table_mutex};
+        for (auto& port : port_table) {
+            port.reset();
+        }
+    }
+
+    // No table lock is held while AAudio/SDL callbacks and recovery workers
+    // are stopped. The scheduler is already joined, so backend destruction is
+    // single-owner and cannot race another Output() call from it.
+    for (auto& port : retired_ports) {
+        if (!port) {
+            continue;
+        }
+        std::scoped_lock backend_lock{port->backend_mutex};
+        port->impl.reset();
+    }
+    for (auto& port : retired_ports) {
+        port.reset();
+    }
+
+    audio.reset();
+    lazy_init.store(0, std::memory_order_release);
+#ifdef __ANDROID__
+    if ((SDL_WasInit(SDL_INIT_AUDIO) & SDL_INIT_AUDIO) != 0) {
+        SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    }
+    AndroidAudioOutLog("[LSX4_AUDIO_STATE] op=session_reset result=clean");
+#endif
+}
+
 s32 PS4_SYSV_ABI sceAudioOutInit() {
     LOG_TRACE(Lib_AudioOut, "called");
+
+    std::scoped_lock lifecycle_lock{audio_lifecycle_mutex};
 
     int expected = 0;
     if (!lazy_init.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
@@ -967,7 +1387,12 @@ s32 PS4_SYSV_ABI sceAudioOutOutput(s32 handle, void* ptr) {
         if (ptr != nullptr) {
             const u8 slot = port->next_write_slot;
             auto& output_buffer = port->output_buffers[slot];
+#ifdef __ANDROID__
+            AndroidAudioProbeCopy(*port, slot, output_buffer.data(), ptr, port->BufferSize(),
+                                  port->submitted_sequence + 1, handle, wait_started_ns);
+#else
             std::memcpy(output_buffer.data(), ptr, port->BufferSize());
+#endif
             const u64 sequence = ++port->submitted_sequence;
             const u64 timestamp_ns = AudioMonotonicNanoseconds();
             ObserveAudioStreamSubmit(port->stream_guard, sequence, timestamp_ns);
@@ -976,10 +1401,10 @@ s32 PS4_SYSV_ABI sceAudioOutOutput(s32 handle, void* ptr) {
             port->ready_timestamp_ns = timestamp_ns;
             port->next_write_slot ^= 1;
             samples_sent = port->buffer_frames * port->format_info.num_channels;
-            AudioScheduler().NotifyReady();
         }
     }
     if (ptr != nullptr) {
+        AudioScheduler().NotifyReady();
         RecordAudioGuestCopy(port->BufferSize(), AudioMonotonicNanoseconds() - wait_started_ns);
     }
 
@@ -1091,11 +1516,49 @@ s32 PS4_SYSV_ABI sceAudioOutOutputs(OrbisAudioOutOutputParam* param, u32 num) {
     });
     std::vector<std::unique_lock<std::mutex>> locks;
     locks.reserve(num);
-    for (const auto& port : lock_order) {
-        locks.emplace_back(port->mutex);
-        port->output_cv.wait(locks.back(),
-                             [&] { return port->CanAcceptBuffer() || port->closing; });
-        if (port->closing) {
+    for (;;) {
+        locks.clear();
+        for (const auto& port : lock_order) {
+            locks.emplace_back(port->mutex);
+        }
+
+        std::size_t wait_index = lock_order.size();
+        for (std::size_t index = 0; index < lock_order.size(); ++index) {
+            const auto& port = lock_order[index];
+            if (port->closing) {
+                locks.clear();
+                return ORBIS_AUDIO_OUT_ERROR_NOT_OPENED;
+            }
+            if (!port->CanAcceptBuffer()) {
+                wait_index = index;
+                break;
+            }
+        }
+        if (wait_index == lock_order.size()) {
+            break;
+        }
+
+        // Never retain an earlier port lock while waiting for a later port.
+        // The shared scheduler completes ports one at a time and needs those
+        // same locks before it can notify output_cv.  Retaining the prefix here
+        // creates an ABBA cycle for multi-port output: the guest waits for the
+        // later port while the scheduler waits for the retained earlier one.
+        // Keep only the lock paired with the condition variable, then reacquire
+        // and validate the whole sorted set after the wake.  The normal ready
+        // path remains a single lock pass and the contended path blocks rather
+        // than polls.
+        for (std::size_t index = 0; index < locks.size(); ++index) {
+            if (index != wait_index) {
+                locks[index].unlock();
+            }
+        }
+        auto& wait_port = lock_order[wait_index];
+        wait_port->output_cv.wait(
+            locks[wait_index],
+            [&] { return wait_port->CanAcceptBuffer() || wait_port->closing; });
+        const bool closing = wait_port->closing;
+        locks.clear();
+        if (closing) {
             return ORBIS_AUDIO_OUT_ERROR_NOT_OPENED;
         }
     }
@@ -1106,7 +1569,13 @@ s32 PS4_SYSV_ABI sceAudioOutOutputs(OrbisAudioOutOutputParam* param, u32 num) {
         if (param[i].ptr != nullptr) {
             const u8 slot = port.next_write_slot;
             auto& output_buffer = port.output_buffers[slot];
+#ifdef __ANDROID__
+            AndroidAudioProbeCopy(port, slot, output_buffer.data(), param[i].ptr,
+                                  port.BufferSize(), port.submitted_sequence + 1,
+                                  param[i].handle, wait_started_ns);
+#else
             std::memcpy(output_buffer.data(), param[i].ptr, port.BufferSize());
+#endif
             const u64 sequence = ++port.submitted_sequence;
             const u64 timestamp_ns = AudioMonotonicNanoseconds();
             ObserveAudioStreamSubmit(port.stream_guard, sequence, timestamp_ns);
@@ -1117,10 +1586,10 @@ s32 PS4_SYSV_ABI sceAudioOutOutputs(OrbisAudioOutOutputParam* param, u32 num) {
             ++ready_count;
         }
     }
+    locks.clear();
     if (ready_count != 0) {
         AudioScheduler().NotifyReady(ready_count);
     }
-    locks.clear();
 
     const u64 copy_wait_ns = AudioMonotonicNanoseconds() - wait_started_ns;
     for (u32 i = 0; i < num; ++i) {
@@ -1160,9 +1629,19 @@ s32 PS4_SYSV_ABI sceAudioOutSetVolume(s32 handle, s32 flag, s32* vol) {
         return ORBIS_AUDIO_OUT_ERROR_INVALID_POINTER;
     }
 
-    if (*vol > ORBIS_AUDIO_OUT_VOLUME_0DB) {
-        LOG_ERROR(Lib_AudioOut, "Invalid volume");
-        return ORBIS_AUDIO_OUT_ERROR_INVALID_VOLUME;
+    static constexpr std::array<u32, 8> VolumeFlags{
+        ORBIS_AUDIO_VOLUME_FLAG_L_CH,   ORBIS_AUDIO_VOLUME_FLAG_R_CH,
+        ORBIS_AUDIO_VOLUME_FLAG_C_CH,   ORBIS_AUDIO_VOLUME_FLAG_LFE_CH,
+        ORBIS_AUDIO_VOLUME_FLAG_LS_CH,  ORBIS_AUDIO_VOLUME_FLAG_RS_CH,
+        ORBIS_AUDIO_VOLUME_FLAG_LE_CH,  ORBIS_AUDIO_VOLUME_FLAG_RE_CH,
+    };
+    const u32 channel_mask = static_cast<u32>(flag);
+    for (u32 channel = 0; channel < VolumeFlags.size(); ++channel) {
+        if ((channel_mask & VolumeFlags[channel]) != 0 &&
+            vol[channel] > ORBIS_AUDIO_OUT_VOLUME_0DB) {
+            LOG_ERROR(Lib_AudioOut, "Invalid volume for channel {}", channel);
+            return ORBIS_AUDIO_OUT_ERROR_INVALID_VOLUME;
+        }
     }
 
 #ifdef __ANDROID__
@@ -1189,22 +1668,11 @@ s32 PS4_SYSV_ABI sceAudioOutSetVolume(s32 handle, s32 flag, s32* vol) {
 
     std::unique_lock lock{port->mutex};
 
-    if (flag & ORBIS_AUDIO_VOLUME_FLAG_L_CH)
-        port->volume[0] = *vol;
-    if (flag & ORBIS_AUDIO_VOLUME_FLAG_R_CH)
-        port->volume[1] = *vol;
-    if (flag & ORBIS_AUDIO_VOLUME_FLAG_C_CH)
-        port->volume[2] = *vol;
-    if (flag & ORBIS_AUDIO_VOLUME_FLAG_LFE_CH)
-        port->volume[3] = *vol;
-    if (flag & ORBIS_AUDIO_VOLUME_FLAG_LS_CH)
-        port->volume[4] = *vol;
-    if (flag & ORBIS_AUDIO_VOLUME_FLAG_RS_CH)
-        port->volume[5] = *vol;
-    if (flag & ORBIS_AUDIO_VOLUME_FLAG_LE_CH)
-        port->volume[6] = *vol;
-    if (flag & ORBIS_AUDIO_VOLUME_FLAG_RE_CH)
-        port->volume[7] = *vol;
+    for (u32 channel = 0; channel < VolumeFlags.size(); ++channel) {
+        if ((channel_mask & VolumeFlags[channel]) != 0) {
+            port->volume[channel] = vol[channel];
+        }
+    }
 
     {
         std::scoped_lock backend_lock{port->backend_mutex};

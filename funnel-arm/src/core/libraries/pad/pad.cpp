@@ -8,7 +8,7 @@
 #include <filesystem>
 #include <mutex>
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 #include <android/log.h>
 #endif
 
@@ -33,9 +33,13 @@ static u32 g_executor_pending_tap_buttons = 0;
 static std::atomic<bool> g_executor_ui_launch_pending{false};
 static std::atomic<u32> g_executor_ui_nav_pending{0};
 static std::atomic<u32> g_executor_live_auto_pad_reads{0};
+static std::atomic<bool> g_executor_legacy_open_handle_logged{false};
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 static std::atomic_int g_android_pad_log_budget{8};
+static std::atomic_int g_android_pad_entry_log_budget{16};
+static std::atomic<u32> g_android_pad_last_buttons{~u32{0}};
+static std::atomic<u64> g_android_pad_last_axes{~u64{0}};
 
 static bool AndroidPadTraceEnabled() {
     static const bool enabled = std::getenv("EXECUTOR_TRACE_LIVE_WIDE") != nullptr ||
@@ -51,10 +55,22 @@ static void AndroidPadLog(const char* format, ...) {
 }
 
 static void TracePadRead(const char* api, s32 handle, const OrbisPadData* data, s32 result) {
-    const bool has_input = data && (static_cast<u32>(data[0].buttons) != 0 ||
-                                    data[0].leftStick.x != 128 ||
-                                    data[0].leftStick.y != 128 || data[0].rightStick.x != 128 ||
-                                    data[0].rightStick.y != 128);
+    if (!AndroidPadTraceEnabled()) {
+        return;
+    }
+
+    const s32 sample_count = data && result > 0 ? std::clamp(result, 1, 64) : 1;
+    const s32 latest_index = sample_count - 1;
+    u32 aggregate_buttons = 0;
+    if (data) {
+        for (s32 i = 0; i < sample_count; ++i) {
+            aggregate_buttons |= static_cast<u32>(data[i].buttons);
+        }
+    }
+    const bool has_input = data && (aggregate_buttons != 0 || data[latest_index].leftStick.x != 128 ||
+                                    data[latest_index].leftStick.y != 128 ||
+                                    data[latest_index].rightStick.x != 128 ||
+                                    data[latest_index].rightStick.y != 128);
     if (!has_input && g_android_pad_log_budget.fetch_sub(1, std::memory_order_relaxed) <= 0) {
         return;
     }
@@ -65,14 +81,36 @@ static void TracePadRead(const char* api, s32 handle, const OrbisPadData* data, 
         return;
     }
 
-    AndroidPadLog("[EXECUTOR_PAD_READ] api=%s handle=%d result=%d connected=%d "
-                  "connectedCount=%u buttons=0x%08x ls=%u,%u rs=%u,%u l2=%u r2=%u "
+    const auto& latest = data[latest_index];
+    const u32 first_buttons = static_cast<u32>(data[0].buttons);
+    const u32 latest_buttons = static_cast<u32>(latest.buttons);
+    const u32 buttons = aggregate_buttons ^ (latest_buttons * 0x9e3779b9U) ^
+                        (static_cast<u32>(sample_count) << 24);
+    u64 axes = static_cast<u64>(latest.leftStick.x) |
+               (static_cast<u64>(latest.leftStick.y) << 8) |
+               (static_cast<u64>(latest.rightStick.x) << 16) |
+               (static_cast<u64>(latest.rightStick.y) << 24) |
+               (static_cast<u64>(latest.analogButtons.l2) << 32) |
+               (static_cast<u64>(latest.analogButtons.r2) << 40) |
+               (static_cast<u64>(latest.connected ? 1 : 0) << 48);
+    axes ^= static_cast<u64>(latest.connectedCount) * 0x9e3779b97f4a7c15ULL;
+    const u32 previous_buttons =
+        g_android_pad_last_buttons.exchange(buttons, std::memory_order_relaxed);
+    const u64 previous_axes = g_android_pad_last_axes.exchange(axes, std::memory_order_relaxed);
+    if (previous_buttons == buttons && previous_axes == axes) {
+        return;
+    }
+
+    AndroidPadLog("[EXECUTOR_PAD_READ] api=%s handle=%d result=%d samples=%d connected=%d "
+                  "connectedCount=%u firstButtons=0x%08x lastButtons=0x%08x "
+                  "aggregateButtons=0x%08x ls=%u,%u rs=%u,%u l2=%u r2=%u "
                   "touchNum=%u ts=%llu",
-                  api, handle, result, data[0].connected ? 1 : 0, data[0].connectedCount,
-                  data[0].buttons, data[0].leftStick.x, data[0].leftStick.y,
-                  data[0].rightStick.x, data[0].rightStick.y, data[0].analogButtons.l2,
-                  data[0].analogButtons.r2, data[0].touchData.touchNum,
-                  static_cast<unsigned long long>(data[0].timestamp));
+                  api, handle, result, sample_count, latest.connected ? 1 : 0,
+                  latest.connectedCount, first_buttons, latest_buttons, aggregate_buttons,
+                  latest.leftStick.x, latest.leftStick.y, latest.rightStick.x,
+                  latest.rightStick.y, latest.analogButtons.l2, latest.analogButtons.r2,
+                  latest.touchData.touchNum,
+                  static_cast<unsigned long long>(latest.timestamp));
 }
 #else
 static void AndroidPadLog(const char*, ...) {}
@@ -133,10 +171,15 @@ void ExecutorPadRecordHostButtonEvent(u32 button_mask, bool pressed) {
         g_executor_host_down_buttons |= button_mask;
         g_executor_guest_observed_down_buttons &= ~button_mask;
     } else {
-        if ((g_executor_guest_observed_down_buttons & button_mask) == 0) {
-            g_executor_pending_tap_buttons |= button_mask;
+        // A release is not a press. Preserve only real, previously held
+        // buttons that the guest has not observed yet, independently per bit.
+        // Host reset/release-all and modal routing can include unheld buttons.
+        const u32 missed_taps = button_mask & g_executor_host_down_buttons &
+                                ~g_executor_guest_observed_down_buttons;
+        if (missed_taps != 0) {
+            g_executor_pending_tap_buttons |= missed_taps;
             AndroidPadLog("[EXECUTOR_PAD_LATCH] queued buttons=0x%08x pending=0x%08x",
-                          button_mask, g_executor_pending_tap_buttons);
+                          missed_taps, g_executor_pending_tap_buttons);
         }
         g_executor_host_down_buttons &= ~button_mask;
         g_executor_guest_observed_down_buttons &= ~button_mask;
@@ -576,7 +619,8 @@ int ProcessStates(s32 handle, OrbisPadData* pData, Input::State* states, s32 num
 }
 
 int PS4_SYSV_ABI scePadRead(s32 handle, OrbisPadData* pData, s32 num) {
-    if (AndroidPadTraceEnabled()) {
+    if (AndroidPadTraceEnabled() &&
+        g_android_pad_entry_log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
         AndroidPadLog("[EXECUTOR_PAD_TRACE] enter scePadRead handle=%d pData=%p num=%d", handle,
                       (void*)pData, num);
     }
@@ -584,6 +628,13 @@ int PS4_SYSV_ABI scePadRead(s32 handle, OrbisPadData* pData, s32 num) {
     if (!g_initialized) {
         AndroidPadLog("[EXECUTOR_PAD_TRACE] auto-init for scePadRead");
         g_initialized = true;
+    }
+    if (handle == Libraries::UserService::ORBIS_USER_SERVICE_USER_ID_INVALID && g_opened) {
+        if (!g_executor_legacy_open_handle_logged.exchange(true, std::memory_order_relaxed)) {
+            AndroidPadLog(
+                "[EXECUTOR_PAD_HANDLE] normalizing legacy opened handle=-1 to handle=1");
+        }
+        handle = 1;
     }
     bool executor_dummy_handle = false;
     if (handle == ORBIS_PAD_ERROR_NOT_INITIALIZED || handle == ORBIS_PAD_ERROR_DEVICE_NO_HANDLE) {
@@ -647,7 +698,8 @@ int PS4_SYSV_ABI scePadReadHistory() {
 }
 
 int PS4_SYSV_ABI scePadReadState(s32 handle, OrbisPadData* pData) {
-    if (AndroidPadTraceEnabled()) {
+    if (AndroidPadTraceEnabled() &&
+        g_android_pad_entry_log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
         AndroidPadLog("[EXECUTOR_PAD_TRACE] enter scePadReadState handle=%d pData=%p", handle,
                       (void*)pData);
     }

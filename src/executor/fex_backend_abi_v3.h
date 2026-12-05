@@ -19,18 +19,18 @@
 #define LSX4_FEX_GUEST_GPR_COUNT UINT32_C(16)
 #define LSX4_FEX_GUEST_XMM_COUNT UINT32_C(16)
 
-
-
-
-
-
-
-
-
-
-
-
-
+/*
+ * All structures are size-prefixed and may only be extended at the tail.
+ * Call-owned pointers are borrowed for the duration of that call.  Adapter
+ * identity/status strings and the returned function table remain valid for
+ * the process lifetime.
+ *
+ * get-api, configure, and query must not install signal handlers or otherwise
+ * seize process-global execution state.  activate is the single irreversible
+ * ownership transition.  After it succeeds, the adapter, its DSO, the host
+ * callback table, and callback_context must remain resident until process
+ * exit.  There is intentionally no deactivate or unload operation in v3.
+ */
 
 #ifdef __cplusplus
 extern "C" {
@@ -115,7 +115,7 @@ typedef struct Lsx4FexCpuTuningV1 {
     uint32_t hle_fast_timers;
     uint32_t per_game_profile;
     uint32_t auto_game_db;
-
+    /* Must be zero. Explicitly occupies the pre-identity alignment slot. */
     uint32_t reserved0;
     uint64_t identity;
 } Lsx4FexCpuTuningV1;
@@ -158,18 +158,18 @@ enum {
     LSX4_FEX_CAP_EXECUTABLE_RANGE_V5 = UINT64_C(1) << 8,
     LSX4_FEX_CAP_PROCESS_LIFETIME = UINT64_C(1) << 9,
     LSX4_FEX_CAP_SINGLE_SIGNAL_OWNER = UINT64_C(1) << 10,
-
-
-
-
-
+    /*
+     * The backend consumes Lsx4FexGuestCpuProfileV6 for both translation-time
+     * constant folding and run-time CPUID/XGETBV execution.  Advertising this
+     * bit also guarantees that MXCSR save/restore observes mxcsr_mask exactly.
+     */
     LSX4_FEX_CAP_EXACT_GUEST_CPU_PROFILE_V6 = UINT64_C(1) << 11,
-
-
-
-
-
-
+    /*
+     * The backend accepts process-immutable diagnostic overrides for the
+     * vector or REP MOVS/STOS parts of its software-TSO model. An activated
+     * relaxed runtime must clear LSX4_FEX_CAP_STRONG_MEMORY from its effective
+     * capabilities; this bit advertises the A/B transport, not strong memory.
+     */
     LSX4_FEX_CAP_MEMORY_MODEL_AB_OVERRIDES = UINT64_C(1) << 12,
 };
 
@@ -192,11 +192,11 @@ enum {
 };
 
 enum {
-
-
-
-
-
+    /*
+     * The HLE completed by requesting termination of the current guest run.
+     * rax contains the guest-visible exit value. A backend must not resume at
+     * the instruction following the thunk when this bit is present.
+     */
     LSX4_FEX_HLE_RESULT_GUEST_EXIT = UINT32_C(1) << 0,
 };
 
@@ -213,7 +213,7 @@ enum {
     LSX4_FEX_RANGE_HLE_TRAMPOLINE = UINT32_C(1) << 2,
     LSX4_FEX_RANGE_SELF_MODIFYING = UINT32_C(1) << 3,
     LSX4_FEX_RANGE_HLE_FRAME_POOL = UINT32_C(1) << 4,
-
+    /* Immutable module text eligible for advisory persistent RIP seeding. */
     LSX4_FEX_RANGE_PERSISTENT_MODULE = UINT32_C(1) << 5,
 };
 
@@ -225,11 +225,11 @@ enum {
 enum {
     LSX4_FEX_SIGNAL_USE_EXPLICIT_CONTEXT = UINT32_C(1) << 0,
     LSX4_FEX_SIGNAL_SYNCHRONOUS = UINT32_C(1) << 1,
-
-
-
-
-
+    /*
+     * Deliver a PS4 kernel-exception action as
+     * (signum, ucontext, siginfo).  Ordinary SA_SIGINFO delivery retains the
+     * POSIX (signum, siginfo, ucontext) order when this bit is absent.
+     */
     LSX4_FEX_SIGNAL_CONTEXT_ARG1 = UINT32_C(1) << 2,
 };
 
@@ -243,15 +243,15 @@ typedef struct Lsx4FexXmm128 {
     uint64_t high;
 } Lsx4FexXmm128;
 
-
-
-
-
-
-
-
-
-
+/*
+ * LSX4_FEX_CAP_HLE_FRAME_V3 guarantees lossless native_function, guest
+ * RIP/RSP, input RAX, six integer arguments, and eight XMM arguments.
+ * Typed SysV metadata is optional sideband: NO_CLASS/zero fields together
+ * with abi_descriptor_id == 0 mean that host dispatch derives the ABI from
+ * native_function.  A backend must propagate any nonzero metadata supplied
+ * by the caller, but must not invent a universal INTEGER return contract for
+ * a host-derived call.
+ */
 typedef struct Lsx4FexHleCallFrameV3 {
     uint32_t struct_size;
     uint32_t abi_version;
@@ -319,13 +319,13 @@ typedef struct Lsx4FexGuestSignalActionV3 {
     int32_t signum;
     uint32_t action_flags;
     uint64_t handler;
-
-
-
-
-
+    /*
+     * Reserved for non-Orbis ABIs.  PS4 sigaction has no user restorer, so
+     * callers must pass zero and a PS4 backend must reject nonzero values.
+     * The backend performs the sigreturn-equivalent ucontext restore itself.
+     */
     uint64_t restorer;
-
+    /* Guest sigset bits temporarily added while handler is active. */
     uint64_t mask_low;
     uint64_t mask_high;
 } Lsx4FexGuestSignalActionV3;
@@ -374,7 +374,7 @@ typedef struct Lsx4FexGuestCallbackRequestV3 {
     uint64_t input_rax;
 } Lsx4FexGuestCallbackRequestV3;
 
-
+/* Guest callback metadata is caller-owned and round-trips in the result. */
 
 typedef Lsx4FexHleResultFrameV3 Lsx4FexGuestCallbackResultV3;
 
@@ -405,13 +405,13 @@ typedef struct Lsx4FexExecutableRangeSnapshotV5 {
     uint32_t reserved;
 } Lsx4FexExecutableRangeSnapshotV5;
 
-
-
-
-
-
-
-
+/*
+ * Range generation is monotonically increasing.  A zero expected_generation
+ * accepts the current generation; a nonzero mismatch returns INVALID_STATE.
+ * Snapshot supports a two-call query: ranges=NULL/capacity=0 obtains the
+ * required range_count and generation.  Invalidate always drops translated
+ * code for the supplied spans and removes registrations only when requested.
+ */
 
 typedef struct Lsx4FexMappedEntryRequestV5 {
     uint32_t struct_size;
@@ -453,34 +453,34 @@ typedef void (*Lsx4FexLogCallbackV3)(void* callback_context, int32_t priority,
 typedef int32_t (*Lsx4FexHleDispatchCallbackV3)(
     void* callback_context, const Lsx4FexHleCallFrameV3* call,
     Lsx4FexHleResultFrameV3* result);
-
-
-
-
-
-
+/*
+ * Optional integer-only leaf fast path. Returning one means that result_rax
+ * is authoritative; returning zero asks the backend to execute the unchanged
+ * full dispatch_hle path. The provider must admit only targets whose complete
+ * result is RAX and which cannot replace or exit the guest context.
+ */
 typedef int32_t (*Lsx4FexTryLeafHleDispatchCallbackV3)(
     void* callback_context, uint64_t native_function, uint64_t guest_rip,
     uint64_t guest_rsp, const uint64_t gpr[LSX4_FEX_HLE_GPR_ARGUMENT_COUNT],
     uint64_t* result_rax);
-
-
-
-
-
-
-
+/*
+ * Optional exact typed-time fast path. The backend may call this member only
+ * from the separately negotiated typed-time thunk identity. Returning one
+ * publishes an RAX-only result; zero keeps the unchanged generic HLE route.
+ * Full FEX architectural spill/fill remains outside this callback, so guest
+ * pointer faults and context replacement retain their published frame.
+ */
 typedef int32_t (*Lsx4FexTryTypedTimeHleDispatchCallbackV3)(
     void* callback_context, uint64_t native_function, uint64_t guest_rip,
     uint64_t guest_rsp, const uint64_t gpr[LSX4_FEX_HLE_GPR_ARGUMENT_COUNT],
     uint64_t* result_rax);
-
-
-
-
-
-
-
+/*
+ * Optional pure scalar floating-point fast path. Returning one publishes the
+ * complete scalar return in XMM0; returning zero keeps the unchanged generic
+ * HLE route. The provider may admit only exact unary/binary f32/f64 targets:
+ * pointer-writing, stack-argument, non-local, and context-exit targets must
+ * remain on dispatch_hle. The first two XMM entries carry the scalar inputs.
+ */
 typedef int32_t (*Lsx4FexTryScalarFpHleDispatchCallbackV3)(
     void* callback_context, uint64_t native_function, uint64_t guest_rip,
     uint64_t guest_rsp, const uint64_t gpr[LSX4_FEX_HLE_GPR_ARGUMENT_COUNT],
@@ -496,15 +496,15 @@ enum {
     LSX4_FEX_GUEST_MEMORY_ACCESS_NO_HOST_REENTRY = UINT32_C(1) << 2,
 };
 
-
-
-
-
-
-
-
-
-
+/*
+ * Rare-path lease used by the FEX unaligned-atomic recovery landing.  A
+ * successful acquire keeps the complete helper footprint mapped with the
+ * requested guest permissions and prepared for CPU access until release.
+ * NO_HOST_REENTRY promises that the backend performs only bounded direct CPU
+ * memory access until the matching release: no HLE dispatch, GPU submit/wait,
+ * nested lease acquire, or other host callback.  The token is opaque and
+ * owned by the callback provider.
+ */
 typedef int32_t (*Lsx4FexAcquireGuestMemoryLeaseV3)(
     void* callback_context, uint64_t guest_address, uint64_t size,
     uint32_t access_flags, uint64_t* lease_token);
@@ -540,12 +540,12 @@ typedef Lsx4FexCpuidResultV6 (*Lsx4FexQueryCpuidFnV6)(
 typedef uint64_t (*Lsx4FexQueryXcrFnV6)(const void* profile_context,
                                         uint32_t index);
 
-
-
-
-
-
-
+/*
+ * Process-resident, immutable guest architecture contract.  A backend may
+ * claim LSX4_FEX_CAP_EXACT_GUEST_CPU_PROFILE_V6 only when the same provider is
+ * authoritative in its optimizer, generated-code call cells, public query
+ * API, context save/restore, and persistent-code-cache identity.
+ */
 typedef struct Lsx4FexGuestCpuProfileV6 {
     uint32_t struct_size;
     uint32_t abi_version;
@@ -569,11 +569,11 @@ enum {
     LSX4_FEX_CONFIG_MAXINST_512_AB = UINT32_C(1) << 3,
     LSX4_FEX_CONFIG_MAXINST_256_AB = UINT32_C(1) << 4,
     LSX4_FEX_CONFIG_PERSISTENT_RIP_SEED_AB = UINT32_C(1) << 5,
-
+    /* Same-binary control: retain the legacy terminal-thunk RA save/restore. */
     LSX4_FEX_CONFIG_PRESERVE_TERMINAL_THUNK_DYNAMIC_REGS_AB = UINT32_C(1) << 6,
-
+    /* Same-binary control: retain the legacy 944-byte typed-time bridge frame. */
     LSX4_FEX_CONFIG_PRESERVE_TYPED_TIME_COMMON_FRAME_AB = UINT32_C(1) << 7,
-
+    /* Same-binary control: retain the legacy shared fetch_add(0) telemetry RMW. */
     LSX4_FEX_CONFIG_PRESERVE_ZERO_DEFERRED_PROMOTION_RMW_AB = UINT32_C(1) << 8,
 };
 
@@ -639,9 +639,9 @@ typedef struct Lsx4FexQueryResultV3 {
     const char* strong_memory_model;
     const char* status_message;
     uint64_t request_cookie;
-
+    /* Optional size-prefixed V3 tail: monotonic native blocks published by FEX. */
     uint64_t published_executable_blocks;
-
+    /* Optional size-prefixed V3 tail: managed FEX JIT/code-cache telemetry. */
     uint64_t code_cache_generation;
     uint64_t code_cache_retained_rotations;
     uint64_t code_cache_generation_resets;
@@ -709,12 +709,12 @@ typedef int32_t (*Lsx4FexSetGuestTlsFnV3)(void* backend_context,
 typedef int32_t (*Lsx4FexBindHostThreadFnV3)(
     void* backend_context, const Lsx4FexThreadIdentityV3* thread);
 typedef int32_t (*Lsx4FexUnbindHostThreadFnV3)(void* backend_context);
-
-
-
-
-
-
+/*
+ * Final guest-pthread lifetime boundary. Unlike unbind_host_thread, this is
+ * destructive and must be called only after the guest thread's cleanup
+ * handlers and TLS destructors have completed. Temporary HLE/module binds use
+ * unbind_host_thread alone and retain their backend thread state.
+ */
 typedef int32_t (*Lsx4FexReleaseGuestThreadFnV3)(
     void* backend_context, const Lsx4FexThreadIdentityV3* thread);
 typedef int32_t (*Lsx4FexSnapshotExecutableRangesFnV5)(
@@ -726,20 +726,20 @@ typedef int32_t (*Lsx4FexInvalidateExecutableRangesFnV5)(
     void* backend_context, const Lsx4FexExecutableRangeV5* ranges,
     uint32_t range_count, uint32_t invalidate_flags, uint64_t expected_generation,
     uint64_t* new_generation);
-
-
-
-
-
-
+/*
+ * Invoked only by LSX4's process-wide signal owner.  The implementation must
+ * be async-signal-safe and may mutate raw_context to land at a FEX dispatcher
+ * recovery stub.  It returns Lsx4FexHostSignalDispositionV3; negative values
+ * are Lsx4FexStatusV3 failures and must never be interpreted as handled.
+ */
 typedef int32_t (*Lsx4FexHandleHostSignalFnV3)(
     void* backend_context, int32_t signum, const void* signal_info,
     void* raw_context);
-
-
-
-
-
+/*
+ * Async-signal-safe ownership probe for a raw host signal context.  Returns
+ * one only when the bound active FEX thread is executing published generated
+ * code at the context PC; zero means host/dispatcher/stale/unbound context.
+ */
 typedef int32_t (*Lsx4FexClassifySignalContextPcFnV3)(
     void* backend_context, const void* raw_context);
 
@@ -781,7 +781,7 @@ int32_t lsx4_fex_backend_get_api_v3(uint32_t requested_abi, uint32_t output_size
                                     Lsx4FexBackendApiV3* output);
 
 #ifdef __cplusplus
-}
+} // extern "C"
 #endif
 
 #ifdef __cplusplus
@@ -1137,6 +1137,6 @@ static_assert(std::is_trivially_copyable_v<Lsx4FexGuestCallbackResultV3>);
 #undef LSX4_FEX_ABI_ASSERT_OFFSET
 #undef LSX4_FEX_ABI_ASSERT_POD
 
-#endif
+#endif // __cplusplus
 
-#endif
+#endif // LSX4_EXECUTOR_FEX_BACKEND_ABI_V3_H

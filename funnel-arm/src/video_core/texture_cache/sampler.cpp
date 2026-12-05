@@ -14,7 +14,12 @@
 namespace VideoCore {
 
 Sampler::Sampler(const Vulkan::Instance& instance, const AmdGpu::Sampler& sampler,
-                 const AmdGpu::BorderColorBuffer border_color_base) {
+                 const AmdGpu::BorderColorBuffer border_color_base)
+    : Sampler(instance, sampler, border_color_base,
+              sampler.depth_compare_func != AmdGpu::DepthCompare::Never) {}
+
+Sampler::Sampler(const Vulkan::Instance& instance, const AmdGpu::Sampler& sampler,
+                 const AmdGpu::BorderColorBuffer border_color_base, const bool is_depth) {
     using namespace Vulkan;
     const bool anisotropy_requested = instance.IsAnisotropicFilteringSupported() &&
                                       (AmdGpu::IsAnisoFilter(sampler.xy_mag_filter) ||
@@ -65,6 +70,20 @@ Sampler::Sampler(const Vulkan::Instance& instance, const AmdGpu::Sampler& sample
         }
     }();
 
+    // GCN's MIP_FILTER_NONE disables mip selection; it is not merely nearest mip
+    // filtering. Vulkan has no equivalent sampler mode, so constrain the sampler
+    // to level zero of the image view (the guest resource's base level) when doing
+    // so cannot change within-level filtering. Keep the legacy range for differing
+    // min/mag or anisotropic filters because clamping Vulkan LOD to zero would force
+    // the magnification path and would not be semantically equivalent there.
+    const auto min_filter = sampler.xy_min_filter.Value();
+    const auto mag_filter = sampler.xy_mag_filter.Value();
+    const bool force_base_level =
+        sampler.mip_filter.Value() == AmdGpu::MipFilter::None && min_filter == mag_filter &&
+        !AmdGpu::IsAnisoFilter(min_filter) && !AmdGpu::IsAnisoFilter(mag_filter);
+    const float effective_min_lod = force_base_level ? 0.0f : sampler.MinLod();
+    const float effective_max_lod = force_base_level ? 0.0f : sampler.MaxLod();
+
     const bool exec_probe = Libraries::GnmDriver::ExecutorReplayActive();
 #ifdef __ANDROID__
     if (exec_probe) {
@@ -90,10 +109,10 @@ Sampler::Sampler(const Vulkan::Instance& instance, const AmdGpu::Sampler& sample
         .mipLodBias = std::min(sampler.LodBias(), instance.MaxSamplerLodBias()),
         .anisotropyEnable = anisotropy_enable,
         .maxAnisotropy = max_anisotropy,
-        .compareEnable = sampler.depth_compare_func != AmdGpu::DepthCompare::Never,
+        .compareEnable = is_depth, // GCN comparison is selected by the instruction.
         .compareOp = LiverpoolToVK::DepthCompare(sampler.depth_compare_func),
-        .minLod = sampler.MinLod(),
-        .maxLod = sampler.MaxLod(),
+        .minLod = effective_min_lod,
+        .maxLod = effective_max_lod,
         .borderColor = border_color,
         .unnormalizedCoordinates = false,
     };

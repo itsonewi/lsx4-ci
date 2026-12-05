@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
@@ -24,6 +25,7 @@
 #include "ntapi.h"
 #ifdef __ANDROID__
 #include <android/log.h>
+#include <sys/system_properties.h>
 #endif
 #ifdef __APPLE__
 #include <mach/mach.h>
@@ -55,6 +57,27 @@ namespace {
 
 constexpr const char* AndroidThreadAffinityLogTag = "LSX4Native";
 
+// Four CPUs is the smallest pool that still lets the guest workers, the audio
+// mixer and the JIT background compilers run without contending with each
+// other once the latency and graphics CPUs have been reserved.
+constexpr int kMinimumComputeCpus = 4;
+
+std::atomic_uint32_t g_android_scheduler_mode{3};
+std::atomic_uint32_t g_android_preferred_heavy_threads{4};
+
+// Same bisection-marker convention as the Vulkan driver optimization path:
+// the marker is absent in normal runs, and dropping the file into lsx4-home
+// restores the previous behaviour for an A/B without rebuilding.
+bool GuestComputeYieldsGraphicsCpu() noexcept {
+    static const bool yields = [] {
+        const std::string path{
+            "/data/data/app.lsx4.android/files/lsx4-home/"
+            "run-bisect-guest-compute-keeps-graphics-cpu"};
+        return ::access(path.c_str(), F_OK) != 0;
+    }();
+    return yields;
+}
+
 struct AndroidCpuTopology {
     cpu_set_t baseline_allowed{};
     cpu_set_t prime_cpus{};
@@ -72,6 +95,9 @@ struct AndroidCpuTopology {
     int latency_count{};
     int graphics_count{};
     int compute_count{};
+    bool cortex_x4{};
+    bool snapdragon_8_gen_3{};
+    bool snapdragon_8_gen_5{};
     bool usable{};
 };
 
@@ -91,6 +117,77 @@ int CountCpus(const cpu_set_t& cpus) {
         count += CPU_ISSET(cpu, &cpus) ? 1 : 0;
     }
     return count;
+}
+
+bool EqualCpus(const cpu_set_t& lhs, const cpu_set_t& rhs) {
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+        if (CPU_ISSET(cpu, &lhs) != CPU_ISSET(cpu, &rhs)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::uint64_t CpuMask64(const cpu_set_t& cpus) {
+    std::uint64_t mask = 0;
+    for (int cpu = 0; cpu < std::min(CPU_SETSIZE, 64); ++cpu) {
+        if (CPU_ISSET(cpu, &cpus)) {
+            mask |= std::uint64_t{1} << cpu;
+        }
+    }
+    return mask;
+}
+
+bool ReadCpuMidr(const int cpu, std::uint32_t& midr) {
+    std::ifstream input{"/sys/devices/system/cpu/cpu" + std::to_string(cpu) +
+                        "/regs/identification/midr_el1"};
+    std::uint64_t value = 0;
+    input >> std::hex >> value;
+    if (!input || value > std::numeric_limits<std::uint32_t>::max()) {
+        return false;
+    }
+    midr = static_cast<std::uint32_t>(value);
+    return true;
+}
+
+bool HasCortexX4(const cpu_set_t& allowed) {
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+        if (!CPU_ISSET(cpu, &allowed)) {
+            continue;
+        }
+        std::uint32_t midr = 0;
+        if (ReadCpuMidr(cpu, midr) && ((midr >> 24) & 0xffu) == 0x41u &&
+            ((midr >> 4) & 0xfffu) == 0xd82u) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool IsSm8650() {
+    char value[PROP_VALUE_MAX]{};
+    if (__system_property_get("ro.soc.model", value) <= 0) {
+        return false;
+    }
+    std::string normalized{value};
+    std::ranges::transform(normalized, normalized.begin(),
+                           [](const unsigned char ch) {
+                               return static_cast<char>(std::tolower(ch));
+                           });
+    return normalized == "sm8650";
+}
+
+bool IsSm8850() {
+    char value[PROP_VALUE_MAX]{};
+    if (__system_property_get("ro.soc.model", value) <= 0) {
+        return false;
+    }
+    std::string normalized{value};
+    std::ranges::transform(normalized, normalized.begin(),
+                           [](const unsigned char ch) {
+                               return static_cast<char>(std::tolower(ch));
+                           });
+    return normalized == "sm8850";
 }
 
 std::uint64_t ReadPositiveCpuValue(const int cpu, const char* relative_path) {
@@ -146,6 +243,9 @@ void DiscoverAndroidCpuTopology() {
                             topology.baseline_count);
         return;
     }
+    topology.cortex_x4 = HasCortexX4(topology.baseline_allowed);
+    topology.snapdragon_8_gen_3 = topology.cortex_x4 && IsSm8650();
+    topology.snapdragon_8_gen_5 = IsSm8850();
 
     std::array<std::uint64_t, CPU_SETSIZE> candidate_scores{};
     if (DiscoverScoreSource(topology.baseline_allowed, "cpu_capacity", candidate_scores,
@@ -229,11 +329,9 @@ void DiscoverAndroidCpuTopology() {
         }
     }
 
-    // Keep the frame-latency guest and GPU command threads off each other's
-    // CPU. Heavy Android emulators otherwise concentrate both, plus inherited
-    // guest workers, on the same small prime island. Pick the two strongest
-    // allowed CPUs deterministically and leave the remaining CPUs to audio,
-    // physics and other guest workers.
+    // Keep the frame-latency guest and GPU command threads on separate CPUs.
+    // Guest workers may use the GPU-command CPU while it is idle, while the
+    // strongest latency CPU remains exclusive to the guest main thread.
     int latency_cpu = -1;
     int graphics_cpu = -1;
     for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
@@ -276,11 +374,18 @@ void DiscoverAndroidCpuTopology() {
         if (latency_cpu >= 0) {
             CPU_CLR(latency_cpu, &topology.compute_cpus);
         }
-        if (graphics_cpu >= 0) {
+        // Guest compute used to keep the graphics CPU on the assumption that a
+        // worker may borrow it while the GPU command thread is idle. Measured
+        // on an 8-CPU device that assumption does not hold: a guest worker at
+        // 83% duty shared the graphics CPU and left the GPU command thread
+        // ready-but-unscheduled for 53% of the wall window, while the six
+        // remaining CPUs idled near their minimum frequency. Yield the
+        // graphics CPU whenever enough CPUs remain to absorb the workers.
+        if (graphics_cpu >= 0 && topology.baseline_count - 2 >= kMinimumComputeCpus &&
+            GuestComputeYieldsGraphicsCpu()) {
             CPU_CLR(graphics_cpu, &topology.compute_cpus);
         }
     }
-    topology.compute_count = topology.baseline_count;
     topology.compute_count = CountCpus(topology.compute_cpus);
     topology.usable = topology.latency_count == 1 &&
                       topology.graphics_count == 1 &&
@@ -290,10 +395,16 @@ void DiscoverAndroidCpuTopology() {
         AndroidThreadAffinityLogTag,
         "[EXECUTOR_THREAD_AFFINITY_TOPOLOGY] enabled=%d source=%s allowed=%d "
         "prime=%d performance=%d latency=%d graphics=%d compute=%d "
+        "computeYieldsGraphics=%d cortexX4=%d snapdragon8Gen3=%d "
+        "snapdragon8Gen5=%d "
         "latencyCpu=%d graphicsCpu=%d min=%llu max=%llu",
         topology.usable ? 1 : 0, topology.score_source, topology.baseline_count,
         topology.prime_count, topology.performance_count, topology.latency_count,
-        topology.graphics_count, topology.compute_count, latency_cpu, graphics_cpu,
+        topology.graphics_count, topology.compute_count,
+        (graphics_cpu >= 0 && !CPU_ISSET(graphics_cpu, &topology.compute_cpus)) ? 1 : 0,
+        topology.cortex_x4 ? 1 : 0, topology.snapdragon_8_gen_3 ? 1 : 0,
+        topology.snapdragon_8_gen_5 ? 1 : 0,
+        latency_cpu, graphics_cpu,
         static_cast<unsigned long long>(topology.minimum_score),
         static_cast<unsigned long long>(topology.maximum_score));
 }
@@ -306,6 +417,8 @@ const char* ThreadAffinityClassName(const ThreadAffinityClass affinity_class) {
         return "guest_compute";
     case ThreadAffinityClass::GraphicsDriver:
         return "graphics_driver";
+    case ThreadAffinityClass::PrimaryGuest:
+        return "primary_guest";
     }
     return "unknown";
 }
@@ -319,11 +432,64 @@ void InitializeAndroidThreadAffinity() {
 #endif
 }
 
+bool IsSnapdragon8Gen3Host() {
+#ifdef __ANDROID__
+    InitializeAndroidThreadAffinity();
+    return GetAndroidCpuTopology().snapdragon_8_gen_3;
+#else
+    return false;
+#endif
+}
+
+bool IsSnapdragon8Gen5Host() {
+#ifdef __ANDROID__
+    InitializeAndroidThreadAffinity();
+    return GetAndroidCpuTopology().snapdragon_8_gen_5;
+#else
+    return false;
+#endif
+}
+
+void ConfigureAndroidThreadScheduler(const u32 scheduler_mode,
+                                     const u32 preferred_heavy_threads) {
+#ifdef __ANDROID__
+    g_android_scheduler_mode.store(std::min(scheduler_mode, 3U),
+                                   std::memory_order_release);
+    g_android_preferred_heavy_threads.store(
+        std::clamp(preferred_heavy_threads, 1U, 8U),
+        std::memory_order_release);
+    __android_log_print(
+        ANDROID_LOG_INFO, AndroidThreadAffinityLogTag,
+        "[EXECUTOR_THREAD_SCHEDULER_CONFIG] mode=%u preferredHeavy=%u",
+        g_android_scheduler_mode.load(std::memory_order_relaxed),
+        g_android_preferred_heavy_threads.load(std::memory_order_relaxed));
+#else
+    (void)scheduler_mode;
+    (void)preferred_heavy_threads;
+#endif
+}
+
 bool ApplyCurrentThreadAffinity(const ThreadAffinityClass affinity_class) {
 #ifdef __ANDROID__
     InitializeAndroidThreadAffinity();
     const auto& topology = GetAndroidCpuTopology();
-    if (!topology.usable) {
+    const u32 requested_scheduler_mode =
+        g_android_scheduler_mode.load(std::memory_order_acquire);
+    // Auto resolves from the discovered topology instead of being an alias
+    // for Emulator: heterogeneous usable CPUs get role placement, while a
+    // homogeneous or incomplete topology is left to Android's scheduler.
+    const u32 scheduler_mode = requested_scheduler_mode == 3
+                                   ? (topology.usable &&
+                                              topology.maximum_score > topology.minimum_score
+                                          ? 1U
+                                          : 0U)
+                                   : requested_scheduler_mode;
+    if (scheduler_mode == 0) {
+        // OS mode is a true no-op: inheriting Android's current cpuset is not
+        // equivalent to restoring the process-wide mask captured at startup.
+        return true;
+    }
+    if (!topology.usable && scheduler_mode != 0) {
         return false;
     }
 
@@ -334,14 +500,57 @@ bool ApplyCurrentThreadAffinity(const ThreadAffinityClass affinity_class) {
     }
     const int current_count = CountCpus(current_allowed);
 
+    const int requested_heavy = static_cast<int>(
+        g_android_preferred_heavy_threads.load(std::memory_order_acquire));
+    const auto select_fastest = [&](const cpu_set_t& source) {
+        cpu_set_t selected;
+        CPU_ZERO(&selected);
+        std::array<int, CPU_SETSIZE> ranked{};
+        int ranked_count = 0;
+        for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+            if (CPU_ISSET(cpu, &source)) {
+                ranked[static_cast<std::size_t>(ranked_count++)] = cpu;
+            }
+        }
+        std::sort(ranked.begin(), ranked.begin() + ranked_count,
+                  [&](const int lhs, const int rhs) {
+                      const auto left = topology.scores[static_cast<std::size_t>(lhs)];
+                      const auto right = topology.scores[static_cast<std::size_t>(rhs)];
+                      return left != right ? left > right : lhs > rhs;
+                  });
+        for (int index = 0; index < std::min(requested_heavy, ranked_count); ++index) {
+            CPU_SET(ranked[static_cast<std::size_t>(index)], &selected);
+        }
+        return selected;
+    };
+    const cpu_set_t performance_policy_cpus =
+        select_fastest(topology.baseline_allowed);
+    const cpu_set_t preferred_compute_cpus =
+        select_fastest(topology.compute_cpus);
     const cpu_set_t& role_cpus = [&]() -> const cpu_set_t& {
         switch (affinity_class) {
         case ThreadAffinityClass::LatencyPerformance:
             return topology.latency_cpus;
         case ThreadAffinityClass::GuestCompute:
-            return topology.compute_cpus;
+            if (scheduler_mode == 2 && CountCpus(performance_policy_cpus) != 0) {
+                return performance_policy_cpus;
+            }
+            return CountCpus(preferred_compute_cpus) != 0
+                       ? preferred_compute_cpus
+                       : topology.compute_cpus;
         case ThreadAffinityClass::GraphicsDriver:
             return topology.graphics_cpus;
+        case ThreadAffinityClass::PrimaryGuest:
+            // On the observed SM8650/HyperOS path, a singleton request before
+            // fan-out leaves child guest threads on that same CPU and their
+            // later widening request does not change the effective mask.
+            // Request the configured fastest set before the primary guest
+            // fans out so child placement starts from the selected policy.
+            return CountCpus(performance_policy_cpus) != 0
+                       ? performance_policy_cpus
+                       : (topology.snapdragon_8_gen_3
+                              ? topology.performance_cpus
+                              : topology.latency_cpus);
         }
         return topology.baseline_allowed;
     }();
@@ -360,26 +569,71 @@ bool ApplyCurrentThreadAffinity(const ThreadAffinityClass affinity_class) {
 
     const int result = sched_setaffinity(0, sizeof(requested), &requested);
     const int saved_errno = result == 0 ? 0 : errno;
+    int fallback_result = -1;
+    int fallback_errno = 0;
+    int fallback_requested_count = 0;
+    bool fallback_applied = false;
+    cpu_set_t fallback_requested;
+    CPU_ZERO(&fallback_requested);
+    if (result != 0 && saved_errno == EINVAL &&
+        (affinity_class == ThreadAffinityClass::GraphicsDriver ||
+         affinity_class == ThreadAffinityClass::LatencyPerformance ||
+         affinity_class == ThreadAffinityClass::PrimaryGuest)) {
+        for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+            if (!CPU_ISSET(cpu, &topology.baseline_allowed) ||
+                !CPU_ISSET(cpu, &topology.performance_cpus)) {
+                continue;
+            }
+            if (affinity_class == ThreadAffinityClass::GraphicsDriver &&
+                CPU_ISSET(cpu, &topology.latency_cpus)) {
+                continue;
+            }
+            CPU_SET(cpu, &fallback_requested);
+        }
+        fallback_requested_count = CountCpus(fallback_requested);
+        if (fallback_requested_count != 0) {
+            fallback_result =
+                sched_setaffinity(0, sizeof(fallback_requested), &fallback_requested);
+            fallback_errno = fallback_result == 0 ? 0 : errno;
+            fallback_applied = fallback_result == 0;
+        }
+    }
     cpu_set_t actual;
     CPU_ZERO(&actual);
-    const int actual_count =
-        result == 0 && sched_getaffinity(0, sizeof(actual), &actual) == 0
-            ? CountCpus(actual)
-            : 0;
+    const bool actual_read = (result == 0 || fallback_applied) &&
+                             sched_getaffinity(0, sizeof(actual), &actual) == 0;
+    const int actual_count = actual_read ? CountCpus(actual) : 0;
+    const cpu_set_t& expected = fallback_applied ? fallback_requested : requested;
+    const bool exact = actual_read && EqualCpus(actual, expected);
 
-    static std::array<std::atomic_uint32_t, 3> log_counts{};
+    static std::array<std::atomic_uint32_t, 4> log_counts{};
     const auto role_index = static_cast<std::size_t>(affinity_class);
     if (role_index < log_counts.size() &&
         log_counts[role_index].fetch_add(1, std::memory_order_relaxed) < 16) {
         __android_log_print(
-            result == 0 ? ANDROID_LOG_INFO : ANDROID_LOG_WARN,
+            exact ? ANDROID_LOG_INFO : ANDROID_LOG_WARN,
             AndroidThreadAffinityLogTag,
             "[EXECUTOR_THREAD_AFFINITY] role=%s before=%d requested=%d actual=%d "
-            "result=%d errno=%d",
+            "beforeMask=0x%llx requestedMask=0x%llx actualMask=0x%llx exact=%d "
+            "result=%d errno=%d fallback=%d fallbackRequested=%d "
+            "fallbackResult=%d fallbackErrno=%d schedulerRequested=%u "
+            "schedulerEffective=%u preferredHeavy=%u",
             ThreadAffinityClassName(affinity_class), current_count, requested_count,
-            actual_count, result, saved_errno);
+            actual_count,
+            static_cast<unsigned long long>(CpuMask64(current_allowed)),
+            static_cast<unsigned long long>(CpuMask64(expected)),
+            static_cast<unsigned long long>(CpuMask64(actual)), exact ? 1 : 0,
+            result, saved_errno, fallback_applied ? 1 : 0,
+            fallback_requested_count, fallback_result, fallback_errno,
+            requested_scheduler_mode, scheduler_mode,
+            g_android_preferred_heavy_threads.load(std::memory_order_relaxed));
     }
-    return result == 0 && actual_count != 0;
+    // A broad performance-cluster fallback keeps the thread off LITTLE CPUs,
+    // but it is not the final isolated role placement. Return false so a
+    // latency-critical caller can retry the preferred single CPU after Android
+    // has brought that core online.
+    return result == 0 && !fallback_applied && actual_read &&
+           EqualCpus(actual, requested);
 #else
     (void)affinity_class;
     return false;

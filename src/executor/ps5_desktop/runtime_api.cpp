@@ -98,9 +98,9 @@ constexpr std::size_t Ps5MutexObjectPoolOffset = 0x4000;
 constexpr std::size_t Ps5MutexObjectSize = 0x100;
 constexpr std::uint64_t Ps5DirectMapHint = 0x2000000000ull;
 constexpr std::uint64_t Ps5DirectMapStride = 0x20000000ull;
-
-
-
+// Gen5's flexible virtual allocator starts below the direct-memory aperture.
+// Keeping it in the 0x20... direct-map range eventually exhausts every coarse
+// search slot in games which map large direct heaps during startup.
 constexpr std::uint64_t Ps5FlexibleMapHint = 0x600000000ull;
 constexpr std::uint64_t Ps5LibcHeapHint = 0x3000000000ull;
 constexpr std::uint64_t Ps5LibcHeapStride = 0x20000000ull;
@@ -483,9 +483,9 @@ bool UseFullGen5Graphics() {
     return false;
 #endif
 }
-
-
-
+// A gameplay frame commonly references more than 24 atlas textures.  Keeping
+// less than one full working set makes the FIFO cache decode the same BC
+// atlases again on every submit.
 constexpr std::uint32_t AgcCpuTextureCacheLimit = 64u;
 
 struct AgcDiagnosticDraw {
@@ -697,10 +697,10 @@ struct RuntimeState {
 
 RuntimeState g_runtime;
 
-
-
-
-
+// Android lifecycle pause is a cooperative gate. The uncontended path is a
+// single atomic load; threads only take the mutex after a real pause request.
+// This deliberately does not suspend renderer/submit threads while they hold
+// driver locks.
 std::atomic<bool> g_runtime_pause_requested{};
 std::mutex g_runtime_pause_mutex;
 std::condition_variable g_runtime_pause_changed;
@@ -729,14 +729,10 @@ std::atomic<std::uint32_t> g_runtime_pause_parked{};
 }
 
 void ClearRuntimePauseForShutdown() noexcept {
-    {
-        std::scoped_lock lock{g_runtime_pause_mutex};
-        if (g_runtime_pause_requested.exchange(false, std::memory_order_acq_rel)) {
-            g_runtime_resume_transitions.fetch_add(1u, std::memory_order_relaxed);
-        }
+    if (g_runtime_pause_requested.exchange(false, std::memory_order_acq_rel)) {
+        g_runtime_resume_transitions.fetch_add(1u, std::memory_order_relaxed);
     }
     g_runtime_pause_changed.notify_all();
-    Lsx4::Ps5Desktop::SetPs5AudioSessionPaused(false);
 }
 
 enum class Ps5GuestCpuBackend : std::uint32_t {
@@ -1260,9 +1256,9 @@ struct GuestAccessCacheEntry {
     std::uint32_t protection{};
 };
 
-
-
-
+// Guest code routinely alternates between its stack, TLS and heap mappings.
+// A single-entry cache turns that normal pattern into a global runtime mutex
+// acquisition for almost every HLE copy.
 thread_local std::array<GuestAccessCacheEntry, 32>
     g_guest_access_cache{};
 thread_local std::size_t g_guest_access_cache_cursor{};
@@ -2486,8 +2482,8 @@ struct ActiveSubmitResourceSnapshot {
             }
         }
 
-
-
+        // Re-capture the union when pages overlap.  This keeps one coherent
+        // submit snapshot instead of accumulating duplicate resource copies.
         for (auto iterator = ranges.begin();
              iterator != ranges.end();) {
             const auto existing_end =
@@ -3590,12 +3586,12 @@ bool ExecutePs5FexGuest(const Lsx4Ps5GuestEntry& entry,
         }
     }
     if (!nested && guest_rsp == 0) {
-
-
-
-
-
-
+        // Callback-only FEX records otherwise fall back to the adapter's
+        // private scratch stack.  PS5 HLE calls validate every guest output
+        // pointer against the runtime mapping registry, so an out-parameter
+        // placed on that private stack is rejected even though FEX can access
+        // it.  Lease the same registered guest-stack reservoir used by the
+        // independent JIT and make that mapping authoritative for FEX too.
         automatic_stack.lease =
             Executor::Jit::BorrowGuestStackWindow();
         const auto aligned_stack_top =
@@ -7333,10 +7329,10 @@ bool TryAgcTextureSourceProbe(
         return false;
     }
 
-
-
-
-
+    // GameMaker reuses the same GPU allocation for unrelated texture pages
+    // across rooms. Sparse probes can miss those atlas updates completely,
+    // leaving menu/title data visible in gameplay. Hash the whole source,
+    // but only periodically at the cache call site below.
     constexpr std::size_t ProbeBytes = 64u * 1024u;
     static thread_local std::vector<std::uint8_t> sample;
     sample.resize(static_cast<std::size_t>(
@@ -9955,11 +9951,11 @@ bool TryCompositeAgcCpuDraw(
         gpu_draw.texture_height = draw.texture_height;
         gpu_draw.instance_count = draw.instance_count;
         gpu_draw.require_target_source = target_source;
-
-
-
-
-
+        // SharpEmu/AGC defines CB_BLEND_CONTROL.ENABLE at bit 30.
+        // The factor fields remain populated while blending is disabled
+        // (notably 0x25040504 on GameMaker render-target copies), so using
+        // SRC_BLEND==0 as the enable test incorrectly alpha-composites the
+        // final surface over its previous contents.
         const auto blend_enabled =
             ((draw.cx_blend0_control >> 30u) & 1u) != 0u;
         const auto color_source_factor =
@@ -9992,9 +9988,9 @@ bool TryCompositeAgcCpuDraw(
                 blend_enabled && color_source_factor == 1u &&
                 color_destination_factor == 1u;
         } else {
-
-
-
+            // Preserve the pre-GameMaker path used by the first PS5 title.
+            // Its 0x60040008 pass keeps populated blend fields with a
+            // destination factor of zero and must not become an opaque draw.
             gpu_draw.opaque =
                 (draw.cx_blend0_control & UINT32_C(0x1f)) == 0u;
             gpu_draw.premultiplied_alpha =
@@ -11729,7 +11725,7 @@ void StartGuestVblankThreadLocked() {
         while (!g_runtime.shutdown_requested.load(
             std::memory_order_acquire)) {
             if (WaitForRuntimeResume()) {
-
+                // Do not replay the vblanks skipped while Android was paused.
                 next = std::chrono::steady_clock::now();
             }
             if (g_runtime.shutdown_requested.load(
@@ -11962,11 +11958,11 @@ void ObserveAgcFlip(const std::int32_t handle,
         ? port.buffer_addresses[
               static_cast<std::size_t>(buffer_index)]
         : 0u;
-
-
-
-
-
+    // A degenerate diagnostic draw must not hide the real scanout buffer.
+    // Large titles can emit a one-pixel setup primitive before their actual
+    // display pass; treating it as a complete software frame produces an
+    // indefinitely black image even though the registered VideoOut buffer is
+    // being updated.
     if (cpu_frame != nullptr &&
         cpu_frame->covered_pixels <= 4u &&
         cpu_frame->rendered_draws <= 3u) {
@@ -12940,8 +12936,8 @@ skip_packet_diagnostic_log:
                 TryReadGuestValue(
                     packet_address + 12u, address_high) &&
                 (base_index & 0xfu) == 1u) {
-
-
+                // libSceAgc encodes Gnmp::ShaderType in PM4 header bit 1:
+                // zero is draw, one is dispatch.
                 const auto shader_type = (header >> 1u) & 0x3u;
                 if (shader_type == 1u) {
                     dispatch_indirect_args_base =
@@ -12989,15 +12985,15 @@ skip_packet_diagnostic_log:
                 std::uint32_t initiator{};
                 if (opcode == AgcItDispatchIndirect) {
                     if (length >= 4u) {
-
+                        // ACB packet: absolute 64-bit argument address.
                         (void)TryReadGuestValue(
                             packet_address + 4u,
                             dimensions_address);
                         (void)TryReadGuestValue(
                             packet_address + 12u, initiator);
                     } else {
-
-
+                        // DCB packet: 32-bit byte offset from the
+                        // dispatch argument base established by SET_BASE.
                         std::uint32_t data_offset{};
                         (void)TryReadGuestValue(
                             packet_address + 4u, data_offset);
@@ -15096,9 +15092,9 @@ skip_packet_diagnostic_log:
                 snapshots.emplace_back(begin, end);
             }
         }
-
-
-
+        // Capture every source range into the single submit snapshot before
+        // publishing any DMA destination.  Overlapping guest copies therefore
+        // retain GPU DMA/memmove semantics without a second vector snapshot.
         for (const auto [begin, end] : snapshots) {
             if (g_active_submit_resource_snapshot == nullptr ||
                 end <= begin ||
@@ -15299,9 +15295,9 @@ skip_packet_diagnostic_log:
                             return draw.extended_blend_contract;
                         });
                 if (!extended_frame) {
-
-
-
+                    // The original single-pass contract publishes only the
+                    // completed final blit below. Publishing its intermediate
+                    // display surfaces exposes alternating partial frames.
                     continue;
                 }
                 const auto incoming_complete =
@@ -17339,10 +17335,10 @@ bool TryHandleGuestFiber(
                    argument_on_run, next)) {
         return fail(ErrorInvalid);
     }
-
-
-
-
+    // Fibers may migrate between PS5 job-worker threads.  The saved CPU
+    // continuation belongs to the fiber, while FS/GS belong to the thread
+    // executing it (native setjmp/longjmp does not replace kernel TLS).
+    // Preserve the destination worker's segment origins on every transfer.
     if (const auto current =
             Lsx4::Translation::PublishedLiveState()) {
         next.fs_origin = current.ReadScalar(
@@ -17678,9 +17674,9 @@ bool TryHandleGuestEventFlag(
     }
 #endif
 
-
-
-
+    // PS5 job-system flags are commonly set a few microseconds after the
+    // waiter reaches this point.  A short adaptive spin avoids a kernel
+    // futex sleep plus a producer-side futex wake for those hand-offs.
     if (timeout_output == 0 || timeout_microseconds >= 50u) {
         for (std::uint32_t spin = 0; spin < 192u; ++spin) {
 #if defined(__aarch64__) || defined(__arm__)
@@ -18832,9 +18828,9 @@ bool TryReadGameMakerTransform(
                     })) {
                 return false;
             }
-
-
-
+            // GameMaker supplies a conventional column-major perspective
+            // projection followed by a view matrix. Validate the contract,
+            // not title-specific values.
             return candidate[0] > 0.01f &&
                 candidate[0] < 100.0f &&
                 candidate[5] > 0.01f &&
@@ -19380,9 +19376,9 @@ bool TryInvokeBuiltinHle(
         return false;
     }
     const auto symbol = HleSymbol(request.function);
-
-
-
+    // These are the dominant per-draw AGC calls. Keep them ahead of the
+    // general compatibility dispatcher so every draw doesn't scan hundreds
+    // of unrelated NIDs before reaching the AGC block near its tail.
     if (symbol == "V++UgBtQhn0") {
         return TryAgcGetDataPacketPayload(request, result);
     }
@@ -19470,9 +19466,9 @@ bool TryInvokeBuiltinHle(
         return true;
     }
     if (symbol == "lQOCF84lvzw") {
-
-
-
+        // Match the offline PS4 contract. Reporting success without an
+        // HTTP response leaves the title's response factory uninitialized
+        // and it later calls a null interface method.
         result = OrbisError(UINT32_C(0x80553407));
         return true;
     }
@@ -19591,8 +19587,8 @@ bool TryInvokeBuiltinHle(
         return true;
     }
     if (symbol == "T72hz6ffq08") {
-
-
+        // Release the host core for a guest yield. Returning immediately
+        // turns idle guest worker loops into mobile-CPU busy loops.
         std::this_thread::sleep_for(std::chrono::microseconds(50));
         result = 0;
         return true;
@@ -20277,9 +20273,9 @@ bool TryInvokeBuiltinHle(
             std::this_thread::sleep_for(
                 std::chrono::microseconds(microseconds));
         } else {
-
-
-
+            // Android's sched_yield keeps large guest worker pools runnable
+            // and can starve the render thread. A short timed park preserves
+            // zero-delay semantics while releasing a core to the main guest.
             std::this_thread::sleep_for(
                 std::chrono::microseconds(50));
         }
@@ -23156,11 +23152,6 @@ extern "C" void executor_lsx4_ps5_runtime_wait_if_paused() noexcept {
 
 extern "C" int executor_lsx4_ps5_runtime_set_paused(const int paused) {
     const bool requested = paused != 0;
-
-
-    if (requested) {
-        Lsx4::Ps5Desktop::SetPs5AudioSessionPaused(true);
-    }
     {
         const std::lock_guard lock{g_runtime_pause_mutex};
         const bool current =
@@ -23182,7 +23173,6 @@ extern "C" int executor_lsx4_ps5_runtime_set_paused(const int paused) {
     }
     if (!requested) {
         g_runtime_pause_changed.notify_all();
-        Lsx4::Ps5Desktop::SetPs5AudioSessionPaused(false);
     }
     return 0;
 }
@@ -23452,7 +23442,7 @@ extern "C" int executor_lsx4_ps5_runtime_set_managed_optimization(
         break;
     case LimitAnisotropy2x:
         break;
-    case 7: {
+    case 7: { // decoded-texture/readback reuse across AGC submits
         const std::lock_guard lock{g_runtime.mutex};
         ++g_runtime.agc_cpu_texture_cache_epoch;
         ResetPs5ManagedOptimizationStats(option);
@@ -23461,25 +23451,25 @@ extern "C" int executor_lsx4_ps5_runtime_set_managed_optimization(
             active);
         break;
     }
-    case 8:
+    case 8: // Vulkan state/barrier/render-scope/submit deduplication
         ResetPs5ManagedOptimizationStats(option);
         Lsx4::Ps5Desktop::SetVulkanDriverOptimizationEnabled(active);
         effective =
             Lsx4::Ps5Desktop::IsVulkanDriverOptimizationEnabled();
         break;
-    case 9:
+    case 9: // asynchronous shader/pipeline replacement
         Lsx4::Ps5Desktop::ResetVulkanAsyncPipelineStats();
         Lsx4::Ps5Desktop::SetVulkanAsyncPipelineEnabled(active);
         effective =
             Lsx4::Ps5Desktop::IsVulkanAsyncPipelineEnabled();
         break;
-    case 10:
+    case 10: // adaptive mobile-GPU policy
         Lsx4::Ps5Desktop::ResetVulkanMobileGpuStats();
         Lsx4::Ps5Desktop::SetVulkanMobileGpuEnabled(active);
         effective =
             Lsx4::Ps5Desktop::IsVulkanMobileGpuEnabled();
         break;
-    case 11:
+    case 11: // converter A/B; shared scheduler/API stay identical
         Libraries::AudioOut::ResetAudioOptimizationStats();
         Libraries::AudioOut::SetManagedAudioSimdEnabled(active);
         effective =
@@ -23488,34 +23478,34 @@ extern "C" int executor_lsx4_ps5_runtime_set_managed_optimization(
             status = LSX4_PS5_EXECUTE_BACKEND_NOT_READY;
         }
         break;
-    case 12:
+    case 12: // force exact 1x sampler mode
         effective = active;
         break;
-    case 13:
+    case 13: // experimental direct stack-relative loads/stores; strict elsewhere
         Executor::Jit::ConfigureFastGuestMemory(active);
         effective = Executor::Jit::FastGuestMemoryEnabled();
         break;
-    case 14:
+    case 14: // optional scalar MUL+ADD contraction; strict rounding by default
         Executor::Jit::ConfigureRelaxedFpFusion(active);
         effective = Executor::Jit::RelaxedFpFusionEnabled();
         break;
-    case 15:
+    case 15: // Android Dynamic Performance Framework frame workload session
         Executor::AndroidPerformanceHint::SetEnabled(active);
         effective = Executor::AndroidPerformanceHint::IsEnabled();
         break;
-    case 16:
+    case 16: // FEAT_FlagM/FlagM2 JIT lowering, baseline fallback otherwise
         Executor::Jit::ConfigureHostFlagM(active);
         effective = Executor::Jit::HostFlagMEnabled();
         break;
-    case 17:
+    case 17: // FEAT_SVE2 JIT lowering, NEON fallback otherwise
         Executor::Jit::ConfigureHostSve2(active);
         effective = Executor::Jit::HostSve2Enabled();
         break;
-    case 18:
+    case 18: // FEAT_LRCPC host-acquire lowering, LDAR fallback otherwise
         Executor::Jit::ConfigureHostRcpc(active);
         effective = Executor::Jit::HostRcpcEnabled();
         break;
-    case 19:
+    case 19: // event-driven guest poll waits, bounded timer fallback otherwise
         Executor::Jit::ConfigureGuestSpinWaitEvent(active);
         effective = Executor::Jit::GuestSpinWaitEventEnabled();
         break;
@@ -24341,8 +24331,8 @@ extern "C" int executor_lsx4_ps5_runtime_unload_eboot(
         return LSX4_PS5_EXECUTE_OK;
     }
 
-
-
+    // Publish shutdown before waking lifecycle waiters, so no parked guest
+    // can execute another frame in the gap before the join sequence.
     g_runtime.shutdown_requested.store(true, std::memory_order_release);
     ClearRuntimePauseForShutdown();
     std::vector<std::thread> guest_host_threads;
@@ -24936,8 +24926,8 @@ extern "C" int executor_lsx4_ps5_runtime_destroy_thread_context(
 }
 
 extern "C" void executor_lsx4_ps5_runtime_reset() {
-
-
+    // Reset can be reached while Android is backgrounded. Publish shutdown
+    // before waking waiters, then take runtime locks and join them.
     g_runtime.shutdown_requested.store(true, std::memory_order_release);
     ClearRuntimePauseForShutdown();
     bool had_runtime_session{};
@@ -25447,9 +25437,9 @@ extern "C" int executor_lsx4_android_dispatch_deferred_guest_signal(
 namespace Lsx4::Translation {
 
 std::uint64_t InvokeRuntimeHle(const HleBridgeRequest& request) {
-
-
-
+    // FEX does not enter the retiring JIT's sparse edge safepoint. Its common
+    // HLE boundary is already comparatively expensive, so one uncontended
+    // atomic load here gives lifecycle pause coverage without a per-block tax.
     (void)WaitForRuntimeResume();
     const auto callbacks = SnapshotCallbacks();
     std::uint64_t builtin_result{};

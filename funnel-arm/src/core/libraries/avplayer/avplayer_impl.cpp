@@ -5,12 +5,7 @@
 #include "core/libraries/avplayer/avplayer_error.h"
 #include "core/libraries/avplayer/avplayer_impl.h"
 
-#ifdef __ANDROID__
-extern "C" int executor_lsx4_android_run_guest_callback4(
-    void* callback, std::uint64_t arg0, std::uint64_t arg1, std::uint64_t arg2,
-    std::uint64_t arg3, std::uint32_t arg_count, std::uint64_t* result_out,
-    const char* reason) __attribute__((weak));
-#endif
+#include "core/libraries/guest_callback.h"
 
 namespace Libraries::AvPlayer {
 
@@ -19,22 +14,8 @@ namespace {
 int RunGuestReplacementCallback(void* callback, const u64 arg0, const u64 arg1, const u64 arg2,
                                 const u64 arg3, const u32 arg_count, u64* result,
                                 const char* reason) {
-#ifdef __ANDROID__
-    if (executor_lsx4_android_run_guest_callback4 != nullptr) {
-        return executor_lsx4_android_run_guest_callback4(callback, arg0, arg1, arg2, arg3,
-                                                            arg_count, result, reason);
-    }
-#else
-    (void)callback;
-    (void)arg0;
-    (void)arg1;
-    (void)arg2;
-    (void)arg3;
-    (void)arg_count;
-    (void)result;
-    (void)reason;
-#endif
-    return 0;
+    return Libraries::RunGuestCallback4(callback, arg0, arg1, arg2, arg3, arg_count, result,
+                                        reason);
 }
 
 }

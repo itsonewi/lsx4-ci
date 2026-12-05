@@ -91,12 +91,12 @@ struct GuestArchitecturalPolicy {
                                      const GuestArchitecturalPolicy&) = default;
 };
 
-
-
-
-
-
-
+/*
+ * This is the existing LSX4 PS4 virtual CPU, not a physical-Jaguar claim.
+ * Records cover every leaf from leaf 0's maximum and every extended leaf from
+ * 0x80000000's maximum, including the zero-valued leaves.  Values above those
+ * maxima, including leaf 0x0d, are defined to return zero by this profile.
+ */
 struct GuestCpuProfile {
     std::uint32_t schema_version{};
     std::string_view profile_id{};

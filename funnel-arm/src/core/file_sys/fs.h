@@ -4,6 +4,8 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -99,6 +101,32 @@ struct File {
     std::shared_ptr<Libraries::Net::Socket> socket;
     std::shared_ptr<Libraries::Net::Epoll> epoll;
     std::shared_ptr<Libraries::Net::Resolver> resolver;
+    // A guest fd may be closed while a kernel AIO command is queued. The
+    // handle table keeps the File alive and non-reusable until every accepted
+    // asynchronous operation releases its lease.
+    std::mutex async_mutex;
+    std::condition_variable async_condition;
+    std::size_t async_users{};
+    bool async_closing{};
+};
+
+class AsyncFileLease {
+public:
+    AsyncFileLease() = default;
+    AsyncFileLease(const AsyncFileLease&) = default;
+    AsyncFileLease& operator=(const AsyncFileLease&) = default;
+    AsyncFileLease(AsyncFileLease&&) noexcept = default;
+    AsyncFileLease& operator=(AsyncFileLease&&) noexcept = default;
+
+    [[nodiscard]] File* Get() const noexcept;
+    [[nodiscard]] explicit operator bool() const noexcept { return Get() != nullptr; }
+
+private:
+    struct State;
+    explicit AsyncFileLease(std::shared_ptr<State> state) : state{std::move(state)} {}
+
+    std::shared_ptr<State> state;
+    friend class HandleTable;
 };
 
 class HandleTable {
@@ -108,6 +136,8 @@ public:
 
     int CreateHandle();
     void DeleteHandle(int d);
+    std::unique_ptr<File> TakeHandle(int d);
+    AsyncFileLease AcquireFileForAsync(int d);
     File* GetFile(int d);
     File* GetSocket(int d);
     File* GetEpoll(int d);

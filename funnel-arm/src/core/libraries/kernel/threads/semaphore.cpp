@@ -1,3 +1,9 @@
+#if defined(LSX4_APPLE_RUNTIME)
+#include "AppleHostServices.h"
+#define LSX4_SEM_HOST_TID() Lsx4::Apple::HostThreadId()
+#else
+#define LSX4_SEM_HOST_TID() ::syscall(SYS_gettid)
+#endif
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -14,11 +20,14 @@
 #include <mutex>
 #include <semaphore>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 #include <android/log.h>
+#if !defined(__APPLE__)
 #include <sys/syscall.h>
+#endif
 #include <unistd.h>
 
 extern "C" void executor_lsx4_android_dump_box64_emu_states(const char* reason)
@@ -35,6 +44,8 @@ extern "C" void executor_live_dump_current_hle_context(const char* reason,
                                                        std::uint64_t focus)
     __attribute__((weak));
 extern "C" void executor_jit_dump_thread_states(const char* reason) __attribute__((weak));
+extern "C" void executor_live_mono_notify_pending_event_flag_waiter(void* guest_thread)
+    __attribute__((weak));
 
 static std::atomic<std::uintptr_t> g_executor_unity_gfx_worker{0};
 
@@ -62,7 +73,7 @@ static bool ExecutorLightOracleMode() {
 #include "core/libraries/kernel/threads/pthread.h"
 #include "core/libraries/kernel/time.h"
 #include "core/libraries/libs.h"
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 #include "video_core/amdgpu/liverpool.h"
 #endif
 
@@ -73,23 +84,95 @@ constexpr s32 ORBIS_KERNEL_SEM_VALUE_MAX = 0x7FFFFFFF;
 struct PthreadSem {
     explicit PthreadSem(s32 value_)
         :
-#ifndef __ANDROID__
+#if !defined(__ANDROID__) && !defined(LSX4_APPLE_RUNTIME)
           semaphore{value_},
 #endif
           value{value_} {
     }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     std::mutex wait_mutex;
     std::condition_variable wait_cv;
     u32 waiters = 0;
+    u64 signal_generation = 0;
+    std::vector<Pthread*> signal_waiters;
 #else
     CountingSemaphore semaphore;
 #endif
     std::atomic<s32> value;
 };
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+struct ExecutorPosixWaitProbe {
+    PthreadSem** slot{};
+    PthreadSem* native{};
+    s32 before{};
+    std::uint64_t guest_return{};
+    std::uint64_t return_off{};
+    std::string symbol;
+    std::string module;
+};
+
+static std::mutex g_executor_posix_wait_probe_lock;
+static std::unordered_map<Pthread*, ExecutorPosixWaitProbe> g_executor_posix_wait_probes;
+
+static bool ExecutorPosixWaitProbeEnabled() {
+    static const bool enabled = [] {
+        std::FILE* file = std::fopen(
+            "/data/data/app.lsx4.android/files/lsx4-home/diag-kernel-cond-wake", "r");
+        if (file == nullptr) {
+            return false;
+        }
+        std::fclose(file);
+        return true;
+    }();
+    return enabled;
+}
+
+static bool IsPosixWaitProbeThread(const Pthread* thread) {
+    if (thread == nullptr) {
+        return false;
+    }
+    const auto& name = thread->name;
+    return name.find("Game:Main") != std::string::npos ||
+           name.find("Loading.") != std::string::npos ||
+           name.find("UnityPreload") != std::string::npos ||
+           name.find("Job.Worker") != std::string::npos ||
+           name.find("IL2CPP Threadpool") != std::string::npos ||
+           name.find("GC Finalizer") != std::string::npos ||
+           name.find("Requests Thread") != std::string::npos ||
+           name.find("Thread12") != std::string::npos ||
+           name.find("Geo") != std::string::npos ||
+           name.find("Enlighten") != std::string::npos;
+}
+
+static void RecordPosixWaitProbe(Pthread* thread, PthreadSem** slot, PthreadSem* native,
+                                 s32 before) {
+    if (!ExecutorPosixWaitProbeEnabled() || !IsPosixWaitProbeThread(thread)) {
+        return;
+    }
+    std::uint64_t guest_return = 0;
+    std::uint64_t return_off = 0;
+    std::uint64_t arg0 = 0;
+    char symbol[128]{};
+    char module[128]{};
+    if (executor_live_get_current_hle_call_site != nullptr) {
+        (void)executor_live_get_current_hle_call_site(
+            &guest_return, &return_off, &arg0, symbol, sizeof(symbol), module, sizeof(module));
+    }
+    std::scoped_lock lock{g_executor_posix_wait_probe_lock};
+    g_executor_posix_wait_probes[thread] = {
+        slot, native, before, guest_return, return_off, symbol, module};
+}
+
+static void ErasePosixWaitProbe(Pthread* thread) {
+    if (!ExecutorPosixWaitProbeEnabled() || thread == nullptr) {
+        return;
+    }
+    std::scoped_lock lock{g_executor_posix_wait_probe_lock};
+    g_executor_posix_wait_probes.erase(thread);
+}
+
 static bool PostPthreadSemToken(PthreadSem* native, s32* before_out = nullptr) {
     bool wake_waiter = false;
     {
@@ -128,6 +211,36 @@ static std::mutex pthread_sem_pool_mutex;
 static std::vector<std::unique_ptr<PthreadSem>> pthread_sem_pool;
 static std::array<std::mutex, 64> pthread_sem_slot_mutexes;
 
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+static void NotifyPthreadSemPendingSignalWaiter(Pthread* const guest_thread) {
+    if (guest_thread == nullptr) {
+        return;
+    }
+    std::vector<PthreadSem*> wake;
+    {
+        std::scoped_lock pool_lock{pthread_sem_pool_mutex};
+        wake.reserve(pthread_sem_pool.size());
+        for (const auto& entry : pthread_sem_pool) {
+            PthreadSem* const native = entry.get();
+            if (native == nullptr) {
+                continue;
+            }
+            std::scoped_lock wait_lock{native->wait_mutex};
+            if (std::find(native->signal_waiters.begin(), native->signal_waiters.end(),
+                          guest_thread) ==
+                native->signal_waiters.end()) {
+                continue;
+            }
+            ++native->signal_generation;
+            wake.push_back(native);
+        }
+    }
+    for (PthreadSem* const native : wake) {
+        native->wait_cv.notify_all();
+    }
+}
+#endif
+
 static std::mutex& PthreadSemSlotMutex(PthreadSem** sem) {
     const auto address = reinterpret_cast<std::uintptr_t>(sem);
     return pthread_sem_slot_mutexes[(address >> 2) % pthread_sem_slot_mutexes.size()];
@@ -162,7 +275,7 @@ static PthreadSem* DetachPthreadSem(PthreadSem** sem) {
 
 class OrbisSem;
 
-#ifndef __ANDROID__
+#if !defined(__ANDROID__) && !defined(LSX4_APPLE_RUNTIME)
 static bool PcOracleMonoSyncEnabled() {
     const char* value = std::getenv("EXECUTOR_PC_ORACLE_MONO_SYNC");
     return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
@@ -247,15 +360,29 @@ static void PcOraclePosixSemInvalidLog(const char* op, PthreadSem** slot,
 }
 #endif
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 class OrbisSem;
 
 extern "C" void executor_live_mono_run_pending_signal_safe_point() __attribute__((weak));
 extern "C" bool executor_lsx4_android_jit_active() __attribute__((weak));
 
 static bool UseJitNativeSemaphorePark() {
-    return executor_lsx4_android_jit_active != nullptr &&
-           executor_lsx4_android_jit_active();
+    if (executor_lsx4_android_jit_active == nullptr ||
+        !executor_lsx4_android_jit_active()) {
+        return false;
+    }
+    // A guest thread blocked inside an HLE semaphore wait is still an
+    // interruptible PS4 thread. Keep the native event-driven park only for
+    // ordinary host-side waits; committed FEX HLE waits must register with the
+    // pending-signal notifier so Mono/IL2CPP stop-the-world SIGUSR1 delivery
+    // can run on the owning guest thread. This does not add polling: the
+    // signal-aware path parks on the same condition variable and wakes only on
+    // a semaphore post or an emulated signal notification.
+    if (g_curthread != nullptr &&
+        g_curthread->fex_hle_atomic_depth.load(std::memory_order_acquire) != 0) {
+        return false;
+    }
+    return true;
 }
 
 static void RunMonoPendingSignalSafePointFromWait() {
@@ -558,7 +685,7 @@ extern "C" void executor_live_record_posix_sem_hle_site(const char* op, void* se
     }
     const auto key = reinterpret_cast<std::uintptr_t>(sem_addr);
     const std::string thread_name = g_curthread ? g_curthread->name : "<no-gcurthread>";
-    const long tid = static_cast<long>(::syscall(SYS_gettid));
+    const long tid = static_cast<long>(LSX4_SEM_HOST_TID());
     const auto module = ExecutorSemModuleName(module_name);
     {
         std::lock_guard lock{LivePosixSemRecordsMutex()};
@@ -625,11 +752,34 @@ extern "C" void executor_live_dump_posix_sem_records(const char* reason) {
     });
     static std::atomic_int budget{256};
     std::uint32_t emitted = 0;
+    std::FILE* watchdog_trace = nullptr;
+    if (::access("/data/data/app.lsx4.android/files/lsx4-home/diag-jit-live-watchdog",
+                 F_OK) == 0) {
+        watchdog_trace = std::fopen(
+            "/data/data/app.lsx4.android/files/executor-sem-watchdog.log", "a");
+    }
     for (const auto& snapshot : snapshots) {
         if (emitted++ >= 24 || budget.fetch_sub(1, std::memory_order_relaxed) <= 0) {
             break;
         }
         const auto& r = snapshot.record;
+        if (watchdog_trace != nullptr) {
+            std::fprintf(
+                watchdog_trace,
+                "kind=posix reason=%s sem=%p native=%p pending=%d init=%u wait=%u return=%u "
+                "post=%u before=%d after=%d initThread=%s lastThread=%s lastOp=%s "
+                "initSite=%s+0x%llx waitSite=%s+0x%llx postSite=%s+0x%llx\n",
+                reason && reason[0] ? reason : "<unknown>", reinterpret_cast<void*>(r.sem),
+                reinterpret_cast<void*>(r.native), snapshot.pending, r.init_count,
+                r.wait_enter_count, r.wait_return_count, r.post_count, r.last_before,
+                r.last_after, r.init_thread.c_str(), r.last_thread.c_str(), r.last_op.c_str(),
+                r.init_guest_module.empty() ? "<unknown>" : r.init_guest_module.c_str(),
+                static_cast<unsigned long long>(r.init_guest_off),
+                r.last_wait_guest_module.empty() ? "<unknown>" : r.last_wait_guest_module.c_str(),
+                static_cast<unsigned long long>(r.last_wait_guest_off),
+                r.last_post_guest_module.empty() ? "<unknown>" : r.last_post_guest_module.c_str(),
+                static_cast<unsigned long long>(r.last_post_guest_off));
+        }
         __android_log_print(
             ANDROID_LOG_WARN, "LSX4Native",
             "[EXECUTOR_LIVE_SEM_PENDING_SUMMARY] reason=%s sem=%p native=%p pending=%d "
@@ -646,6 +796,9 @@ extern "C" void executor_live_dump_posix_sem_records(const char* reason) {
             static_cast<unsigned long long>(r.last_wait_guest_off),
             r.last_post_guest_module.empty() ? "<unknown>" : r.last_post_guest_module.c_str(),
             static_cast<unsigned long long>(r.last_post_guest_off));
+    }
+    if (watchdog_trace != nullptr) {
+        std::fclose(watchdog_trace);
     }
 }
 
@@ -725,7 +878,7 @@ extern "C" int executor_live_signal_pending_mono_posix_sems(int max_posts) {
                 record.last_before = before;
                 record.last_after = after;
                 record.last_ret = 0;
-                record.last_tid = static_cast<long>(::syscall(SYS_gettid));
+                record.last_tid = static_cast<long>(LSX4_SEM_HOST_TID());
                 record.last_thread = g_curthread ? g_curthread->name : "<no-gcurthread>";
                 record.last_op = "signal_mono_posix";
                 record.last_post_guest_module = "<executor>";
@@ -767,7 +920,7 @@ static void UpdateLivePosixSemRecord(const char* op, PthreadSem** sem, PthreadSe
     }
     const auto key = reinterpret_cast<std::uintptr_t>(sem);
     const auto native_value = reinterpret_cast<std::uintptr_t>(native);
-    const long tid = static_cast<long>(::syscall(SYS_gettid));
+    const long tid = static_cast<long>(LSX4_SEM_HOST_TID());
     const std::string thread_name = g_curthread ? g_curthread->name : "<no-gcurthread>";
     std::lock_guard lock{LivePosixSemRecordsMutex()};
     auto& record = LivePosixSemRecords()[key];
@@ -802,7 +955,7 @@ static void UpdateLivePosixSemRecord(const char* op, PthreadSem** sem, PthreadSe
     }
 }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 bool ExecutorLivePosixSemHasWaitEnter(void* sem_slot) {
     if (!ShouldTraceLiveSync() || sem_slot == nullptr) {
         return false;
@@ -819,7 +972,7 @@ static void DumpLivePosixSemNeighborhood(PthreadSem** stuck_sem) {
         return;
     }
     const auto stuck = reinterpret_cast<std::uintptr_t>(stuck_sem);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (executor_jit_dump_thread_states != nullptr) {
         executor_jit_dump_thread_states("posix-sem-stuck");
     }
@@ -887,7 +1040,7 @@ static void UpdateLiveKernelSemRecord(const char* op, Common::SlotId sem, const 
     if (key == 0) {
         return;
     }
-    const long tid = static_cast<long>(::syscall(SYS_gettid));
+    const long tid = static_cast<long>(LSX4_SEM_HOST_TID());
     const std::string thread_name = g_curthread ? g_curthread->name : "<no-gcurthread>";
     std::lock_guard lock{LiveKernelSemRecordsMutex()};
     auto& record = LiveKernelSemRecords()[key];
@@ -1000,6 +1153,12 @@ extern "C" void executor_live_dump_kernel_sem_records(const char* reason) {
     });
 
     std::size_t active = 0;
+    std::FILE* watchdog_trace = nullptr;
+    if (::access("/data/data/app.lsx4.android/files/lsx4-home/diag-jit-live-watchdog",
+                 F_OK) == 0) {
+        watchdog_trace = std::fopen(
+            "/data/data/app.lsx4.android/files/executor-sem-watchdog.log", "a");
+    }
     for (const auto& record : snapshot) {
         const auto outstanding =
             static_cast<std::int64_t>(record.wait_enter_count) - record.wait_return_count;
@@ -1007,6 +1166,20 @@ extern "C" void executor_live_dump_kernel_sem_records(const char* reason) {
             continue;
         }
         ++active;
+        if (watchdog_trace != nullptr) {
+            std::fprintf(
+                watchdog_trace,
+                "kind=kernel reason=%s slot=%u native=%p name=%s outstanding=%lld create=%u "
+                "wait=%u return=%u signal=%u init=%d max=%d before=%d after=%d "
+                "initThread=%s lastThread=%s lastOp=%s\n",
+                reason && reason[0] ? reason : "<none>", record.slot,
+                reinterpret_cast<void*>(record.native),
+                record.name.empty() ? "<none>" : record.name.c_str(),
+                static_cast<long long>(outstanding), record.create_count,
+                record.wait_enter_count, record.wait_return_count, record.signal_count,
+                record.init_value, record.max_value, record.last_before, record.last_after,
+                record.init_thread.c_str(), record.last_thread.c_str(), record.last_op.c_str());
+        }
         __android_log_print(
             ANDROID_LOG_WARN, "LSX4Native",
             "[EXECUTOR_KERNEL_SEM_FRONTIER] reason=%s slot=%u native=%p name=%s "
@@ -1025,7 +1198,10 @@ extern "C" void executor_live_dump_kernel_sem_records(const char* reason) {
     }
     __android_log_print(ANDROID_LOG_WARN, "LSX4Native",
                         "[EXECUTOR_KERNEL_SEM_FRONTIER_SUMMARY] reason=%s records=%zu active=%zu",
-                        reason && reason[0] ? reason : "<none>", snapshot.size(), active);
+                         reason && reason[0] ? reason : "<none>", snapshot.size(), active);
+    if (watchdog_trace != nullptr) {
+        std::fclose(watchdog_trace);
+    }
 }
 
 static void TraceLiveUnityGfxSemContext(const char* op, PthreadSem** sem) {
@@ -1088,7 +1264,7 @@ static void TraceLiveUnityGfxSemContext(const char* op, PthreadSem** sem) {
         "streamPos=0x%x streamPosOk=%d streamCap=0x%x streamCapOk=%d device=%p deviceOk=%d "
         "dWorkerD0=%lld dWorkerE4=%lld dStreamD0=%lld dStreamE4=%lld "
         "workerBytes=%s streamBytes=%s",
-        op ? op : "<unknown>", thread_name.c_str(), static_cast<long>(::syscall(SYS_gettid)),
+        op ? op : "<unknown>", thread_name.c_str(), static_cast<long>(LSX4_SEM_HOST_TID()),
         sem, reinterpret_cast<void*>(worker), static_cast<unsigned>(stop), stop_ok ? 1 : 0,
         reinterpret_cast<void*>(stream), stream_ok ? 1 : 0, reinterpret_cast<void*>(stream_buf),
         stream_buf_ok ? 1 : 0, stream_pos, stream_pos_ok ? 1 : 0, stream_cap,
@@ -1136,7 +1312,7 @@ static void TraceLivePosixSem(const char* op, PthreadSem** sem, PthreadSem* nati
                         "[EXECUTOR_LIVE_SEM] op=%s thread=%s tid=%ld watched=%u direct=%u sem=%p native=%p "
                         "before=%d after=%d ret=%d",
                         op, g_curthread ? g_curthread->name.c_str() : "<no-gcurthread>",
-                        static_cast<long>(::syscall(SYS_gettid)), interesting ? 0u : 1u,
+                        static_cast<long>(LSX4_SEM_HOST_TID()), interesting ? 0u : 1u,
                         direct_sem ? 1u : 0u, sem, native, before, after, ret);
 }
 
@@ -1165,7 +1341,7 @@ static void TraceLivePosixSemDuration(const char* op, PthreadSem** sem, PthreadS
                         "[EXECUTOR_LIVE_SEM_WAIT_TIME] op=%s thread=%s tid=%ld sem=%p native=%p "
                         "elapsed_us=%lld ret=%d",
                         op, g_curthread ? g_curthread->name.c_str() : "<no-gcurthread>",
-                        static_cast<long>(::syscall(SYS_gettid)), sem, native, elapsed_us, ret);
+                        static_cast<long>(LSX4_SEM_HOST_TID()), sem, native, elapsed_us, ret);
 }
 
 static void TraceLiveInvalidPosixSemSlot(const char* op, PthreadSem** sem) {
@@ -1201,7 +1377,7 @@ static void TraceLiveInvalidPosixSemSlot(const char* op, PthreadSem** sem) {
                         "hleSymbol=%s window=%p bytes=%s",
                         op ? op : "<unknown>",
                         g_curthread ? g_curthread->name.c_str() : "<no-gcurthread>",
-                        static_cast<long>(::syscall(SYS_gettid)), sem,
+                        static_cast<long>(LSX4_SEM_HOST_TID()), sem,
                         reinterpret_cast<void*>(q0), q0_ok ? 1 : 0,
                         reinterpret_cast<void*>(q1), q1_ok ? 1 : 0, hle_site_rc,
                         reinterpret_cast<void*>(hle_ret),
@@ -1226,7 +1402,7 @@ static std::shared_ptr<std::atomic_bool> BeginLivePosixSemWaitWatch(PthreadSem**
     }
     const auto done = std::make_shared<std::atomic_bool>(false);
     const std::string thread_name = g_curthread ? g_curthread->name : "<no-gcurthread>";
-    const long tid = static_cast<long>(::syscall(SYS_gettid));
+    const long tid = static_cast<long>(LSX4_SEM_HOST_TID());
     std::thread([done, sem, native, before, thread_name, tid] {
         std::this_thread::sleep_for(std::chrono::seconds(2));
         if (done->load(std::memory_order_acquire)) {
@@ -1282,7 +1458,7 @@ static void TraceLiveKernelSem(const char* op, Common::SlotId sem, const OrbisSe
                         "[EXECUTOR_LIVE_KSEMA] op=%s thread=%s tid=%ld watched=%u slot=%u "
                         "native=%p before=%d after=%d count=%d timeout=%lld ret=0x%x name=%s",
                         op, g_curthread ? g_curthread->name.c_str() : "<no-gcurthread>",
-                        static_cast<long>(::syscall(SYS_gettid)), interesting ? 0u : 1u,
+                        static_cast<long>(LSX4_SEM_HOST_TID()), interesting ? 0u : 1u,
                         sem.index, native, before, after, count,
                         timeout ? static_cast<long long>(*timeout) : -1LL, static_cast<u32>(ret),
                         name ? name : "<none>");
@@ -1297,7 +1473,7 @@ static std::shared_ptr<std::atomic_bool> BeginLiveKernelSemWaitWatch(Common::Slo
     }
     const auto done = std::make_shared<std::atomic_bool>(false);
     const std::string thread_name = g_curthread ? g_curthread->name : "<no-gcurthread>";
-    const long tid = static_cast<long>(::syscall(SYS_gettid));
+    const long tid = static_cast<long>(LSX4_SEM_HOST_TID());
     const long long timeout_value = timeout ? static_cast<long long>(*timeout) : -1LL;
     std::thread([done, sem, native, before, need_count, timeout_value, thread_name, tid] {
         std::this_thread::sleep_for(std::chrono::seconds(2));
@@ -1347,7 +1523,7 @@ static void TraceLiveKernelSemDuration(Common::SlotId sem, const OrbisSem* nativ
                         "[EXECUTOR_LIVE_KSEMA_WAIT_TIME] thread=%s tid=%ld slot=%u native=%p "
                         "elapsed_us=%lld timeout_after=%lld ret=0x%x",
                         g_curthread ? g_curthread->name.c_str() : "<no-gcurthread>",
-                        static_cast<long>(::syscall(SYS_gettid)), sem.index, native, elapsed_us,
+                        static_cast<long>(LSX4_SEM_HOST_TID()), sem.index, native, elapsed_us,
                         timeout ? static_cast<long long>(*timeout) : -1LL, static_cast<u32>(ret));
 }
 #endif
@@ -1395,7 +1571,7 @@ public:
                 it = wait_list.erase(it);
                 token_count -= waiter->need_count;
                 waiter->was_signaled = true;
-                waiter->sem.release();
+                waiter->Wake();
             }
             return false;
         }
@@ -1410,7 +1586,7 @@ public:
             it = wait_list.erase(it);
             token_count -= waiter->need_count;
             waiter->was_signaled = true;
-            waiter->sem.release();
+            waiter->Wake();
         }
 
         return true;
@@ -1431,7 +1607,7 @@ public:
         }
         for (auto* waiter : wait_list) {
             waiter->was_canceled = true;
-            waiter->sem.release();
+            waiter->Wake();
         }
         wait_list.clear();
         token_count = set_count < 0 ? init_count : set_count;
@@ -1442,14 +1618,24 @@ public:
         std::scoped_lock lk{mutex};
         for (auto* waiter : wait_list) {
             waiter->was_deleted = true;
-            waiter->sem.release();
+            waiter->Wake();
         }
         wait_list.clear();
     }
 
 public:
     struct WaitingThread {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        std::mutex park_mutex;
+        std::condition_variable park_cv;
+        bool park_posted{};
+        bool safe_point_posted{};
+        bool handling_safe_point{};
+        bool retry_safe_point{};
+        Pthread* guest_thread{};
+#else
         BinarySemaphore sem;
+#endif
         u32 priority;
         s32 need_count;
         std::string thr_name;
@@ -1458,8 +1644,15 @@ public:
         bool was_canceled{};
 
         explicit WaitingThread(s32 need_count, bool is_fifo)
-            : sem{0}, priority{0}, need_count{need_count} {
+            :
+#if !defined(__ANDROID__) && !defined(LSX4_APPLE_RUNTIME)
+              sem{0},
+#endif
+              priority{0}, need_count{need_count} {
             const auto* curthread = CurrentOrFallbackPthread();
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+            guest_thread = const_cast<Pthread*>(curthread);
+#endif
             if (!is_fifo && curthread != nullptr) {
                 priority = curthread->attr.prio;
             }
@@ -1480,40 +1673,159 @@ public:
             return ORBIS_KERNEL_ERROR_ETIMEDOUT;
         }
 
+        void Wake() {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+            {
+                std::lock_guard park_lock{park_mutex};
+                park_posted = true;
+            }
+            park_cv.notify_one();
+#else
+            sem.release();
+#endif
+        }
+
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        static std::mutex& SafePointRegistryMutex() {
+            static std::mutex mutex;
+            return mutex;
+        }
+
+        static std::vector<WaitingThread*>& SafePointRegistry() {
+            static std::vector<WaitingThread*> waiters;
+            return waiters;
+        }
+
+        void RegisterSafePointWaiter() {
+            if (guest_thread == nullptr) {
+                return;
+            }
+            std::scoped_lock registry_lock{SafePointRegistryMutex()};
+            SafePointRegistry().push_back(this);
+        }
+
+        void UnregisterSafePointWaiter() {
+            if (guest_thread == nullptr) {
+                return;
+            }
+            std::scoped_lock registry_lock{SafePointRegistryMutex()};
+            auto& waiters = SafePointRegistry();
+            const auto it = std::find(waiters.begin(), waiters.end(), this);
+            if (it != waiters.end()) {
+                waiters.erase(it);
+            }
+        }
+
+        void NotifySafePoint() {
+            {
+                std::lock_guard park_lock{park_mutex};
+                if (handling_safe_point) {
+                    retry_safe_point = true;
+                } else {
+                    safe_point_posted = true;
+                }
+            }
+            park_cv.notify_one();
+        }
+
+        static void NotifyPendingSignal(Pthread* target) {
+            if (target == nullptr) {
+                return;
+            }
+            std::scoped_lock registry_lock{SafePointRegistryMutex()};
+            for (auto* waiter : SafePointRegistry()) {
+                if (waiter != nullptr && waiter->guest_thread == target) {
+                    waiter->NotifySafePoint();
+                }
+            }
+        }
+
+        void RunSafePoint(std::unique_lock<std::mutex>& park_lock) {
+            safe_point_posted = false;
+            handling_safe_point = true;
+            park_lock.unlock();
+            RunMonoPendingSignalSafePointFromWait();
+            park_lock.lock();
+            handling_safe_point = false;
+        }
+#endif
+
         s32 Wait(std::unique_lock<std::mutex>& lk, u32* timeout) {
             lk.unlock();
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+            const auto start = std::chrono::steady_clock::now();
+            RegisterSafePointWaiter();
+            std::unique_lock park_lock{park_mutex};
+            RunSafePoint(park_lock);
             if (!timeout) {
-#ifdef __ANDROID__
-                if (UseJitNativeSemaphorePark()) {
-                    sem.acquire();
-                } else {
-                    while (!sem.try_acquire_for(std::chrono::milliseconds(1))) {
-                        RunMonoPendingSignalSafePointFromWait();
-                        std::this_thread::yield();
+                while (!park_posted) {
+                    if (safe_point_posted) {
+                        RunSafePoint(park_lock);
+                        continue;
                     }
+                    if (retry_safe_point) {
+                        retry_safe_point = false;
+                        if (!park_cv.wait_for(
+                                park_lock, std::chrono::milliseconds(1),
+                                [this] { return park_posted || safe_point_posted; })) {
+                            RunSafePoint(park_lock);
+                        }
+                        continue;
+                    }
+                    park_cv.wait(park_lock,
+                                 [this] { return park_posted || safe_point_posted; });
                 }
+            } else {
+                const auto deadline = start + std::chrono::microseconds(*timeout);
+                while (!park_posted) {
+                    if (safe_point_posted) {
+                        RunSafePoint(park_lock);
+                        continue;
+                    }
+                    const auto now = std::chrono::steady_clock::now();
+                    if (now >= deadline) {
+                        break;
+                    }
+                    if (retry_safe_point) {
+                        retry_safe_point = false;
+                        const auto retry_deadline =
+                            std::min(deadline, now + std::chrono::milliseconds(1));
+                        if (!park_cv.wait_until(
+                                park_lock, retry_deadline,
+                                [this] { return park_posted || safe_point_posted; }) &&
+                            retry_deadline < deadline) {
+                            RunSafePoint(park_lock);
+                        }
+                        continue;
+                    }
+                    park_cv.wait_until(
+                        park_lock, deadline,
+                        [this] { return park_posted || safe_point_posted; });
+                }
+            }
+            if (safe_point_posted) {
+                RunSafePoint(park_lock);
+            }
+            park_lock.unlock();
+            UnregisterSafePointWaiter();
+            const auto end = std::chrono::steady_clock::now();
+            lk.lock();
+            if (timeout) {
+                const auto elapsed =
+                    std::chrono::duration_cast<std::chrono::microseconds>(end - start).count();
+                if (was_signaled) {
+                    *timeout = elapsed >= *timeout ? 0 : *timeout - static_cast<u32>(elapsed);
+                } else {
+                    *timeout = 0;
+                }
+            }
 #else
+            if (!timeout) {
                 sem.acquire();
-#endif
                 lk.lock();
             } else {
                 const auto start = std::chrono::high_resolution_clock::now();
-#ifdef __ANDROID__
-                if (UseJitNativeSemaphorePark()) {
-                    sem.try_acquire_for(std::chrono::microseconds(*timeout));
-                } else {
-                    const auto deadline = start + std::chrono::microseconds(*timeout);
-                    while (!sem.try_acquire_for(std::chrono::milliseconds(1))) {
-                        RunMonoPendingSignalSafePointFromWait();
-                        if (std::chrono::high_resolution_clock::now() >= deadline) {
-                            break;
-                        }
-                        std::this_thread::yield();
-                    }
-                }
-#else
                 sem.try_acquire_for(std::chrono::microseconds(*timeout));
-#endif
                 const auto end = std::chrono::high_resolution_clock::now();
                 const auto time =
                     std::chrono::duration_cast<std::chrono::microseconds>(end - start).count();
@@ -1524,6 +1836,7 @@ public:
                     *timeout = 0;
                 }
             }
+#endif
             return GetResult();
         }
     };
@@ -1551,7 +1864,127 @@ public:
     bool is_fifo;
 };
 
-#ifndef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+struct ExecutorKernelWaitProbe {
+    Common::SlotId slot{};
+    std::string sem_name;
+    s32 before{};
+    s32 need{};
+};
+
+static std::mutex g_executor_kernel_wait_probe_lock;
+static std::unordered_map<Pthread*, ExecutorKernelWaitProbe> g_executor_kernel_wait_probes;
+
+static bool ExecutorKernelWaitProbeEnabled() {
+    static const bool enabled = [] {
+        std::FILE* file = std::fopen(
+            "/data/data/app.lsx4.android/files/lsx4-home/diag-kernel-cond-wake", "r");
+        if (file == nullptr) {
+            return false;
+        }
+        std::fclose(file);
+        return true;
+    }();
+    return enabled;
+}
+
+static bool IsKernelWaitProbeThread(const Pthread* thread) {
+    if (thread == nullptr) {
+        return false;
+    }
+    const auto& name = thread->name;
+    return name.find("Game:Main") != std::string::npos ||
+           name.find("Loading.") != std::string::npos ||
+           name.find("UnityPreload") != std::string::npos ||
+           name.find("SceFios") != std::string::npos ||
+           name.find("GC Finalizer") != std::string::npos ||
+           name.find("Requests Thread") != std::string::npos ||
+           name.find("Thread12") != std::string::npos;
+}
+
+static void RecordKernelWaitProbe(Pthread* thread, Common::SlotId slot, const OrbisSem* sem,
+                                  s32 before, s32 need) {
+    if (!ExecutorKernelWaitProbeEnabled() || !IsKernelWaitProbeThread(thread)) {
+        return;
+    }
+    std::scoped_lock lock{g_executor_kernel_wait_probe_lock};
+    g_executor_kernel_wait_probes[thread] = {
+        slot, sem != nullptr ? sem->Name() : std::string{"<null>"}, before, need};
+}
+
+static void EraseKernelWaitProbe(Pthread* thread) {
+    if (!ExecutorKernelWaitProbeEnabled() || thread == nullptr) {
+        return;
+    }
+    std::scoped_lock lock{g_executor_kernel_wait_probe_lock};
+    g_executor_kernel_wait_probes.erase(thread);
+}
+
+extern "C" void executor_live_dump_kernel_wait_probe() {
+    if (!ExecutorKernelWaitProbeEnabled()) {
+        return;
+    }
+    std::scoped_lock lock{g_executor_kernel_wait_probe_lock};
+    __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
+                        "[EXECUTOR_KERNEL_WAIT_SNAPSHOT] phase=begin count=%zu",
+                        g_executor_kernel_wait_probes.size());
+    for (const auto& [thread, wait] : g_executor_kernel_wait_probes) {
+        __android_log_print(
+            ANDROID_LOG_INFO, "LSX4Native",
+            "[EXECUTOR_KERNEL_WAIT_SNAPSHOT] thread=%p name=%s tid=%d slot=%u semName=%s "
+            "before=%d need=%d hleDepth=%u hleFlags=0x%x",
+            thread, thread ? thread->name.c_str() : "<none>",
+            thread ? thread->tid.load(std::memory_order_relaxed) : -1, wait.slot.index,
+            wait.sem_name.c_str(), wait.before, wait.need,
+            thread ? thread->fex_hle_atomic_depth.load(std::memory_order_acquire) : 0u,
+            thread ? thread->fex_hle_atomic_flags.load(std::memory_order_acquire) : 0u);
+    }
+    __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
+                        "[EXECUTOR_KERNEL_WAIT_SNAPSHOT] phase=end");
+
+    std::scoped_lock posix_lock{g_executor_posix_wait_probe_lock};
+    __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
+                        "[EXECUTOR_POSIX_WAIT_SNAPSHOT] phase=begin count=%zu",
+                        g_executor_posix_wait_probes.size());
+    for (const auto& [thread, wait] : g_executor_posix_wait_probes) {
+        __android_log_print(
+            ANDROID_LOG_INFO, "LSX4Native",
+            "[EXECUTOR_POSIX_WAIT_SNAPSHOT] thread=%p name=%s tid=%d slot=%p native=%p "
+            "before=%d guestReturn=0x%llx returnOff=0x%llx module=%s symbol=%s "
+            "hleDepth=%u hleFlags=0x%x",
+            thread, thread ? thread->name.c_str() : "<none>",
+            thread ? thread->tid.load(std::memory_order_relaxed) : -1, wait.slot, wait.native,
+            wait.before, static_cast<unsigned long long>(wait.guest_return),
+            static_cast<unsigned long long>(wait.return_off),
+            wait.module.empty() ? "<unknown>" : wait.module.c_str(),
+            wait.symbol.empty() ? "<unknown>" : wait.symbol.c_str(),
+            thread ? thread->fex_hle_atomic_depth.load(std::memory_order_acquire) : 0u,
+            thread ? thread->fex_hle_atomic_flags.load(std::memory_order_acquire) : 0u);
+    }
+    __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
+                        "[EXECUTOR_POSIX_WAIT_SNAPSHOT] phase=end");
+}
+#endif
+
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+extern "C" void executor_live_mono_notify_pending_signal_waiter(void* guest_thread) {
+    auto* const target = static_cast<Pthread*>(guest_thread);
+    // Condvar and barrier waits sleep on the target Pthread's wake semaphore,
+    // not either semaphore registry below.  Post one coalesced wake so their
+    // existing loop reaches RunPendingMonoSuspendSigusr1AtSafePoint.  PostWake
+    // also makes this safe when a normal wake races the signal notification.
+    if (target != nullptr) {
+        target->PostWake("mono-pending-signal");
+    }
+    OrbisSem::WaitingThread::NotifyPendingSignal(target);
+    NotifyPthreadSemPendingSignalWaiter(target);
+    if (executor_live_mono_notify_pending_event_flag_waiter) {
+        executor_live_mono_notify_pending_event_flag_waiter(target);
+    }
+}
+#endif
+
+#if !defined(__ANDROID__) && !defined(LSX4_APPLE_RUNTIME)
 static bool PcOracleKernelSemaName(const OrbisSem* sem) {
     if (!PcOracleMonoSyncEnabled() || sem == nullptr) {
         return false;
@@ -1579,9 +2012,18 @@ static void PcOracleKernelSemaLog(const char* op, Common::SlotId slot, const Orb
 
 using OrbisKernelSema = Common::SlotId;
 
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+static_assert(sizeof(OrbisKernelSema) == sizeof(u32));
+static_assert(alignof(OrbisKernelSema) == alignof(u32));
+static_assert(std::is_trivially_copyable_v<OrbisKernelSema>);
+static_assert(Core::AeroLib::HleAbiDetail::TypeAbi<OrbisKernelSema>::supported);
+static_assert(Core::AeroLib::HleAbiDetail::TypeAbi<OrbisKernelSema>::classes[0] ==
+              Core::AeroLib::AndroidX64SysVClass::Integer);
+#endif
+
 static Common::SlotVector<std::unique_ptr<OrbisSem>> orbis_sems;
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 bool ExecutorSignalKernelSemaByNameForLiveMono(const char* name, s32 signal_count) {
     if (name == nullptr || signal_count <= 0) {
         return false;
@@ -1666,7 +2108,7 @@ s32 PS4_SYSV_ABI sceKernelCreateSema(OrbisKernelSema* sem, const char* pName, u3
                                      s32 initCount, s32 maxCount, const void* pOptParam) {
     if (!pName || attr > 2 || initCount < 0 || maxCount <= 0 || initCount > maxCount) {
         LOG_ERROR(Lib_Kernel, "Semaphore creation parameters are invalid!");
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         TraceLiveKernelSem("create_invalid", Common::SlotId{}, nullptr, initCount, -1, maxCount,
                            nullptr, ORBIS_KERNEL_ERROR_EINVAL, pName);
 #endif
@@ -1674,7 +2116,7 @@ s32 PS4_SYSV_ABI sceKernelCreateSema(OrbisKernelSema* sem, const char* pName, u3
     }
     *sem = orbis_sems.insert(
         std::move(std::make_unique<OrbisSem>(initCount, maxCount, pName, attr == 1)));
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     TraceLiveKernelSem("create", *sem, orbis_sems[*sem].get(), initCount, initCount, maxCount,
                        nullptr, ORBIS_OK, pName);
 #else
@@ -1686,7 +2128,7 @@ s32 PS4_SYSV_ABI sceKernelCreateSema(OrbisKernelSema* sem, const char* pName, u3
 
 s32 PS4_SYSV_ABI sceKernelWaitSema(OrbisKernelSema sem, s32 needCount, u32* pTimeout) {
     if (!orbis_sems.is_allocated(sem)) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         TraceLiveKernelSem("wait_missing", sem, nullptr, -1, -1, needCount, pTimeout,
                            ORBIS_KERNEL_ERROR_ESRCH);
 #endif
@@ -1694,7 +2136,20 @@ s32 PS4_SYSV_ABI sceKernelWaitSema(OrbisKernelSema sem, s32 needCount, u32* pTim
     }
     auto* native = orbis_sems[sem].get();
     const s32 before = native->token_count.load(std::memory_order_relaxed);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    const bool executor_mono_sync_sem =
+        native->Name() == "SuspendSemaphore" || native->Name() == "ResumeSemaphore";
+    static std::atomic_int executor_mono_wait_log_budget{96};
+    if (executor_mono_sync_sem &&
+        executor_mono_wait_log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
+        __android_log_print(
+            ANDROID_LOG_INFO, "LSX4Native",
+            "[EXECUTOR_MONO_KSEMA_AUDIT] op=wait_enter thread=%s slot=%u name=%s "
+            "before=%d need=%d timeout=%lld",
+            g_curthread ? g_curthread->name.c_str() : "<no-gcurthread>", sem.index,
+            native->Name().c_str(), before, needCount,
+            pTimeout ? static_cast<long long>(*pTimeout) : -1LL);
+    }
     const char* mono_suspend = std::getenv("MONO_THREADS_SUSPEND");
     const bool mono_coop = mono_suspend && std::strcmp(mono_suspend, "coop") == 0;
     const bool mono_kernel_suspend_sem =
@@ -1709,7 +2164,7 @@ s32 PS4_SYSV_ABI sceKernelWaitSema(OrbisKernelSema sem, s32 needCount, u32* pTim
                 "need=%d thread=%s tid=%ld name=%s reason=coop-suspend",
                 sem.index, native, before, needCount,
                 g_curthread ? g_curthread->name.c_str() : "<no-gcurthread>",
-                static_cast<long>(::syscall(SYS_gettid)), native->name.c_str());
+                static_cast<long>(LSX4_SEM_HOST_TID()), native->name.c_str());
         }
         TraceLiveKernelSem("wait_bypass_mono_suspend", sem, native, before, before, needCount,
                            pTimeout, ORBIS_OK);
@@ -1725,9 +2180,24 @@ s32 PS4_SYSV_ABI sceKernelWaitSema(OrbisKernelSema sem, s32 needCount, u32* pTim
 #else
     PcOracleKernelSemaLog("wait_enter", sem, native, before, before, needCount, ORBIS_OK);
 #endif
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    RecordKernelWaitProbe(g_curthread, sem, native, before, needCount);
+#endif
     const s32 ret = native->Wait(true, needCount, pTimeout);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    EraseKernelWaitProbe(g_curthread);
+#endif
     const s32 after = native->token_count.load(std::memory_order_relaxed);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    if (executor_mono_sync_sem &&
+        executor_mono_wait_log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
+        __android_log_print(
+            ANDROID_LOG_INFO, "LSX4Native",
+            "[EXECUTOR_MONO_KSEMA_AUDIT] op=wait_return thread=%s slot=%u name=%s "
+            "before=%d after=%d need=%d ret=0x%x",
+            g_curthread ? g_curthread->name.c_str() : "<no-gcurthread>", sem.index,
+            native->Name().c_str(), before, after, needCount, static_cast<u32>(ret));
+    }
     if (executor_wait_watch) {
         executor_wait_watch->store(true, std::memory_order_release);
     }
@@ -1749,7 +2219,7 @@ s32 PS4_SYSV_ABI sceKernelWaitSema(OrbisKernelSema sem, s32 needCount, u32* pTim
 
 s32 PS4_SYSV_ABI sceKernelSignalSema(OrbisKernelSema sem, s32 signalCount) {
     if (!orbis_sems.is_allocated(sem)) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         TraceLiveKernelSem("signal_missing", sem, nullptr, -1, -1, signalCount, nullptr,
                            ORBIS_KERNEL_ERROR_ESRCH);
 #endif
@@ -1758,17 +2228,40 @@ s32 PS4_SYSV_ABI sceKernelSignalSema(OrbisKernelSema sem, s32 signalCount) {
     auto* native = orbis_sems[sem].get();
     const s32 before = native->token_count.load(std::memory_order_relaxed);
     if (!native->Signal(signalCount)) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         TraceLiveKernelSem("signal_invalid", sem, native, before,
                            native->token_count.load(std::memory_order_relaxed), signalCount,
                            nullptr, ORBIS_KERNEL_ERROR_EINVAL);
 #endif
         return ORBIS_KERNEL_ERROR_EINVAL;
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    const bool executor_mono_sync_sem =
+        native->Name() == "SuspendSemaphore" || native->Name() == "ResumeSemaphore";
+    static std::atomic_int executor_mono_signal_log_budget{128};
+    if (executor_mono_sync_sem &&
+        executor_mono_signal_log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
+        __android_log_print(
+            ANDROID_LOG_INFO, "LSX4Native",
+            "[EXECUTOR_MONO_KSEMA_AUDIT] op=signal thread=%s slot=%u name=%s "
+            "before=%d after=%d count=%d ret=0x%x",
+            g_curthread ? g_curthread->name.c_str() : "<no-gcurthread>", sem.index,
+            native->Name().c_str(), before,
+            native->token_count.load(std::memory_order_relaxed), signalCount, ORBIS_OK);
+    }
     TraceLiveKernelSem("signal", sem, native, before,
                        native->token_count.load(std::memory_order_relaxed), signalCount, nullptr,
                        ORBIS_OK);
+    if (ExecutorEnvFlag("EXECUTOR_LIGHT_ORACLE") &&
+        (native->Name() == "SuspendSemaphore" || native->Name() == "ResumeSemaphore")) {
+        __android_log_print(
+            ANDROID_LOG_INFO, "LSX4Native",
+            "[EXECUTOR_MONO_KSEMA_DIRECT] op=signal thread=%s slot=%u name=%s "
+            "before=%d after=%d count=%d ret=0x%x",
+            g_curthread ? g_curthread->name.c_str() : "<no-gcurthread>", sem.index,
+            native->Name().c_str(), before,
+            native->token_count.load(std::memory_order_relaxed), signalCount, ORBIS_OK);
+    }
 #else
     PcOracleKernelSemaLog("signal", sem, native, before,
                           native->token_count.load(std::memory_order_relaxed), signalCount,
@@ -1779,7 +2272,7 @@ s32 PS4_SYSV_ABI sceKernelSignalSema(OrbisKernelSema sem, s32 signalCount) {
 
 s32 PS4_SYSV_ABI sceKernelPollSema(OrbisKernelSema sem, s32 needCount) {
     if (!orbis_sems.is_allocated(sem)) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         TraceLiveKernelSem("poll_missing", sem, nullptr, -1, -1, needCount, nullptr,
                            ORBIS_KERNEL_ERROR_ESRCH);
 #endif
@@ -1788,7 +2281,7 @@ s32 PS4_SYSV_ABI sceKernelPollSema(OrbisKernelSema sem, s32 needCount) {
     auto* native = orbis_sems[sem].get();
     const s32 before = native->token_count.load(std::memory_order_relaxed);
     const s32 ret = native->Wait(false, needCount, nullptr);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     TraceLiveKernelSem("poll", sem, native, before,
                        native->token_count.load(std::memory_order_relaxed), needCount, nullptr,
                        ret);
@@ -1798,7 +2291,7 @@ s32 PS4_SYSV_ABI sceKernelPollSema(OrbisKernelSema sem, s32 needCount) {
 
 s32 PS4_SYSV_ABI sceKernelCancelSema(OrbisKernelSema sem, s32 setCount, s32* pNumWaitThreads) {
     if (!orbis_sems.is_allocated(sem)) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         TraceLiveKernelSem("cancel_missing", sem, nullptr, -1, -1, setCount, nullptr,
                            ORBIS_KERNEL_ERROR_ESRCH);
 #endif
@@ -1807,7 +2300,7 @@ s32 PS4_SYSV_ABI sceKernelCancelSema(OrbisKernelSema sem, s32 setCount, s32* pNu
     auto* native = orbis_sems[sem].get();
     const s32 before = native->token_count.load(std::memory_order_relaxed);
     const s32 ret = native->Cancel(setCount, pNumWaitThreads);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     TraceLiveKernelSem("cancel", sem, native, before,
                        native->token_count.load(std::memory_order_relaxed), setCount, nullptr,
                        ret);
@@ -1817,13 +2310,13 @@ s32 PS4_SYSV_ABI sceKernelCancelSema(OrbisKernelSema sem, s32 setCount, s32* pNu
 
 s32 PS4_SYSV_ABI sceKernelDeleteSema(OrbisKernelSema sem) {
     if (!orbis_sems.is_allocated(sem)) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         TraceLiveKernelSem("delete_missing", sem, nullptr, -1, -1, 0, nullptr,
                            ORBIS_KERNEL_ERROR_ESRCH);
 #endif
         return ORBIS_KERNEL_ERROR_ESRCH;
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     TraceLiveKernelSem("delete", sem, orbis_sems[sem].get(),
                        orbis_sems[sem]->token_count.load(std::memory_order_relaxed), -1, 0,
                        nullptr, ORBIS_OK);
@@ -1845,7 +2338,7 @@ s32 PS4_SYSV_ABI posix_sem_init(PthreadSem** sem, s32 pshared, u32 value) {
             std::make_unique<PthreadSem>(static_cast<s32>(value))).get();
     }
     StorePthreadSem(sem, native);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     TraceLivePosixSem("init", sem, native, static_cast<s32>(value),
                       native->value.load(std::memory_order_relaxed), 0);
 #else
@@ -1868,7 +2361,7 @@ s32 PS4_SYSV_ABI posix_sem_wait(PthreadSem** sem) {
     PthreadSem* const native = LoadPthreadSem(sem);
     if (native == nullptr) {
         *__Error() = POSIX_EINVAL;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         TraceLivePosixSem("wait_invalid", sem, nullptr, -1, -1, -1);
         TraceLiveInvalidPosixSemSlot("wait_invalid", sem);
 #else
@@ -1879,7 +2372,7 @@ s32 PS4_SYSV_ABI posix_sem_wait(PthreadSem** sem) {
         return -1;
     }
     const s32 before = native->value.load(std::memory_order_relaxed);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     const u32 executor_eop_thread_kind = ExecutorEopTraceThreadKind();
     if (executor_eop_thread_kind != 0) {
         AmdGpu::ExecutorEopTraceSemSync(0, reinterpret_cast<uintptr_t>(sem),
@@ -1894,13 +2387,13 @@ s32 PS4_SYSV_ABI posix_sem_wait(PthreadSem** sem) {
                                 "before=%d thread=%s tid=%ld ret=0 note=nonblocking_live_probe",
                                 sem, native, before,
                                 g_curthread ? g_curthread->name.c_str() : "<no-gcurthread>",
-                                static_cast<long>(::syscall(SYS_gettid)));
+                                static_cast<long>(LSX4_SEM_HOST_TID()));
         }
         TraceLivePosixSem("wait_bypass", sem, native, before, before, 0);
         return 0;
     }
 #endif
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     TraceLivePosixSem("wait_enter", sem, native, before, before, 0);
     auto executor_wait_watch = BeginLivePosixSemWaitWatch(sem, native, before);
     const bool executor_trace_wait_duration =
@@ -1913,32 +2406,64 @@ s32 PS4_SYSV_ABI posix_sem_wait(PthreadSem** sem) {
     const void* pc_oracle_return = __builtin_return_address(0);
     PcOraclePosixSemLog("wait_enter", sem, native, before, before, 0, pc_oracle_return);
 #endif
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    RecordPosixWaitProbe(g_curthread, sem, native, before);
     {
         std::unique_lock wait_lock{native->wait_mutex};
         ++native->waiters;
+        Pthread* const signal_waiter =
+            !UseJitNativeSemaphorePark() ? g_curthread : nullptr;
+        if (signal_waiter != nullptr) {
+            native->signal_waiters.push_back(signal_waiter);
+        }
         while (native->value.load(std::memory_order_acquire) == 0) {
             if (UseJitNativeSemaphorePark()) {
                 native->wait_cv.wait(wait_lock);
                 continue;
             }
-            native->wait_cv.wait_for(wait_lock, std::chrono::milliseconds(1));
+            if (signal_waiter == nullptr) {
+                native->wait_cv.wait_for(wait_lock, std::chrono::milliseconds(1));
+                if (native->value.load(std::memory_order_acquire) != 0) {
+                    break;
+                }
+                wait_lock.unlock();
+                RunMonoPendingSignalSafePointFromWait();
+                std::this_thread::yield();
+                wait_lock.lock();
+                continue;
+            }
+            const u64 signal_generation = native->signal_generation;
+            wait_lock.unlock();
+            RunMonoPendingSignalSafePointFromWait();
+            wait_lock.lock();
             if (native->value.load(std::memory_order_acquire) != 0) {
                 break;
             }
-            wait_lock.unlock();
-            RunMonoPendingSignalSafePointFromWait();
-            std::this_thread::yield();
-            wait_lock.lock();
+            if (native->signal_generation != signal_generation) {
+                // The safe-point requeued its signal while this waiter was not
+                // parked. Keep the old bounded retry only for that rare lost-
+                // notification window; ordinary FEX waits remain event-driven.
+                native->wait_cv.wait_for(wait_lock, std::chrono::milliseconds(1));
+            } else {
+                native->wait_cv.wait(wait_lock);
+            }
+        }
+        if (signal_waiter != nullptr) {
+            const auto it = std::find(native->signal_waiters.begin(),
+                                      native->signal_waiters.end(), signal_waiter);
+            if (it != native->signal_waiters.end()) {
+                native->signal_waiters.erase(it);
+            }
         }
         --native->waiters;
         native->value.fetch_sub(1, std::memory_order_acq_rel);
     }
+    ErasePosixWaitProbe(g_curthread);
 #else
     native->semaphore.acquire();
     native->value.fetch_sub(1, std::memory_order_acq_rel);
 #endif
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (executor_eop_thread_kind != 0) {
         AmdGpu::ExecutorEopTraceSemSync(
             1, reinterpret_cast<uintptr_t>(sem), reinterpret_cast<uintptr_t>(native), before,
@@ -1968,7 +2493,7 @@ s32 PS4_SYSV_ABI posix_sem_trywait(PthreadSem** sem) {
     PthreadSem* const native = LoadPthreadSem(sem);
     if (native == nullptr) {
         *__Error() = POSIX_EINVAL;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         TraceLivePosixSem("trywait_invalid", sem, nullptr, -1, -1, -1);
         TraceLiveInvalidPosixSemSlot("trywait_invalid", sem);
 #else
@@ -1979,7 +2504,7 @@ s32 PS4_SYSV_ABI posix_sem_trywait(PthreadSem** sem) {
         return -1;
     }
     const s32 before = native->value.load(std::memory_order_relaxed);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     {
         std::lock_guard wait_lock{native->wait_mutex};
         if (native->value.load(std::memory_order_acquire) == 0) {
@@ -1993,7 +2518,7 @@ s32 PS4_SYSV_ABI posix_sem_trywait(PthreadSem** sem) {
 #else
     if (!native->semaphore.try_acquire()) {
         *__Error() = POSIX_EAGAIN;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         TraceLivePosixSem("trywait_busy", sem, native, before,
                           native->value.load(std::memory_order_relaxed), -1);
 #endif
@@ -2001,7 +2526,7 @@ s32 PS4_SYSV_ABI posix_sem_trywait(PthreadSem** sem) {
     }
     native->value.fetch_sub(1, std::memory_order_acq_rel);
 #endif
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     TraceLivePosixSem("trywait_return", sem, native, before,
                       native->value.load(std::memory_order_relaxed), 0);
 #else
@@ -2016,7 +2541,7 @@ s32 PS4_SYSV_ABI posix_sem_timedwait(PthreadSem** sem, const OrbisKernelTimespec
     PthreadSem* const native = LoadPthreadSem(sem);
     if (native == nullptr) {
         *__Error() = POSIX_EINVAL;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         TraceLivePosixSem("timedwait_invalid", sem, nullptr, -1, -1, -1);
         TraceLiveInvalidPosixSemSlot("timedwait_invalid", sem);
 #else
@@ -2027,7 +2552,7 @@ s32 PS4_SYSV_ABI posix_sem_timedwait(PthreadSem** sem, const OrbisKernelTimespec
         return -1;
     }
     const s32 before = native->value.load(std::memory_order_relaxed);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     TraceLivePosixSem("timedwait_enter", sem, native, before, before, 0);
     auto executor_wait_watch = BeginLivePosixSemWaitWatch(sem, native, before);
     const bool executor_trace_wait_duration =
@@ -2040,13 +2565,21 @@ s32 PS4_SYSV_ABI posix_sem_timedwait(PthreadSem** sem, const OrbisKernelTimespec
     const void* pc_oracle_return = __builtin_return_address(0);
     PcOraclePosixSemLog("timedwait_enter", sem, native, before, before, 0, pc_oracle_return);
 #endif
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    RecordPosixWaitProbe(g_curthread, sem, native, before);
+#endif
     {
         bool acquired = false;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         {
             const auto deadline = t->TimePoint();
             std::unique_lock wait_lock{native->wait_mutex};
             ++native->waiters;
+            Pthread* const signal_waiter =
+                !UseJitNativeSemaphorePark() ? g_curthread : nullptr;
+            if (signal_waiter != nullptr) {
+                native->signal_waiters.push_back(signal_waiter);
+            }
             while (native->value.load(std::memory_order_acquire) == 0) {
                 if (UseJitNativeSemaphorePark()) {
                     if (native->wait_cv.wait_until(wait_lock, deadline) ==
@@ -2060,18 +2593,43 @@ s32 PS4_SYSV_ABI posix_sem_timedwait(PthreadSem** sem, const OrbisKernelTimespec
                 if (now >= deadline) {
                     break;
                 }
-                const auto slice_deadline =
-                    std::min(deadline, now + std::chrono::milliseconds(1));
-                native->wait_cv.wait_until(wait_lock, slice_deadline);
+                if (signal_waiter == nullptr) {
+                    const auto slice_deadline =
+                        std::min(deadline, now + std::chrono::milliseconds(1));
+                    native->wait_cv.wait_until(wait_lock, slice_deadline);
+                    if (native->value.load(std::memory_order_acquire) != 0) {
+                        break;
+                    }
+                    wait_lock.unlock();
+                    RunMonoPendingSignalSafePointFromWait();
+                    std::this_thread::yield();
+                    wait_lock.lock();
+                    continue;
+                }
+                const u64 signal_generation = native->signal_generation;
+                wait_lock.unlock();
+                RunMonoPendingSignalSafePointFromWait();
+                wait_lock.lock();
                 if (native->value.load(std::memory_order_acquire) != 0) {
                     break;
                 }
-                wait_lock.unlock();
-                RunMonoPendingSignalSafePointFromWait();
-                std::this_thread::yield();
-                wait_lock.lock();
+                if (native->signal_generation != signal_generation) {
+                    const auto retry_deadline = std::min(
+                        deadline, std::chrono::system_clock::now() +
+                                      std::chrono::milliseconds(1));
+                    native->wait_cv.wait_until(wait_lock, retry_deadline);
+                } else {
+                    native->wait_cv.wait_until(wait_lock, deadline);
+                }
             }
             acquired = native->value.load(std::memory_order_acquire) != 0;
+            if (signal_waiter != nullptr) {
+                const auto it = std::find(native->signal_waiters.begin(),
+                                          native->signal_waiters.end(), signal_waiter);
+                if (it != native->signal_waiters.end()) {
+                    native->signal_waiters.erase(it);
+                }
+            }
             --native->waiters;
             if (acquired) {
                 native->value.fetch_sub(1, std::memory_order_acq_rel);
@@ -2081,8 +2639,11 @@ s32 PS4_SYSV_ABI posix_sem_timedwait(PthreadSem** sem, const OrbisKernelTimespec
         acquired = native->semaphore.try_acquire_until(t->TimePoint());
 #endif
         if (!acquired) {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+            ErasePosixWaitProbe(g_curthread);
+#endif
             *__Error() = POSIX_ETIMEDOUT;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             if (executor_wait_watch) {
                 executor_wait_watch->store(true, std::memory_order_release);
             }
@@ -2099,11 +2660,12 @@ s32 PS4_SYSV_ABI posix_sem_timedwait(PthreadSem** sem, const OrbisKernelTimespec
 #endif
             return -1;
         }
-#ifndef __ANDROID__
+#if !defined(__ANDROID__) && !defined(LSX4_APPLE_RUNTIME)
         native->value.fetch_sub(1, std::memory_order_acq_rel);
 #endif
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    ErasePosixWaitProbe(g_curthread);
     if (executor_wait_watch) {
         executor_wait_watch->store(true, std::memory_order_release);
     }
@@ -2128,7 +2690,7 @@ s32 PS4_SYSV_ABI posix_sem_post(PthreadSem** sem) {
     PthreadSem* const native = LoadPthreadSem(sem);
     if (native == nullptr) {
         *__Error() = POSIX_EINVAL;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         TraceLivePosixSem("post_invalid", sem, nullptr, -1, -1, -1);
         TraceLiveInvalidPosixSemSlot("post_invalid", sem);
 #else
@@ -2139,7 +2701,7 @@ s32 PS4_SYSV_ABI posix_sem_post(PthreadSem** sem) {
         return -1;
     }
     const s32 before = native->value.load(std::memory_order_relaxed);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     const u32 executor_eop_thread_kind = ExecutorEopTraceThreadKind();
     if (!PostPthreadSemToken(native)) {
         *__Error() = POSIX_EOVERFLOW;
@@ -2154,7 +2716,7 @@ s32 PS4_SYSV_ABI posix_sem_post(PthreadSem** sem) {
 #else
     if (native->value == ORBIS_KERNEL_SEM_VALUE_MAX) {
         *__Error() = POSIX_EOVERFLOW;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         TraceLivePosixSem("post_overflow", sem, native, before, before, -1);
 #endif
         return -1;
@@ -2162,7 +2724,7 @@ s32 PS4_SYSV_ABI posix_sem_post(PthreadSem** sem) {
     ++native->value;
     native->semaphore.release();
 #endif
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     TraceLivePosixSem("post_return", sem, native, before,
                       native->value.load(std::memory_order_relaxed), 0);
 #else

@@ -1,3 +1,6 @@
+#if defined(LSX4_APPLE_RUNTIME)
+#include "apple_guest_patch_write.h"
+#endif
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -10,6 +13,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 #include <nlohmann/json.hpp>
 #include <pugixml.hpp>
@@ -562,7 +566,8 @@ void ApplyConfiguredTitleResolutionOverride() {
         target_width != 0 && target_height != 0 &&
         static_cast<u64>(target_width) * 9 == static_cast<u64>(target_height) * 16;
     const bool target_is_aligned_960x544 =
-        target_width == 960 && target_height == 544;
+        (target_width == 960 && target_height == 544) ||
+        (target_width == 656 && target_height == 368);
     const bool target_has_supported_geometry =
         target_is_16_9 || target_is_aligned_960x544;
     const bool target_is_downscale =
@@ -787,63 +792,166 @@ void ApplyPatchesFromXML(std::filesystem::path path) {
     pugi::xml_parse_result result = doc.load_file(path.c_str());
 
     auto* param_sfo = Common::Singleton<PSF>::Instance();
-    auto app_version = param_sfo->GetString("APP_VER").value_or("Unknown version");
+    const std::string app_version{
+        param_sfo->GetString("APP_VER").value_or(std::string_view{})};
+    const std::string content_version{
+        param_sfo->GetString("VERSION").value_or(std::string_view{})};
 
     if (result) {
         auto patchXML = doc.child("Patch");
+        const bool trusted_bundled_patch =
+            path.parent_path().filename() == "lsx4-bundled" &&
+            path.filename() == "Bloodborne.xml";
+        bool bundled_title_matches = !trusted_bundled_patch;
+        if (trusted_bundled_patch) {
+            for (const pugi::xml_node title_id : patchXML.child("TitleID").children("ID")) {
+                bundled_title_matches |= std::string_view{title_id.child_value()} == g_game_serial;
+            }
+        }
+        if (!bundled_title_matches) {
+            LOG_ERROR(Loader,
+                      "Skipping bundled patch file because title {} is not declared by {}",
+                      g_game_serial, path.string());
+#ifdef __ANDROID__
+            __android_log_print(
+                ANDROID_LOG_ERROR, "LSX4Native",
+                "[EXECUTOR_BUNDLED_PATCH_FILE] serial=%s result=skipped "
+                "reason=title_mismatch path=%s",
+                g_game_serial.c_str(), path.string().c_str());
+#endif
+            return;
+        }
+        const auto user_dir = Common::FS::GetUserPath(Common::FS::PathType::UserDir);
+        std::vector<pugi::xml_node> enabled_metadata;
+        std::unordered_map<std::string, std::size_t> enabled_groups;
+        std::unordered_map<std::string, std::size_t> enabled_markers;
         for (pugi::xml_node_iterator it = patchXML.children().begin();
              it != patchXML.children().end(); ++it) {
+            if (std::string_view{it->name()} != "Metadata") {
+                continue;
+            }
+            bool enabled = std::string_view{it->attribute("isEnabled").value()} == "true";
+            const std::string marker{it->attribute("LSX4Marker").value()};
+#ifdef __ANDROID__
+            // Marker-driven patches are accepted only from the APK-owned bundle. This keeps
+            // downloaded/user XML behavior byte-for-byte compatible with upstream shadPS4.
+            enabled |= trusted_bundled_patch && !marker.empty() &&
+                       ExecutorRuntimeFlagExists(user_dir, marker);
+#else
+            (void)trusted_bundled_patch;
+            (void)user_dir;
+#endif
+            if (!enabled) {
+                continue;
+            }
+            enabled_metadata.push_back(*it);
+            const std::string group{it->attribute("LSX4Group").value()};
+            if (!group.empty()) {
+                ++enabled_groups[group];
+            }
+            if (!marker.empty()) {
+                ++enabled_markers[marker];
+            }
+        }
 
-            if (std::string(it->name()) == "Metadata") {
-                if (std::string(it->attribute("isEnabled").value()) == "true") {
-                    std::string currentPatchName = it->attribute("Name").value();
-                    std::string metadataAppVer = it->attribute("AppVer").value();
-                    bool versionMatches = metadataAppVer == app_version;
-
-                    auto patchList = it->first_child();
-                    for (pugi::xml_node_iterator patchLineIt = patchList.children().begin();
-                         patchLineIt != patchList.children().end(); ++patchLineIt) {
-
-                        std::string type = patchLineIt->attribute("Type").value();
-                        if (!versionMatches && type != "mask" && type != "mask_jump32")
-                            continue;
-
-                        std::string address = patchLineIt->attribute("Address").value();
-                        std::string patchValue = patchLineIt->attribute("Value").value();
-                        std::string maskOffsetStr = patchLineIt->attribute("Offset").value();
-                        std::string targetStr = "";
-                        std::string sizeStr = "";
-                        if (type == "mask_jump32") {
-                            targetStr = patchLineIt->attribute("Target").value();
-                            sizeStr = patchLineIt->attribute("Size").value();
-                        } else {
-                            patchValue = convertValueToHex(type, patchValue);
-                        }
-
-                        bool littleEndian = false;
-                        if (type == "bytes16" || type == "bytes32" || type == "bytes64") {
-                            littleEndian = true;
-                        }
-
-                        MemoryPatcher::PatchMask patchMask = MemoryPatcher::PatchMask::None;
-                        int maskOffsetValue = 0;
-
-                        if (type == "mask")
-                            patchMask = MemoryPatcher::PatchMask::Mask;
-
-                        if (type == "mask_jump32")
-                            patchMask = MemoryPatcher::PatchMask::Mask_Jump32;
-
-                        if ((type == "mask" || type == "mask_jump32") && !maskOffsetStr.empty()) {
-                            maskOffsetValue = std::stoi(maskOffsetStr, 0, 10);
-                        }
-
-                        MemoryPatcher::PatchMemory(currentPatchName, address, patchValue, targetStr,
-                                                   sizeStr, false, littleEndian, patchMask,
-                                                   maskOffsetValue);
+        for (const pugi::xml_node metadata : enabled_metadata) {
+            const std::string current_patch_name = metadata.attribute("Name").value();
+            const std::string metadata_app_version = metadata.attribute("AppVer").value();
+            const std::string group = metadata.attribute("LSX4Group").value();
+            const std::string conflicts = metadata.attribute("LSX4Conflicts").value();
+            if (!group.empty() && enabled_groups[group] != 1) {
+                LOG_ERROR(Loader,
+                          "Skipping mutually exclusive patch group {} because {} entries are "
+                          "enabled (patch={})",
+                          group, enabled_groups[group], current_patch_name);
+#ifdef __ANDROID__
+                __android_log_print(
+                    ANDROID_LOG_ERROR, "LSX4Native",
+                    "[EXECUTOR_BUNDLED_PATCH] name=%s group=%s result=skipped "
+                    "reason=exclusive_group_conflict enabled=%zu",
+                    current_patch_name.c_str(), group.c_str(), enabled_groups[group]);
+#endif
+                continue;
+            }
+            std::string conflicting_marker;
+            if (!conflicts.empty()) {
+                std::istringstream conflict_stream{conflicts};
+                for (std::string candidate; std::getline(conflict_stream, candidate, ',');) {
+                    if (!candidate.empty() &&
+                        enabled_markers.find(candidate) != enabled_markers.end()) {
+                        conflicting_marker = candidate;
+                        break;
                     }
                 }
             }
+            if (!conflicting_marker.empty()) {
+                LOG_ERROR(Loader,
+                          "Skipping patch {} because conflicting marker {} is enabled",
+                          current_patch_name, conflicting_marker);
+#ifdef __ANDROID__
+                __android_log_print(
+                    ANDROID_LOG_ERROR, "LSX4Native",
+                    "[EXECUTOR_BUNDLED_PATCH] name=%s group=%s result=skipped "
+                    "reason=explicit_patch_conflict marker=%s",
+                    current_patch_name.c_str(), group.empty() ? "none" : group.c_str(),
+                    conflicting_marker.c_str());
+#endif
+                continue;
+            }
+            // Some retail/update layouts expose 01.00 in APP_VER while the exact executable
+            // revision is carried by VERSION=01.09. Accept either PSF field, just like the
+            // verified built-in title profile does.
+            const bool version_matches = metadata_app_version.empty() ||
+                                         metadata_app_version == app_version ||
+                                         metadata_app_version == content_version;
+            std::size_t eligible_lines = 0;
+            auto patch_list = metadata.child("PatchList");
+            for (pugi::xml_node_iterator patch_line = patch_list.children().begin();
+                 patch_line != patch_list.children().end(); ++patch_line) {
+                std::string type = patch_line->attribute("Type").value();
+                if (!version_matches && type != "mask" && type != "mask_jump32") {
+                    continue;
+                }
+
+                std::string address = patch_line->attribute("Address").value();
+                std::string patch_value = patch_line->attribute("Value").value();
+                std::string mask_offset = patch_line->attribute("Offset").value();
+                std::string target;
+                std::string size;
+                if (type == "mask_jump32") {
+                    target = patch_line->attribute("Target").value();
+                    size = patch_line->attribute("Size").value();
+                } else {
+                    patch_value = convertValueToHex(type, patch_value);
+                }
+
+                const bool little_endian =
+                    type == "bytes16" || type == "bytes32" || type == "bytes64";
+                MemoryPatcher::PatchMask patch_mask = MemoryPatcher::PatchMask::None;
+                if (type == "mask") {
+                    patch_mask = MemoryPatcher::PatchMask::Mask;
+                } else if (type == "mask_jump32") {
+                    patch_mask = MemoryPatcher::PatchMask::Mask_Jump32;
+                }
+                int mask_offset_value = 0;
+                if (patch_mask != MemoryPatcher::PatchMask::None && !mask_offset.empty()) {
+                    mask_offset_value = std::stoi(mask_offset, nullptr, 10);
+                }
+
+                ++eligible_lines;
+                MemoryPatcher::PatchMemory(current_patch_name, address, patch_value, target, size,
+                                           false, little_endian, patch_mask,
+                                           mask_offset_value);
+            }
+#ifdef __ANDROID__
+            __android_log_print(
+                version_matches ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR, "LSX4Native",
+                "[EXECUTOR_BUNDLED_PATCH] name=%s group=%s requested=1 version=%s "
+                "appVersion=%s contentVersion=%s versionMatch=%u eligibleLines=%zu",
+                current_patch_name.c_str(), group.empty() ? "none" : group.c_str(),
+                metadata_app_version.c_str(), app_version.c_str(), content_version.c_str(),
+                version_matches ? 1u : 0u, eligible_lines);
+#endif
         }
     } else {
         LOG_ERROR(Loader, "Could not parse patch XML: {}", result.description());
@@ -990,13 +1098,40 @@ void PatchMemory(std::string modNameStr, std::string offsetStr, std::string valu
                  std::string targetStr, std::string sizeStr, bool isOffset, bool littleEndian,
                  PatchMask patchMask, int maskOffset) {
     void* cheatAddress = nullptr;
+    std::size_t direct_image_offset = 0;
+    bool has_direct_image_offset = false;
 
     if (patchMask == PatchMask::None) {
-        if (isOffset) {
-            cheatAddress = reinterpret_cast<void*>(g_eboot_address + std::stoi(offsetStr, 0, 16));
-        } else {
-            cheatAddress =
-                reinterpret_cast<void*>(g_eboot_address + (std::stoi(offsetStr, 0, 16) - 0x400000));
+        try {
+            const auto parsed = static_cast<uintptr_t>(std::stoull(offsetStr, nullptr, 16));
+            if (!isOffset && parsed < 0x400000) {
+                LOG_ERROR(Loader, "Patch address is below the eboot image base: {} ({})",
+                          modNameStr, offsetStr);
+                return;
+            }
+            const uintptr_t offset = isOffset ? parsed : parsed - 0x400000;
+            if (offset > g_eboot_image_size) {
+                LOG_ERROR(Loader,
+                          "Patch address is outside the eboot image: {} address={} "
+                          "imageSize={:#x}",
+                          modNameStr, offsetStr, g_eboot_image_size);
+#ifdef __ANDROID__
+                __android_log_print(
+                    ANDROID_LOG_ERROR, "LSX4Native",
+                    "[EXECUTOR_PATCH_RANGE_GUARD] name=%s address=%s bytes=0 "
+                    "imageSize=0x%llx result=skipped reason=address_out_of_image",
+                    modNameStr.c_str(), offsetStr.c_str(),
+                    static_cast<unsigned long long>(g_eboot_image_size));
+#endif
+                return;
+            }
+            direct_image_offset = static_cast<std::size_t>(offset);
+            has_direct_image_offset = true;
+            cheatAddress = reinterpret_cast<void*>(g_eboot_address + offset);
+        } catch (const std::exception& error) {
+            LOG_ERROR(Loader, "Invalid patch address: {} ({}) reason={}", modNameStr,
+                      offsetStr, error.what());
+            return;
         }
     }
 
@@ -1079,15 +1214,43 @@ void PatchMemory(std::string modNameStr, std::string offsetStr, std::string valu
 
     std::vector<unsigned char> bytePatch;
 
-    for (size_t i = 0; i < valueStr.length(); i += 2) {
-        unsigned char byte =
-            static_cast<unsigned char>(std::strtol(valueStr.substr(i, 2).c_str(), nullptr, 16));
+    if (valueStr.empty() || valueStr.size() % 2 != 0) {
+        LOG_ERROR(Loader, "Invalid patch byte string: {} value={}", modNameStr, valueStr);
+        return;
+    }
 
-        bytePatch.push_back(byte);
+    for (size_t i = 0; i < valueStr.length(); i += 2) {
+        const std::string byte_string = valueStr.substr(i, 2);
+        char* end{};
+        const unsigned long parsed = std::strtoul(byte_string.c_str(), &end, 16);
+        if (end != byte_string.c_str() + byte_string.size() || parsed > 0xff) {
+            LOG_ERROR(Loader, "Invalid patch byte: {} value={} offset={}", modNameStr,
+                      byte_string, i);
+            return;
+        }
+        bytePatch.push_back(static_cast<unsigned char>(parsed));
     }
 
     if (littleEndian) {
         std::reverse(bytePatch.begin(), bytePatch.end());
+    }
+
+    if (has_direct_image_offset &&
+        (direct_image_offset > g_eboot_image_size ||
+         bytePatch.size() > g_eboot_image_size - direct_image_offset)) {
+        LOG_ERROR(Loader,
+                  "Patch write crosses the eboot image: {} address={} bytes={} "
+                  "imageSize={:#x}",
+                  modNameStr, offsetStr, bytePatch.size(), g_eboot_image_size);
+#ifdef __ANDROID__
+        __android_log_print(
+            ANDROID_LOG_ERROR, "LSX4Native",
+            "[EXECUTOR_PATCH_RANGE_GUARD] name=%s address=%s bytes=%zu "
+            "imageSize=0x%llx result=skipped reason=write_crosses_image",
+            modNameStr.c_str(), offsetStr.c_str(), bytePatch.size(),
+            static_cast<unsigned long long>(g_eboot_image_size));
+#endif
+        return;
     }
 
 #ifdef __ANDROID__
@@ -1096,6 +1259,14 @@ void PatchMemory(std::string modNameStr, std::string offsetStr, std::string valu
                   (uintptr_t)cheatAddress);
         return;
     }
+#elif defined(LSX4_APPLE_RUNTIME)
+    if (!Lsx4::Apple::WriteInitialGuestPatch(cheatAddress, bytePatch.data(), bytePatch.size())) {
+        std::fprintf(stderr, "[APPLE_GUEST_PATCH_WRITE] result=failed address=0x%llx bytes=%zu\n",
+            (unsigned long long)reinterpret_cast<uintptr_t>(cheatAddress), bytePatch.size());
+        return;
+    }
+    std::fprintf(stderr, "[APPLE_GUEST_PATCH_WRITE] result=applied address=0x%llx bytes=%zu protection=restored\n",
+        (unsigned long long)reinterpret_cast<uintptr_t>(cheatAddress), bytePatch.size());
 #else
     std::memcpy(cheatAddress, bytePatch.data(), bytePatch.size());
 #endif
@@ -1129,6 +1300,10 @@ uintptr_t PatternScan(const std::string& signature) {
 
     const int32_t* sigPtr = patternBytes.data();
     const size_t sigSize = patternBytes.size();
+
+    if (sigSize == 0 || sigSize > g_eboot_image_size) {
+        return 0;
+    }
 
     uint32_t foundResults = 0;
     for (uint32_t i = 0; i < g_eboot_image_size - sigSize; ++i) {

@@ -2,9 +2,18 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "executor/dynamic_translation/retiring_execution_core.h"
+#if defined(__APPLE__)
+#include "executor/dynamic_translation/code_memory.h"
+#endif
 #include "executor/cpu_tuning.h"
 #include "executor/android_api_level.h"
 #include "executor/dynamic_translation/runtime_bridge_api.h"
+#include "executor/dynamic_translation/native_signal_context.h"
+#if defined(LSX4_APPLE_RUNTIME)
+#include "executor/dynamic_translation/apple_signal_code_ranges.h"
+#include <pthread.h>
+#include <signal.h>
+#endif
 #include "executor/dynamic_translation/artifact_repository.h"
 #include "executor/dynamic_translation/decode_bridge.h"
 #include "executor/dynamic_translation/condition_materializer.h"
@@ -31,6 +40,10 @@
 #include "executor/dynamic_translation/trace_memory.h"
 #include "native_artifact_layout.h"
 #include "common/content_fingerprint.h"
+#if defined(LSX4_APPLE_RUNTIME)
+#include "executor/optional_host_import.h"
+extern "C" void executor_live_mono_run_pending_signal_safe_point() LSX4_OPTIONAL_HOST_IMPORT;
+#endif
 
 #include "common/x86_decoder.h"
 #include <xbyak_aarch64/xbyak_aarch64.h>
@@ -143,8 +156,8 @@ std::atomic<bool> g_tiered_jit_enabled{false};
 std::atomic<bool> g_tier1_admission_suspended{false};
 std::atomic<std::uint32_t> g_tier1_no_win_streak{0};
 std::atomic<bool> g_jit_trace_compilation_enabled{false};
-
-
+// This path is opt-in until its private-stack proof also covers escaped guest
+// stack addresses. Strict x86 ordering remains the safe default on every host.
 std::atomic<bool> g_fast_guest_memory_enabled{false};
 std::atomic<bool> g_relaxed_fp_fusion_enabled{false};
 std::atomic<bool> g_host_flagm_enabled{true};
@@ -512,7 +525,7 @@ std::uint64_t ReadGuestTsc(const bool prior_loads_visible) {
     std::uint64_t raw{};
 #if defined(__aarch64__)
     if (prior_loads_visible) {
-        __dmb(9);
+        __dmb(9); // DMB ISHLD
     }
     raw = __arm_rsr64("cntvct_el0");
 #else
@@ -1107,22 +1120,6 @@ struct JitRegisterDataflowMasks {
     std::uint16_t vector_def{};
 };
 
-constexpr std::uint16_t kJitGuestAbiCallInputGprs =
-    (1u << 0) | (1u << 1) | (1u << 2) | (1u << 4) |
-    (1u << 6) | (1u << 7) | (1u << 8) | (1u << 9);
-constexpr std::uint16_t kJitGuestAbiCallerClobberedGprs =
-    (1u << 0) | (1u << 1) | (1u << 2) | (1u << 6) |
-    (1u << 7) | (1u << 8) | (1u << 9) | (1u << 10) |
-    (1u << 11);
-constexpr std::uint16_t kJitGuestAbiCalleeSavedGprs =
-    (1u << 3) | (1u << 5) | (1u << 12) | (1u << 13) |
-    (1u << 14) | (1u << 15);
-constexpr std::uint16_t kJitGuestAbiReturnGprs =
-    (1u << 0) | (1u << 2) | (1u << 4) |
-    kJitGuestAbiCalleeSavedGprs;
-constexpr std::uint16_t kJitGuestAbiCallInputVectors = 0x00ffu;
-constexpr std::uint16_t kJitGuestAbiReturnVectors = 0x0003u;
-
 std::optional<std::uint32_t> JitGuestGprIndex(
     const LsxRegisterCode reg) noexcept {
     if (reg >= X86_REGISTER_AH && reg <= X86_REGISTER_BH) {
@@ -1348,6 +1345,26 @@ void JitLog(const char* fmt, ...) {
     va_end(arguments);
 }
 
+#if defined(LSX4_APPLE_RUNTIME)
+void ReportAppleNativeEmissionFailure(const LsxDecodedRegion& block,
+                                      const char* reason) noexcept {
+    // A resource limit can affect thousands of subsequent blocks. Reporting
+    // must neither allocate another error string under memory pressure nor
+    // synchronously flush one record for every interpreted fallback.
+    static std::atomic<std::uint64_t> sequence{0};
+    const auto ticket = Lsx4::Translation::ClaimDiagnosticTicket(sequence);
+    if (ticket == Lsx4::Translation::kNoDiagnosticTicket) return;
+    char line[512];
+    const int bytes = std::snprintf(line, sizeof(line),
+        "[LSX4_NATIVE_EMIT_FALLBACK] pc=0x%llx reason=%.256s instructions=%zu occurrences=%llu\n",
+        static_cast<unsigned long long>(block.start_rip), reason,
+        block.instructions.size(), static_cast<unsigned long long>(ticket + 1));
+    if (bytes > 0)
+        (void)::write(STDERR_FILENO, line,
+            std::min<std::size_t>(static_cast<std::size_t>(bytes), sizeof(line) - 1));
+}
+#endif
+
 constexpr unsigned long long LogU64(const std::uint64_t value) noexcept {
     return static_cast<unsigned long long>(value);
 }
@@ -1419,6 +1436,35 @@ bool JitTier1EqualFootprintAdmissionEnabled() {
         "/data/data/app.lsx4.android/files/lsx4-home/"
         "run-bisect-enable-jit-tier1-equal-footprint",
         "EXECUTOR_ENABLE_JIT_TIER1_EQUAL_FOOTPRINT"};
+    return enable.Enabled();
+}
+
+// Compile-time diagnostic routes: keep the selected Android profile intact
+// while separating block lowering from cross-block register ownership.
+// These are opt-in process settings, included in the native-cache identity.
+bool JitMemoryEdgesDiagnosticEnabled() {
+    static const DiagnosticSwitch enable{
+        "/data/data/app.lsx4.android/files/lsx4-home/"
+        "diag-jit-memory-edges",
+        "EXECUTOR_DIAG_JIT_MEMORY_EDGES"};
+    return enable.Enabled();
+}
+
+// Android FEX's block_linking controls multi-block formation, not ordinary
+// resolved exits. Keep this mapping experiment opt-in until physical gates pass.
+bool JitBasicEdgesDiagnosticEnabled() {
+    static const DiagnosticSwitch enable{
+        "/data/data/app.lsx4.android/files/lsx4-home/"
+        "diag-jit-basic-edges",
+        "EXECUTOR_DIAG_JIT_BASIC_EDGES"};
+    return enable.Enabled();
+}
+
+bool JitLocalXmmDiagnosticEnabled() {
+    static const DiagnosticSwitch enable{
+        "/data/data/app.lsx4.android/files/lsx4-home/"
+        "diag-jit-local-xmm",
+        "EXECUTOR_DIAG_JIT_LOCAL_XMM"};
     return enable.Enabled();
 }
 
@@ -1596,7 +1642,13 @@ void RegisterJitHelperPerfSymbol(const void* entry, const std::size_t code_size,
 #else
         const auto path = fmt::format("/tmp/perf-{}.map", getpid());
 #endif
-        output.open(path, std::ios::out | std::ios::trunc);
+        // Device sandboxes cannot write the desktop /tmp default. The host
+        // bridge supplies a container-owned file only for an explicit profile.
+        const char* explicit_path = std::getenv("EXECUTOR_JIT_HELPER_PERF_MAP_PATH");
+        output.open(explicit_path != nullptr && *explicit_path != '\0'
+                        ? std::filesystem::path(explicit_path)
+                        : std::filesystem::path(path),
+                    std::ios::out | std::ios::trunc);
     }
     if (!output) {
         return;
@@ -2067,6 +2119,11 @@ static bool JitOwnHostImageRange(std::uint64_t& lo, std::uint64_t& hi);
 namespace {
 constexpr std::uint32_t kJitMaxInstructionsPerBlock = 128;
 constexpr std::uint32_t kJitMaxTraceInstructions = 512;
+// Giga decoding and trace formation admit 512 x86 instructions. Byte
+// witnesses, hashes and compaction must cover that same geometry; a fixed
+// 2-KiB scratch buffer rejects valid long blocks as self-modifying code.
+constexpr std::size_t kJitMaxDecodedBlockBytes =
+    kJitMaxTraceInstructions * kLsxInstructionByteLimit;
 
 std::uint32_t EffectiveJitInstructionsPerBlock() noexcept {
     switch (CpuTuning::Get().jit_block_size) {
@@ -2300,7 +2357,7 @@ std::vector<JitRipProbeEntry> ParseJitDiagnosticRipProbes(
 
 std::vector<JitRipProbeEntry>& MutableJitDiagnosticRipProbes() {
     static std::vector<JitRipProbeEntry> probes = [] {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         const char* spec = std::getenv("EXECUTOR_DIAG_JIT_RIP_PROBE");
         return ParseJitDiagnosticRipProbes(spec != nullptr ? spec : "");
 #else
@@ -2328,7 +2385,7 @@ bool JitIsRipProbeTarget(const std::uint64_t rip) {
 void JitMaybeReportRipProbe(const std::uint64_t rip,
                             const std::uint64_t dispatch_origin_rip,
                             const LsxMachineImage& state) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     const auto& probes = JitDiagnosticRipProbes();
     if (probes.empty()) {
         return;
@@ -2826,8 +2883,24 @@ constexpr bool SignalFaultSlabSidecarsSupported() noexcept {
 struct NativeDescriptorBundle {
     std::vector<NativeFaultDescriptor> faults{};
     std::vector<NativeFaultRecoveryDescriptor> recoverable_faults{};
-    std::vector<LsxDecodedOp> semantics{};
 };
+
+// Publish only fully owned, address-stable instructions. Registry insertion may
+// fail; that leaves an unreachable retained copy, never a dangling publication.
+// Release the storage lock before entering the independently locked registry.
+template<class Allocator, class Register>
+const LsxDecodedOp* RetainNativeSemanticInstruction(
+    std::deque<LsxDecodedOp, Allocator>& storage, std::mutex& mutex,
+    const LsxDecodedOp& instruction, Register&& register_descriptor) {
+    const LsxDecodedOp* copy;
+    {
+        std::lock_guard lock{mutex};
+        storage.push_back(instruction);
+        copy = std::addressof(storage.back());
+    }
+    register_descriptor(copy);
+    return copy;
+}
 
 struct PublishedFaultInstruction {
     std::uint64_t guest_rip = 0;
@@ -2882,7 +2955,7 @@ PublishedFaultInstruction CurrentPublishedFaultInstruction() noexcept {
 
 bool RestoreTieredFaultRegisterCaches(
     LsxMachineImage& state, const void* const raw_context) noexcept {
-#if defined(__ANDROID__) && defined(__aarch64__)
+#if (defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)) && defined(__aarch64__)
     const std::uintptr_t published =
         static_cast<std::uintptr_t>(state.native_fault_ir);
     if ((published & kNativeFaultRecoveryTag) == 0) {
@@ -2911,7 +2984,7 @@ bool RestoreTieredFaultRegisterCaches(
         }
         const std::uint64_t value =
             static_cast<std::uint64_t>(
-                context->uc_mcontext.regs[cached.host_register]);
+                Lsx4::Translation::SignalContextGpr(context, cached.host_register));
         std::memcpy(state_bytes + cached.state_offset,
                     std::addressof(value), sizeof(value));
     }
@@ -2919,6 +2992,16 @@ bool RestoreTieredFaultRegisterCaches(
         return true;
     }
 
+#if defined(LSX4_APPLE_RUNTIME)
+    for (std::uint8_t index = 0; index < descriptor->vector_count; ++index) {
+        const auto& cached = descriptor->vector[index];
+        if (cached.host_register >= 32 || cached.state_offset > sizeof(state) - 16) return false;
+        std::memcpy(state_bytes + cached.state_offset,
+                    &context->uc_mcontext->__ns.__v[cached.host_register], 16);
+    }
+    state.fixed_xmm_dirty_mask = 0;
+    return true;
+#else
     struct Aarch64ContextHeader {
         std::uint32_t magic;
         std::uint32_t size;
@@ -3024,6 +3107,7 @@ bool RestoreTieredFaultRegisterCaches(
     }
     state.fixed_xmm_dirty_mask = 0;
     return true;
+#endif
 #else
     (void)state;
     (void)raw_context;
@@ -3138,15 +3222,15 @@ void Lsx4MaterializeDeferredFlagsStaticGprJitAbi(
 extern "C" __attribute__((noinline, used, visibility("hidden")))
 void Lsx4MaterializeDeferredFlagsJitAbi(LsxMachineImage*) noexcept;
 
-
-
-
-
+// Private JIT ABI, not AAPCS: x17 carries OutboundEdgeState, x19 carries the
+// machine image, and the static guest GPR pins remain live.  The adapter only
+// exists on the AArch64 target; its exact register layout is asserted next to
+// OutboundEdgeState below.
 extern "C" __attribute__((noinline, used, visibility("hidden")))
 std::uint64_t Lsx4JitStaticEdgeToResident(LsxMachineImage*) noexcept;
 
-
-
+// Private branch ABI. x19 carries the machine image, w9 the effective dirty
+// mask and x16 the continuation. The stubs preserve every pinned guest value.
 extern "C" __attribute__((noinline, used, visibility("hidden")))
 void Lsx4JitPublishFixedXmmDirty() noexcept;
 extern "C" __attribute__((noinline, used, visibility("hidden")))
@@ -3188,7 +3272,7 @@ const LsxDecodedOp** PrepareGenericNativeMemoryFaultContext(
     return &g_current_fault_ir;
 }
 
-#if defined(__ANDROID__) && defined(__aarch64__)
+#if (defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)) && defined(__aarch64__)
 struct JitSynchronousFaultResumeFrame {
     std::array<std::uint64_t, 22> environment{};
     JitSynchronousFaultResumeFrame* previous = nullptr;
@@ -3237,10 +3321,10 @@ std::uint64_t InvokeHostBlockWithSignalLanding(
     volatile std::uintptr_t* const return_sp) {
     std::uintptr_t caller_sp = 0;
     __asm__ volatile("mov %0, sp" : "=r"(caller_sp));
-
-
-
-
+    // Shared-chain external entries allocate this fixed frame before entering
+    // the resident body. A helper can have an arbitrary host call stack when
+    // guest memory faults, so retain the generated frame base explicitly
+    // instead of trying to unwind frame pointers from a signal handler.
     *return_sp = caller_sp - kGenericSharedChainFrameSize;
     std::atomic_signal_fence(std::memory_order_seq_cst);
     try {
@@ -3267,7 +3351,7 @@ std::uint64_t InvokeHostBlockUnchecked(
 bool ExecuteHostBlockWithSynchronousFaultResume(Arm64BlockEntry entry, LsxMachineImage* state,
                                                  std::uint64_t& result,
                                                  JitDeferredGuestFault* deferred_fault
-#if defined(__ANDROID__) && defined(__aarch64__)
+#if (defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)) && defined(__aarch64__)
                                                  ,
                                                  JitSynchronousFaultResumeFrame**
                                                      fault_resume_frame_slot,
@@ -3281,7 +3365,7 @@ bool ExecuteHostBlockWithSynchronousFaultResume(Arm64BlockEntry entry, LsxMachin
     if (deferred_fault != nullptr) {
         *deferred_fault = {};
     }
-#if defined(__ANDROID__) && defined(__aarch64__)
+#if (defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)) && defined(__aarch64__)
     JitSynchronousFaultResumeFrame frame{};
     *deferred_guest_fault_slot = {};
     PrepareFaultResumeFrame(frame, state, *fault_resume_frame_slot);
@@ -3316,7 +3400,7 @@ bool ExecuteHostBlockWithSynchronousFaultResume(Arm64BlockEntry entry, LsxMachin
 bool ExecuteHostBlockWithSignalContextFaultReturn(
     Arm64BlockEntry entry, LsxMachineImage* state, std::uint64_t& result,
     JitDeferredGuestFault* deferred_fault
-#if defined(__ANDROID__) && defined(__aarch64__)
+#if (defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)) && defined(__aarch64__)
     ,
     JitDeferredGuestFault* deferred_guest_fault_slot,
     volatile sig_atomic_t* signal_context_armed_slot,
@@ -3329,7 +3413,7 @@ bool ExecuteHostBlockWithSignalContextFaultReturn(
     if (deferred_fault != nullptr) {
         *deferred_fault = {};
     }
-#if defined(__ANDROID__) && defined(__aarch64__)
+#if (defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)) && defined(__aarch64__)
     *deferred_guest_fault_slot = {};
     *signal_context_return_sp_slot = 0;
     *signal_context_armed_slot = 1;
@@ -4061,18 +4145,33 @@ bool ValidateJitStableExternal(std::uint32_t target_index,
                                std::uint64_t module_base) noexcept;
 
 constexpr std::uint64_t kJitPersistentNativeSemanticAbiVersion =
-    0x202608230068ull;
+    0x202608230072ull;
 constexpr bool kEnableFixedXmmEdgeMismatchDiagnostic = false;
 
-
-
-
-
+// Every access to the architectural XMM/YMM image emitted from the generic
+// translator must go through the cache-aware helpers below.  Keep this at zero;
+// it is surfaced by the runtime self-test/status so a future exceptional raw
+// access cannot be added silently.
 constexpr std::uint32_t kJitRawVectorStateBypassSiteCount = 0;
 static_assert(kJitRawVectorStateBypassSiteCount == 0);
 
 class PersistentIrBlockCache {
 public:
+#if defined(LSX4_APPLE_CORE_TEST_FIXTURES)
+    static bool ProbeWarmProfileAllocationFailure(const char* root, void (*fail_next)()) {
+        PersistentIrBlockCache cache;
+        cache.enabled_ = true;
+        cache.directory_ = root;
+        cache.RecordNativeWarmRip(0x1000);
+        cache.RecordNativeWarmRip(0x2000);
+        cache.FlushNativeWarmProfile();
+        if (cache.native_hot_rips_.size() != 2) return false;
+        cache.RecordNativeWarmRip(0x3000);
+        fail_next();
+        cache.FlushNativeWarmProfile();
+        return cache.native_hot_rips_.size() == 2 && cache.pending_native_hot_rips_.size() == 1;
+    }
+#endif
     ~PersistentIrBlockCache() {
         StopWriter();
     }
@@ -4131,6 +4230,7 @@ public:
             std::lock_guard hot_lock{native_hot_profile_mutex_};
             native_hot_rips_.clear();
             pending_native_hot_rips_.clear();
+            native_hot_profile_disabled_ = false;
         }
         directory_.clear();
         g_jit_persistent_ir_enabled.store(false, std::memory_order_release);
@@ -4183,11 +4283,11 @@ public:
             identity_.jit_abi_version ^ UINT64_C(0x54503250474f4c53));
         limits_.max_instructions_per_block = EffectiveJitInstructionsPerBlock();
 #ifdef __ANDROID__
-
-
-
-
-
+        // Keep the persistent cache useful without materializing an entire title's IR and
+        // native code into the process. Bloodborne consumes roughly 240K unique blocks in the
+        // first 25 seconds and about 326K before gameplay; a 64K cap forced most of that path
+        // through the emitter on every launch. Keep the complete startup working set while
+        // retaining bounded IR/native budgets on mobile.
         limits_.max_records = 384u * 1024u;
         limits_.max_total_instructions = 4u * 1024u * 1024u;
         limits_.max_total_native_bytes = 768u * 1024u * 1024u;
@@ -4582,38 +4682,49 @@ public:
     }
 
     void RecordNativeWarmDuplicates(
-        const std::span<const std::uint64_t> guest_rips) noexcept {
+        const std::span<const std::uint64_t> guest_rips) noexcept try {
         if (!enabled_ || guest_rips.empty()) {
             return;
         }
         std::lock_guard hot_lock{native_hot_profile_mutex_};
+        if (native_hot_profile_disabled_) return;
+        const auto remaining = kMaxNativeHotProfileRecords - pending_native_hot_rips_.size();
+        const auto count = std::min(remaining, guest_rips.size());
         pending_native_hot_rips_.insert(pending_native_hot_rips_.end(),
-                                        guest_rips.begin(), guest_rips.end());
+                                        guest_rips.begin(), guest_rips.begin() + count);
+    } catch (...) {
+        DisableNativeWarmProfile();
     }
 
-    void RecordNativeWarmRip(const std::uint64_t guest_rip) noexcept {
+    void RecordNativeWarmRip(const std::uint64_t guest_rip) noexcept try {
         if (!enabled_ || guest_rip == 0) {
             return;
         }
         std::lock_guard hot_lock{native_hot_profile_mutex_};
-        if (pending_native_hot_rips_.size() < kMaxNativeHotProfileRecords) {
+        if (!native_hot_profile_disabled_ && pending_native_hot_rips_.size() < kMaxNativeHotProfileRecords) {
             pending_native_hot_rips_.push_back(guest_rip);
         }
+    } catch (...) {
+        DisableNativeWarmProfile();
     }
 
-    void FlushNativeWarmProfile() noexcept {
+    void FlushNativeWarmProfile() noexcept try {
         if (!enabled_ || directory_.empty()) {
             return;
         }
         std::lock_guard hot_lock{native_hot_profile_mutex_};
-        if (pending_native_hot_rips_.empty()) {
+        if (native_hot_profile_disabled_ || pending_native_hot_rips_.empty()) {
             return;
         }
 
+        // This is an optional startup hint. Size scratch storage to observed
+        // records, not the maximum profile, on memory-constrained hosts.
+        const auto upper_bound = std::min(kMaxNativeHotProfileRecords,
+            native_hot_rips_.size() + pending_native_hot_rips_.size());
         std::vector<std::uint64_t> merged;
-        merged.reserve(kMaxNativeHotProfileRecords);
+        merged.reserve(upper_bound);
         std::unordered_set<std::uint64_t> seen;
-        seen.reserve(kMaxNativeHotProfileRecords * 2u);
+        seen.reserve(upper_bound * 2u);
         const auto append_unique = [&](const std::span<const std::uint64_t> source) {
             for (const std::uint64_t rip : source) {
                 if (rip == 0 || !seen.emplace(rip).second) {
@@ -4625,9 +4736,9 @@ public:
                 }
             }
         };
-
-
-
+        // Preserve launch order from the previous run first. Newly observed
+        // blocks extend that startup path instead of evicting its earliest,
+        // most latency-sensitive portion.
         append_unique(native_hot_rips_);
         if (merged.size() < kMaxNativeHotProfileRecords) {
             append_unique(pending_native_hot_rips_);
@@ -4676,9 +4787,20 @@ public:
         pending_native_hot_rips_.clear();
         JitLog("[EXECUTOR_JIT_NATIVE_HOT_PROFILE] saved=1 records=%u",
                     count);
+    } catch (...) {
+        // In particular, bad_alloc must not terminate the background writer
+        // through this noexcept boundary or interrupt the running guest.
+        DisableNativeWarmProfile();
     }
 
 private:
+    void DisableNativeWarmProfile() noexcept {
+        std::lock_guard hot_lock{native_hot_profile_mutex_};
+        if (native_hot_profile_disabled_) return;
+        native_hot_profile_disabled_ = true;
+        JitLog("[EXECUTOR_JIT_NATIVE_HOT_PROFILE] disabled=1 reason=storage_failure");
+    }
+
     static std::uint64_t HashNativeHotProfile(
         const std::span<const std::uint64_t> guest_rips) noexcept {
         Common::ContentFingerprint64 fingerprint{
@@ -4689,7 +4811,7 @@ private:
         return fingerprint.Finish();
     }
 
-    void LoadNativeWarmProfile() noexcept {
+    void LoadNativeWarmProfile() noexcept try {
         const auto path = directory_ / std::string{kNativeHotProfileFile};
         std::ifstream input{path, std::ios::binary};
         if (!input) {
@@ -4719,6 +4841,8 @@ private:
         native_hot_rips_ = std::move(loaded);
         JitLog("[EXECUTOR_JIT_NATIVE_HOT_PROFILE] loaded=1 records=%zu",
                     native_hot_rips_.size());
+    } catch (...) {
+        DisableNativeWarmProfile();
     }
 
     void PrepareLoadedRecordsParallel() {
@@ -5198,20 +5322,13 @@ private:
                 append_successor(node, target);
                 append_successor(
                     node, terminator.guest_rip + terminator.length);
-            } else if (mnemonic == X86_MNEMONIC_CALL) {
-                node.gpr_use |= static_cast<std::uint16_t>(
-                    kJitGuestAbiCallInputGprs & ~node.gpr_def);
-                node.vector_use |= static_cast<std::uint16_t>(
-                    kJitGuestAbiCallInputVectors & ~node.vector_def);
-                node.gpr_def |= kJitGuestAbiCallerClobberedGprs;
-                node.vector_def = 0xffffu;
-                node.terminal_flag_live = kAllArithmeticFlags;
-                append_successor(
-                    node, terminator.guest_rip + terminator.length);
-            } else if (mnemonic == X86_MNEMONIC_RET) {
-                node.terminal_gpr_live = kJitGuestAbiReturnGprs;
-                node.terminal_vector_live = kJitGuestAbiReturnVectors;
-                node.terminal_flag_live = kAllArithmeticFlags;
+            } else if (mnemonic == X86_MNEMONIC_CALL ||
+                       mnemonic == X86_MNEMONIC_RET) {
+                // Guest CALL/RET are architectural transfers, not proof of a
+                // SysV function boundary. Assembly callees may consume R10,
+                // R11 or any vector register. Preserve the complete state
+                // unless an actual interprocedural analysis proves otherwise.
+                node.unknown_exit = true;
             } else if (mnemonic == X86_MNEMONIC_JMP &&
                        TryResolveBranchTarget(terminator, target)) {
                 append_successor(node, target);
@@ -5524,9 +5641,9 @@ private:
         if (shards.size() > kMaxLoadedShards) {
             shards.erase(shards.begin(), shards.end() - kMaxLoadedShards);
         }
-
-
-
+        // Newer shards contain native enrichments for IR-only records from older
+        // generations. Merge them first so the record cap cannot hide the native
+        // payload behind an older duplicate.
         std::reverse(shards.begin(), shards.end());
 
         const auto load_started = std::chrono::steady_clock::now();
@@ -5777,6 +5894,7 @@ private:
     std::unordered_map<std::uint64_t, std::uint64_t>
         flag_live_in_by_rip_{};
     std::mutex native_hot_profile_mutex_{};
+    bool native_hot_profile_disabled_ = false;
     std::vector<std::uint64_t> native_hot_rips_{};
     std::vector<std::uint64_t> pending_native_hot_rips_{};
     std::mutex writer_mutex_{};
@@ -5789,6 +5907,19 @@ private:
     std::uint64_t next_loaded_order_ = 1;
     std::atomic<std::uint64_t> accepted_new_records_{0};
 };
+
+#if defined(LSX4_APPLE_CORE_TEST_FIXTURES)
+extern "C" void executor_test_apple_native_failure_logging(void (*fail_next)()) {
+    LsxDecodedRegion block;
+    block.start_rip = 0x12345678;
+    fail_next();
+    for (unsigned i = 0; i < 40000; ++i)
+        ReportAppleNativeEmissionFailure(block, "fixture resource limit");
+}
+extern "C" bool executor_test_warm_profile_allocation_failure(const char* root, void (*fail_next)()) {
+    return PersistentIrBlockCache::ProbeWarmProfileAllocationFailure(root, fail_next);
+}
+#endif
 
 enum class LocalJitTier : std::uint8_t {
     Tier0 = 0,
@@ -6105,25 +6236,25 @@ struct alignas(16) OutboundEdgeState {
     bool carries_static_gpr_cache = false;
     std::atomic<std::uint8_t> target_accepts_static_gpr_cache{0};
     std::uint32_t source_gpr_layout_signature = 0;
-
-
-
-
+    // Keep this in the old tail padding: persisted native blocks embed the
+    // offsets of owner/source_rip/enters_resident_frame. Source validation
+    // identifies an edge emitted by a trace so its already-selected hot exit
+    // isn't fed back into PGO on every bounded safepoint.
     std::atomic<const TraceValidationRecord*> source_trace_validation{nullptr};
-
-
-
-
+    // A shadow return entry is produced by a CALL block but consumed by a
+    // potentially different RET block. Its frame convention therefore cannot
+    // reuse `target`, which is selected for the CALL source. Publish both
+    // convention-neutral destination entries and let the RET source choose.
     std::atomic<Arm64BlockEntry> external_target{nullptr};
     std::atomic<Arm64BlockEntry> resident_target{nullptr};
     std::atomic<Arm64BlockEntry> static_gpr_target{nullptr};
     std::atomic<Arm64BlockEntry> full_gpr_target{nullptr};
-
-
-
-
-
-
+    // A single acquire-load patch cell for a source carrying the static GPR
+    // ABI.  It contains either the destination's compatible static entry or
+    // the shared static->resident adapter.  The adapter target is deliberately
+    // retained across withdrawal: a thread which acquired the old patch cell
+    // may still execute once, exactly like a thread holding any old direct
+    // target, while first-use/sparse validation retires the destination.
     std::atomic<Arm64BlockEntry> static_source_patch_target{nullptr};
     std::atomic<Arm64BlockEntry> static_source_resident_target{nullptr};
     const PublishedCodeWitness* source_witness = nullptr;
@@ -6250,6 +6381,12 @@ struct alignas(64) IndirectEdgeFanout {
     const PublishedCodeWitness* source_witness = nullptr;
     std::uint32_t source_revision = 0;
     LocalJitTier source_tier = LocalJitTier::Tier0;
+    // Native hot ways stay lock-free. Cold misses retain a per-site directory
+    // so PIC eviction does not allocate another process-lifetime edge for the
+    // same destination. Serialize cold publication to avoid duplicate edges
+    // when guest threads bind the same site concurrently.
+    std::mutex cold_bind_mutex;
+    std::unordered_map<std::uint64_t, OutboundEdgeState*> bound_targets;
 };
 
 static_assert(offsetof(IndirectEdgeFanout, way_count) == 0x10);
@@ -6278,10 +6415,10 @@ void PublishEdgeEntryVariants(
     OutboundEdgeState& edge,
     const PublishedDestination* const destination) noexcept {
     if (destination == nullptr) {
-
-
-
-
+        // Withdraw the executable patch cell before clearing the variants it
+        // can consume.  static_source_resident_target intentionally remains a
+        // lifetime-stable landing for a racing reader which already acquired
+        // the adapter from static_source_patch_target.
         edge.static_source_patch_target.store(nullptr,
                                                std::memory_order_release);
         edge.external_target.store(nullptr, std::memory_order_release);
@@ -6316,8 +6453,8 @@ void PublishEdgeEntryVariants(
         }
     }
 #endif
-
-
+    // Publish last: acquiring this pointer also acquires its direct entry or
+    // the adapter's resident landing above.
     edge.static_source_patch_target.store(patch_target,
                                           std::memory_order_release);
 }
@@ -6349,9 +6486,9 @@ struct TraceValidationRecord {
     const PublishedCodeWitness* baseline_witness = nullptr;
     std::vector<TraceValidationMember> members{};
     bool loop_head_osr = false;
-
-
-
+    // Successful trace entries are sampled at the outbound safepoint. Keep
+    // the estimate on the trace itself so a rare guard exit is judged by its
+    // rate, rather than eventually retiring every long-lived hot trace.
     mutable std::atomic<std::uint64_t> estimated_entries{};
     std::atomic<bool> active{false};
 
@@ -6705,10 +6842,10 @@ public:
                 *edge, SelectDestinationEntry(destination, *edge),
                 DestinationAcceptsStaticGprCache(destination, *edge));
         }
-
-
-
-
+        // Trace planning reads both the publication directory and sampled
+        // internal targets. Publish the new generation only after every patch
+        // cell has been updated, so a concurrent plan either observes the old
+        // generation or is forced to treat its snapshot as stale.
         AdvanceTieredTraceInputGeneration();
     }
 
@@ -6930,11 +7067,11 @@ GuestByteMatchResult InspectGuestBytesAgainstDecoded(
         if (guest_size != block.validation_bytes.size()) {
             return GuestByteMatchResult::InvalidMetadata;
         }
-        std::array<std::uint8_t, 2048> observed;
+        std::array<std::uint8_t, kJitMaxDecodedBlockBytes> observed;
         if (guest_size > observed.size()) {
             return GuestByteMatchResult::InvalidMetadata;
         }
-        if (!ReadGuestBytesChecked(
+        if (!ReadGuestBytesForHostInspection(
                 block.start_rip, observed.data(), guest_size)) {
             return GuestByteMatchResult::Unreadable;
         }
@@ -6943,14 +7080,14 @@ GuestByteMatchResult InspectGuestBytesAgainstDecoded(
                    ? GuestByteMatchResult::Match
                    : GuestByteMatchResult::Mismatch;
     }
-    std::array<std::uint8_t, 2048> expected;
+    std::array<std::uint8_t, kJitMaxDecodedBlockBytes> expected;
     std::size_t expected_size = 0;
     if (!FlattenDecodedBlockBytes(block, expected, expected_size) ||
         expected_size != block.end_rip - block.start_rip) {
         return GuestByteMatchResult::InvalidMetadata;
     }
-    std::array<std::uint8_t, 2048> observed;
-    if (!ReadGuestBytesChecked(
+    std::array<std::uint8_t, kJitMaxDecodedBlockBytes> observed;
+    if (!ReadGuestBytesForHostInspection(
             block.start_rip, observed.data(), expected_size)) {
         return GuestByteMatchResult::Unreadable;
     }
@@ -6975,7 +7112,7 @@ bool HashDecodedBlockBytes(const LsxDecodedRegion& block, std::uint64_t& hash_ou
             kJitGuestCodeHashSeed);
         return true;
     }
-    std::array<std::uint8_t, 2048> flattened;
+    std::array<std::uint8_t, kJitMaxDecodedBlockBytes> flattened;
     std::size_t flattened_size = 0;
     if (!FlattenDecodedBlockBytes(block, flattened, flattened_size)) {
         return false;
@@ -7066,7 +7203,7 @@ bool CompactNativeRuntimeRegion(
         return false;
     }
 
-    std::array<std::uint8_t, 2048> flattened;
+    std::array<std::uint8_t, kJitMaxDecodedBlockBytes> flattened;
     std::size_t flattened_size = 0;
     if (!FlattenDecodedBlockBytes(block, flattened, flattened_size) ||
         flattened_size != block.end_rip - block.start_rip) {
@@ -7109,7 +7246,7 @@ bool CompactNativeRuntimeRegion(
 
 bool ReleaseNativeRuntimeInstructions(LsxDecodedRegion& block) {
     if (block.validation_bytes.empty()) {
-        std::array<std::uint8_t, 2048> flattened;
+        std::array<std::uint8_t, kJitMaxDecodedBlockBytes> flattened;
         std::size_t flattened_size = 0;
         if (!FlattenDecodedBlockBytes(block, flattened, flattened_size) ||
             flattened_size != block.end_rip - block.start_rip) {
@@ -7244,9 +7381,30 @@ NativeCodeDraft NewNativeCodeBuffer(const std::size_t capacity = 4096u) {
 using NativeCodeDraft = std::unique_ptr<Xbyak_aarch64::CodeGenerator>;
 
 NativeCodeDraft NewNativeCodeBuffer(const std::size_t capacity = 4096u) {
+#if defined(__APPLE__)
+    // Xbyak's default Apple allocator requests MAP_JIT, even for RW drafts.
+    // iOS compilation must use ordinary writable memory; only CommitCode
+    // publishes through the platform's executable arena.
+    struct DraftAllocator final : Xbyak_aarch64::Allocator {
+        bool useProtect() const override { return false; }
+    };
+    static DraftAllocator allocator;
+    return std::make_unique<Xbyak_aarch64::CodeGenerator>(
+        capacity, Xbyak_aarch64::DontSetProtectRWE, &allocator);
+#else
     return std::make_unique<Xbyak_aarch64::CodeGenerator>(capacity);
+#endif
 }
 #endif
+
+void FinalizeNativeCodeDraft(Xbyak_aarch64::CodeGenerator& code) {
+#if defined(__APPLE__)
+    // Xbyak holds a non-executable draft. Only the platform arena publishes RX code.
+    code.ready(Xbyak_aarch64::CodeArray::PROTECT_RW);
+#else
+    code.ready();
+#endif
+}
 
 void EmitJitRelocatablePointer(Xbyak_aarch64::CodeGenerator& code,
                                     const XReg& destination,
@@ -7984,10 +8142,10 @@ const JitOwnModuleMetadata& JitOwnModuleMetadataForNativeCache() noexcept {
                     }
                 }
 
-
-
-
-
+                // Android linkers normally provide NT_GNU_BUILD_ID. If a
+                // stripped/custom linker omits it, hash the base-independent
+                // ELF layout plus immutable file-backed load bytes. This is
+                // deliberately more expensive and only runs once.
                 if (result.build_identity == 0) {
                     Common::ContentFingerprint64 fallback{
                         Common::FingerprintDomain::NativeSegment ^
@@ -8087,18 +8245,18 @@ std::uint64_t JitNativeCacheAbiId() noexcept {
         return 0;
     }
 #endif
-
-
-
-
-
-
-
+    // Native blocks are coupled to the exact emitter and helper implementation
+    // in the loaded runtime even when every external relocation is symbolic.
+    // Include the runtime ELF build identity so a newly installed .so can never
+    // restore code emitted by an older binary. A stable build retains its cache.
+    // Bump whenever native register-allocation or fault-publication semantics
+    // change.  The previous identity could restore experimental Tier-1 SIMD
+    // bodies generated with a now-reverted allocation policy.
     constexpr std::uint64_t kStrictMemoryAbi = 0xba50b33ef8e67392ull;
-
-
-
-
+    // Tags 1 and 3 were rejected fully-relaxed and RCpc experiments; tag 5
+    // used an NZCV-clobbering alignment test, and tag 7 was the narrower
+    // private-stack experiment. Tag 11 keeps the Box64-style strong-memory
+    // sequences introduced by tag 9 and adds the non-faultable fast execution
     constexpr std::uint64_t kStrongMemorySequenceAbiTag =
         0x000000000000007cull;
     constexpr std::uint64_t kRelaxedFpFusionAbiTag =
@@ -8142,12 +8300,13 @@ std::uint64_t JitNativeCacheAbiId() noexcept {
     constexpr std::uint64_t kGlobalGprPinningAbiTag =
         0x474750524142491bull;
 #endif
+    // Invalidate native records emitted before unlinked GPR cache profitability.
     constexpr std::uint64_t kNativeAbiCompositionVersion =
-        0x4c5358344e41424aull;
+        0x4c5358344e41424cull;
     const std::uint64_t host_isa_mask = JitEffectiveHostIsaMask();
     const std::uint64_t sve_vector_bytes =
         JitHostHasSve2() ? GetHostIsaProfile().sve_vector_bytes : 0;
-    const std::array<std::uint64_t, 17> abi_components{
+    const std::array<std::uint64_t, 20> abi_components{
         kNativeAbiCompositionVersion ^
             (kFullAdaptiveGprChainIsObserverComplete
                  ? kFullAdaptiveGprChainAbiTag
@@ -8177,6 +8336,9 @@ std::uint64_t JitNativeCacheAbiId() noexcept {
             ? kFixedXmmShadowProofAbiTag
             : 0ull,
         runtime_elf_build_identity,
+        JitMemoryEdgesDiagnosticEnabled() ? 0x4d454d4544474501ull : 0ull,
+        JitLocalXmmDiagnosticEnabled() ? 0x4c4f43414c584d01ull : 0ull,
+        JitBasicEdgesDiagnosticEnabled() ? 0x4241534943454401ull : 0ull,
     };
     return XXH3_64bits_withSeed(
         abi_components.data(), sizeof(abi_components),
@@ -8416,21 +8578,70 @@ bool SignalContextPcIsGeneratedCode(const void* const raw_context) noexcept {
     }
     return false;
 }
+#elif defined(LSX4_APPLE_RUNTIME) && defined(__aarch64__)
+bool SignalContextPcIsGeneratedCode(const void* raw_context) noexcept {
+    const auto* context=static_cast<const ucontext_t*>(raw_context);
+    return context && context->uc_mcontext &&
+        Lsx4::Translation::AppleSignalCodeRange::Contains(Lsx4::Translation::SignalContextPc(context));
+}
+
+#endif
+
+// Reservation hints only: these containers still grow normally. Keep mobile
+// host metadata proportional to startup demand without changing block admission,
+// published-pointer lifetime, executable capacity, or the guest CPU profile.
+struct JitStartupCapacityPolicy {
+    std::size_t translated_blocks;
+    std::size_t native_code_ranges;
+};
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+constexpr JitStartupCapacityPolicy kJitStartupCapacity{64u * 1024u, 128u * 1024u};
+#else
+constexpr JitStartupCapacityPolicy kJitStartupCapacity{1u << 19, 1u << 20};
+#endif
+
+#if defined(LSX4_APPLE_CORE_TEST_FIXTURES)
+// Host fixtures observe/fail only the real descriptor-index allocator. The
+// production map continues to use std::allocator with no diagnostic branch.
+struct DescriptorRegistryAllocationProbe {
+    std::size_t calls{}, bytes{};
+    bool fail{};
+};
+thread_local DescriptorRegistryAllocationProbe* g_descriptor_registry_allocation_probe{};
+struct ScopedDescriptorRegistryAllocationProbe {
+    DescriptorRegistryAllocationProbe* previous;
+    explicit ScopedDescriptorRegistryAllocationProbe(DescriptorRegistryAllocationProbe& probe)
+        : previous(std::exchange(g_descriptor_registry_allocation_probe,&probe)) {}
+    ~ScopedDescriptorRegistryAllocationProbe() { g_descriptor_registry_allocation_probe=previous; }
+};
+template<class T> struct DescriptorRegistryFixtureAllocator {
+    using value_type=T;
+    DescriptorRegistryFixtureAllocator()=default;
+    template<class U> DescriptorRegistryFixtureAllocator(const DescriptorRegistryFixtureAllocator<U>&) {}
+    T* allocate(std::size_t count) {
+        if (auto* probe=g_descriptor_registry_allocation_probe) {
+            ++probe->calls;probe->bytes+=count*sizeof(T);
+            if(probe->fail) throw std::bad_alloc();
+        }
+        return std::allocator<T>{}.allocate(count);
+    }
+    void deallocate(T* pointer,std::size_t count) { std::allocator<T>{}.deallocate(pointer,count); }
+    template<class U> bool operator==(const DescriptorRegistryFixtureAllocator<U>&) const { return true; }
+};
 #endif
 
 class NativeSegmentDepot {
 public:
+    bool ExerciseFaultRecoveryCapacity(std::uint8_t* storage, std::size_t bytes);
+    bool ExerciseSemanticDescriptorStorage(std::uint8_t* storage, std::size_t bytes);
+    bool ExerciseDescriptorRelocationPolicy(std::uint8_t* storage, std::size_t bytes);
     struct HostCodeRange {
         std::uint64_t base{};
         std::uint64_t size{};
     };
 
     NativeSegmentDepot() {
-#ifdef __ANDROID__
-        code_ranges_.reserve(128u * 1024u);
-#else
-        code_ranges_.reserve(1u << 20);
-#endif
+        code_ranges_.reserve(kJitStartupCapacity.native_code_ranges);
     }
     ~NativeSegmentDepot();
 
@@ -8466,7 +8677,8 @@ public:
                                            const std::function<bool(
                                                std::uint64_t, std::uint64_t&)>*
                                                successor_flag_liveness_lookup =
-                                                   nullptr);
+                                                   nullptr,
+                                           bool capture_relocations = true);
     Arm64BlockEntry EmitCheckedNativeBlock(const LsxDecodedRegion& block, Arm64BlockEntry native);
     Arm64BlockEntry EmitInterpreterBridge(const LsxDecodedRegion& block);
     bool CapturePersistentNativeBlock(Arm64BlockEntry entry, Arm64BlockEntry direct,
@@ -8538,6 +8750,8 @@ private:
     std::vector<std::unique_ptr<ExecutableSlab>> executable_slabs_;
     std::atomic<ExecutableSlab*> active_executable_slab_{nullptr};
     std::mutex executable_slabs_mutex_;
+#elif defined(__APPLE__)
+    Lsx4::Translation::ExecutableArena apple_code_arena_{4u * 1024u * 1024u};
 #else
     std::vector<std::unique_ptr<Xbyak_aarch64::CodeGenerator>> owned_blocks_;
 #endif
@@ -8557,7 +8771,15 @@ private:
         const LsxDecodedRegion* owner = nullptr;
         std::uint32_t instruction_index = 0;
     };
-    std::unordered_map<std::uint64_t, PersistentDescriptorRelocationTarget>
+#if defined(LSX4_APPLE_CORE_TEST_FIXTURES)
+    using DescriptorRegistryAllocator = DescriptorRegistryFixtureAllocator<
+        std::pair<const std::uint64_t, PersistentDescriptorRelocationTarget>>;
+#else
+    using DescriptorRegistryAllocator = std::allocator<
+        std::pair<const std::uint64_t, PersistentDescriptorRelocationTarget>>;
+#endif
+    std::unordered_map<std::uint64_t, PersistentDescriptorRelocationTarget,
+        std::hash<std::uint64_t>, std::equal_to<std::uint64_t>, DescriptorRegistryAllocator>
         persistent_descriptor_relocations_;
     mutable std::mutex persistent_descriptor_relocations_mutex_;
 };
@@ -8572,10 +8794,10 @@ struct TieredEdgeProfile {
     std::uint64_t retry_after_samples = 0;
     bool t2_emission_permanently_rejected = false;
     std::uint16_t compiled_member_count = 0;
-
-
-
-
+    // A not-wider result is deterministic only while both the CFG/publication
+    // generation and the active trace width are unchanged. Remember that
+    // exact input instead of rebuilding and rejecting the same plan on every
+    // sparse profile window.
     std::uint64_t no_wider_input_generation = 0;
     std::uint16_t no_wider_plan_member_count = 0;
     std::uint16_t no_wider_active_member_count = 0;
@@ -8620,10 +8842,10 @@ constexpr std::string_view kTieredEdgeProfileFile = "tiered-edges-v2.bin";
 constexpr std::size_t kMaximumPersistedTieredEdges = 32u * 1024u;
 constexpr std::size_t kMaximumPersistedTargetsPerSource = 4u;
 constexpr std::uint64_t kTieredEdgeSampleCap = 1u << 20;
-
-
-
-
+// Runtime edge traffic can exceed thousands of samples per second. Flushing
+// the complete title profile every 4096 samples serialized the game threads
+// behind filesystem I/O roughly once per second. Shutdown/reconfiguration
+// already force a final flush, so keep periodic checkpoints deliberately rare.
 constexpr std::uint64_t kTieredProfileFlushSamples = 1u << 20;
 constexpr std::uint64_t kTieredProfileLiveValidationSamples = 8;
 constexpr std::uint64_t kTieredDominantNumerator = 9;
@@ -8683,13 +8905,13 @@ std::optional<std::uint64_t> SelectTieredTargetAtRatio(
     if (profile.live_samples < kTieredProfileLiveValidationSamples ||
         live == profile.live_targets.end() ||
         live->second < kTieredProfileLiveValidationSamples) {
-
-
-
-
-
-
-
+        // Identity-bound PGO can safely seed a guarded trace before a fresh
+        // sparse sample arrives. The caller already selected both the sample
+        // floor and the dominance ratio for this use: publication seeds use
+        // 32 samples while guarded internal edges use 16. A second fixed 256
+        // sample floor here silently overrode both policies and excluded most
+        // short conditional blocks from T2 even though their cold successor
+        // remains an exact deopt side exit.
         return dominant->first;
     }
     if (live->second * dominant_denominator <
@@ -8941,11 +9163,7 @@ class RetiringTranslationRuntime final {
 public:
     RetiringTranslationRuntime() {
         constexpr std::size_t kExpectedStartupBlocks =
-#ifdef __ANDROID__
-            64u * 1024u;
-#else
-            1u << 19;
-#endif
+            kJitStartupCapacity.translated_blocks;
         edge_directory_.ReserveDestinations(kExpectedStartupBlocks);
         indirect_edge_fanouts_.reserve(kExpectedStartupBlocks / 8u);
         indirect_edge_fanout_storage_.reserve(kExpectedStartupBlocks / 8u);
@@ -9022,8 +9240,10 @@ public:
         }
 #endif
 #if defined(LSX4_PS5_DESKTOP_PATH)
+#if defined(__ANDROID__) && defined(__aarch64__)
         g_jit_fault_resume_frame = nullptr;
         g_jit_deferred_guest_fault = {};
+#endif
         g_helper_fault_message.clear();
 #endif
         LsxMachineImage state{};
@@ -9054,7 +9274,17 @@ public:
                 this, execution_cache_epoch_.load(std::memory_order_acquire));
         }
         const bool rip_probe_enabled = !JitDiagnosticRipProbes().empty();
-#if defined(__ANDROID__) && defined(__aarch64__)
+#if defined(LSX4_APPLE_RUNTIME)
+        // The containing Mach-O image cannot move during this invocation.
+        // Cache its immutable bounds once; the dispatcher tests a single RIP,
+        // so the point check has the same meaning as IsProcessImageMemory(rip, 1).
+        // Do not repeat image initialization guards and an out-of-line call for
+        // every guest block merely to reject the usual guest-code address.
+        std::uint64_t host_image_first{}, host_image_last{};
+        const bool host_image_mapped = Lsx4::Translation::QueryProcessImageBounds(
+            host_image_first, host_image_last);
+#endif
+#if (defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)) && defined(__aarch64__)
         auto** const synchronous_fault_resume_frame_slot =
             &g_jit_fault_resume_frame;
         auto* const deferred_guest_fault_slot =
@@ -9118,6 +9348,17 @@ public:
             return false;
         };
         for (;; ++executed_blocks) {
+#if defined(LSX4_APPLE_RUNTIME)
+            // No compiler/cache mutex is held here and native block epilogues
+            // have published GPR/SIMD state. HLE waits also poll through the
+            // shared kernel protocol. Amortize an empty dispatcher poll.
+            if ((executed_blocks & 63) == 0 &&
+                executor_live_mono_run_pending_signal_safe_point != nullptr) {
+                state.rip_or_exit = rip;
+                executor_live_mono_run_pending_signal_safe_point();
+                rip = state.rip_or_exit;
+            }
+#endif
             if (process_exit_rip != 0 && rip == process_exit_rip) {
                 result = ReadGuestGpr64(state, LsxGpr::Rdi);
                 RecordJitThreadSnapshot({"process_exit", executed_blocks,
@@ -9140,6 +9381,17 @@ public:
                 cleanup();
                 return result;
             }
+#if defined(LSX4_APPLE_RUNTIME)
+            // A direct Mach-O HLE import contains ARM64 host instructions,
+            // so resolve it before asking the x86 decoder for a guest region.
+            if (host_image_mapped && rip >= host_image_first && rip < host_image_last &&
+                TryExecuteJitDirectHleTail({state, rip})) {
+                if (advance_after_direct_hle_tail()) {
+                    return result;
+                }
+                continue;
+            }
+#endif
             const JitExecutionLookup execution =
                 ResolveExecutableRegionCached(rip, *execution_cache);
             const TranslationRecord& block = execution.block;
@@ -9208,6 +9460,23 @@ public:
                       << Lsx4::Translation::EscapeJsonText(
                              TraceCStringOrEmpty({rdi, 255}))
                       << "\"}";
+                // Only on a terminal dispatch failure: preserve a bounded guest
+                // frame chain before cleanup releases its stack. No live-game
+                // sampling or additional work is added to successful dispatch.
+                error << " guest_frames=[";
+                std::uint64_t frame = rbp;
+                for (unsigned depth = 0; depth < 8; ++depth) {
+                    if (frame < rsp || frame - rsp > (1ULL << 20) || (frame & 7) != 0) {
+                        break;
+                    }
+                    const std::uint64_t caller = TraceQwordOrZero(frame + 8);
+                    const std::uint64_t parent = TraceQwordOrZero(frame);
+                    if (depth != 0) error << ",";
+                    error << "{frame:0x" << std::hex << frame << ",caller:0x" << caller << "}";
+                    if (parent <= frame) break;
+                    frame = parent;
+                }
+                error << "]";
                 if (decoded_block != nullptr) {
                     error << " " << DescribeBlockForError(decoded_block);
                 }
@@ -9257,7 +9526,7 @@ public:
                     synchronous_fault_resumed =
                         ExecuteHostBlockWithSignalContextFaultReturn(
                             block.entry, &state, result, &deferred_fault
-#if defined(__ANDROID__) && defined(__aarch64__)
+#if (defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)) && defined(__aarch64__)
                             ,
                             deferred_guest_fault_slot,
                             signal_context_fault_return_armed_slot,
@@ -9269,7 +9538,7 @@ public:
                     synchronous_fault_resumed =
                         ExecuteHostBlockWithSynchronousFaultResume(
                             block.entry, &state, result, &deferred_fault
-#if defined(__ANDROID__) && defined(__aarch64__)
+#if (defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)) && defined(__aarch64__)
                             ,
                             synchronous_fault_resume_frame_slot,
                             deferred_guest_fault_slot
@@ -9336,7 +9605,7 @@ public:
                             "delivery is disabled");
                     }
                     if (!ignored_bad_access) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                     const LsxMachineImage fault_state = state;
                     const int dispatch_rc =
                         executor_lsx4_android_dispatch_deferred_guest_signal(
@@ -9731,9 +10000,9 @@ public:
                 StartTieredWorker();
                 tiered_worker_cv_.notify_one();
             } catch (...) {
-
-
-
+                // A transient thread-creation failure must not turn cache
+                // restoration into a guest-start failure. A later edge sample
+                // retries StartTieredWorker through the normal queue path.
             }
         }
 #endif
@@ -9796,11 +10065,11 @@ public:
             JitLog("[EXECUTOR_JIT_PERSISTENT_NATIVE_PREWARM] enabled=0 "
                    "reason=synchronous_restore_failed error=unknown");
         }
-
-
-
-
-
+        // The restored native/IR working set is hundreds of megabytes for large
+        // titles. A synchronous M_PURGE_ALL here can take longer than the game
+        // startup itself while every other guest thread waits on the prewarm gate.
+        // Retain allocator pages for the running title and release them normally
+        // when the runtime is torn down.
         FinishPersistentNativePrewarm(true);
 #endif
     }
@@ -9868,11 +10137,11 @@ public:
             }
             LsxDecodedRegion& decoded = *stable.block;
             WarmPlan& plan = plans[index];
-
-
-
-
-
+            // TakeNativeWarmSet deliberately extracts under its records lock
+            // without guest-memory reads. Validate the exact current image and
+            // its serialized hash here, before worker threads allocate or patch
+            // any native segment. Records that are not mapped yet remain in the
+            // IR cache and can be revalidated by the ordinary post-load path.
             std::uint64_t decoded_hash = 0;
             if (!GuestBytesMatchDecoded(decoded) ||
                 !HashDecodedBlockBytes(decoded, decoded_hash) ||
@@ -10030,19 +10299,19 @@ public:
             const LsxDecodedOp& terminator = decoded.instructions.back();
             const auto mnemonic = static_cast<X86Mnemonic>(terminator.mnemonic);
 
-
-
-
-
+            // RIP-relative indirect control includes import PLT stubs such as
+            // `ff 25 disp32`. Their persisted record is intentionally
+            // re-decoded after module/GOT publication by the ordinary miss
+            // path below; prewarming it would bypass that structural guard.
             if (IsRipRelativeIndirectControlBlock(decoded)) {
                 continue;
             }
-
-
-
-
-
-
+            // Leaf-HLE fusion embeds a call-boundary decision made after the
+            // import PLT/GOT is live. Persistent prewarm runs before guest
+            // modules are published, so a late TryResolveJitLeafHlePlt query
+            // cannot safely validate that decision. The serialized flag is
+            // the state-independent proof: leave these few blocks to the
+            // ordinary post-load compile path.
             if ((stable.native_flags & kJitNativeFlagLeafHleFused) != 0) {
                 continue;
             }
@@ -10356,10 +10625,7 @@ public:
                         migrated_records.push_back(std::move(migrated));
                     }
                     if (plan.indirect_edge_fanout) {
-                        RetireIndirectEdgeFanout(guest_rip);
-                        indirect_edge_fanouts_[guest_rip] = plan.indirect_edge_fanout.get();
-                        indirect_edge_fanout_storage_.push_back(
-                            std::move(plan.indirect_edge_fanout));
+                        PublishIndirectEdgeFanout(guest_rip, plan.indirect_edge_fanout);
                     }
                     const LsxDecodedRegion* const decoded_ptr = stable.block.get();
                     decoded_blocks_[guest_rip] = std::move(stable.block);
@@ -10431,13 +10697,13 @@ public:
         g_jit_persistent_native_hits.fetch_add(restored, std::memory_order_relaxed);
         g_jit_persistent_native_segments_restored.fetch_add(
             restored_segments, std::memory_order_relaxed);
-
-
-
-
-
-
-
+        // The persisted edge profile used to be loaded but not acted on until
+        // another sparse 4096-edge safepoint happened in the new process.
+        // That misses the most valuable mobile workload: large SIMD loop
+        // bodies with a backward exit.  They can execute tens of thousands of
+        // iterations in T0 while their individual edge never gets 32 sampled
+        // callbacks.  Queue the strongest title-PGO and structural loop
+        // candidates immediately after their safe T0 publications exist.
         const bool equal_footprint_admission =
             JitTier1EqualFootprintAdmissionEnabled();
         struct WarmTier1Candidate {
@@ -10773,7 +11039,9 @@ public:
 
     JitExecutionLookup ResolveExecutableRegionCached(
         const std::uint64_t guest_rip, JitThreadExecutionCache& cache) {
-        if (CpuTuning::Get().execution_mode ==
+        // The launcher publishes this immutable profile before guest workers.
+        // Cached dispatch must not serialize every thread on ProfileMutex.
+        if (CpuTuning::Frozen().execution_mode ==
             CpuTuning::ExecutionMode::Interpreter) {
             return ResolveExecutableRegion(guest_rip);
         }
@@ -10884,7 +11152,7 @@ public:
         CachedTranslationRecord* cached_ptr = block_results_.Find(guest_rip);
         if (cached_ptr != nullptr) {
             CachedTranslationRecord& cached = *cached_ptr;
-            if (CpuTuning::Get().execution_mode !=
+            if (CpuTuning::Frozen().execution_mode !=
                     CpuTuning::ExecutionMode::Interpreter &&
                 cached.decoded != nullptr &&
                 (CpuTuning::Frozen().icache_accuracy == 0 ||
@@ -11146,6 +11414,12 @@ public:
             !JitLiveCheckedNativeEnabled() &&
             !JitDiagnosticStoreWatchRange().Enabled() &&
             !JitDiagnosticStoreWatchValue32().Enabled();
+        // Snapshot capture admission for this emission. The same immutable
+        // intent gates the later serializer; runtime-only code still owns its
+        // descriptors, but does not retain unused relocation-index nodes.
+        const bool capture_relocations = persistent_native_mode &&
+            persistent_ir_cache_.AcceptsNewRecords() &&
+            !IsRipRelativeIndirectControlBlock(*decoded);
         bool restored_persistent_native = false;
         if (decoded->SupportsInitialNativeTier() && !force_helper) {
             if (!decoded->instructions.empty()) {
@@ -11324,7 +11598,7 @@ public:
                         &full_gpr_entry, &gpr_layout_signature,
                         &successor_region_lookup,
                         &successor_liveness_lookup,
-                        &successor_flag_liveness_lookup);
+                        &successor_flag_liveness_lookup, capture_relocations);
                 } catch (const std::exception& failure) {
                     compiled_entry = nullptr;
                     direct_target = nullptr;
@@ -11334,9 +11608,13 @@ public:
                     gpr_layout_signature = 0;
                     indirect_pic_used = false;
                     compiled_chain_abi = false;
+#if defined(LSX4_APPLE_RUNTIME)
+                    ReportAppleNativeEmissionFailure(*decoded, failure.what());
+#else
                     JitLog("[LSX4_NATIVE_EMIT_FALLBACK] pc=0x%llx reason=%s block=%s",
                            static_cast<unsigned long long>(decoded->start_rip),
                            failure.what(), DescribeBlockForError(decoded.get()).c_str());
+#endif
                 } catch (...) {
                     compiled_entry = nullptr;
                     direct_target = nullptr;
@@ -11346,9 +11624,13 @@ public:
                     gpr_layout_signature = 0;
                     indirect_pic_used = false;
                     compiled_chain_abi = false;
+#if defined(LSX4_APPLE_RUNTIME)
+                    ReportAppleNativeEmissionFailure(*decoded, "unknown");
+#else
                     JitLog("[LSX4_NATIVE_EMIT_FALLBACK] pc=0x%llx reason=unknown block=%s",
                            static_cast<unsigned long long>(decoded->start_rip),
                            DescribeBlockForError(decoded.get()).c_str());
+#endif
                 }
             }
             ConfigureOutboundEdgeEntryConvention(
@@ -11456,7 +11738,23 @@ public:
                         }
                     }
                 }
+#if defined(__APPLE__)
+                // RunGuest publishes this thread's decoded block before invoking
+                // the entry and restores it across nested guest callbacks. Keep
+                // every Apple semantic fallback on this direct C++ bridge: a
+                // failed native emission must not allocate another executable
+                // trampoline after the bounded code pool is under pressure.
+                // Native blocks still use the executable arena; only blocks that
+                // already need interpretation take this path.
+                compiled_entry = +[](LsxMachineImage* state) -> std::uint64_t {
+                    if (g_active_block == nullptr) {
+                        throw std::runtime_error("Interpreter entry has no active decoded block");
+                    }
+                    return InterpretDecodedRegion(state, g_active_block);
+                };
+#else
                 compiled_entry = native_depot_.EmitInterpreterBridge(*decoded);
+#endif
             }
         }
         if ((decoded_count & 0x3fffull) == 0) {
@@ -11505,11 +11803,30 @@ public:
             TranslationEnableFeature(result.flags,
                                      TranslationFeature::ReturnTerminator);
         }
+        // Record all emitted ranges before policy withdraws link destinations.
+        // With linking disabled the resident body still executes through the
+        // external prologue; profiling only that prologue loses the actual CPU work.
+        if (JitHelperPerfMapEnabled()) {
+            const std::array<Arm64BlockEntry, 3> entries{
+                compiled_entry, direct_target, resident_entry};
+            std::uint64_t previous_base{};
+            for (const auto entry : entries) {
+                const auto range = native_depot_.FindCodeRange(
+                    reinterpret_cast<std::uint64_t>(entry));
+                if (!range.has_value() || range->base == previous_base) {
+                    continue;
+                }
+                RegisterJitHelperPerfSymbol(
+                    reinterpret_cast<const void*>(range->base),
+                    static_cast<std::size_t>(range->size), *decoded);
+                previous_base = range->base;
+            }
+        }
         if (TranslationHasFeature(result.flags, TranslationFeature::DispatcherBoundary)) {
             direct_target = nullptr;
             WithdrawPublishedDestination(guest_rip);
         }
-        if (cpu_profile.block_linking == 0) {
+        if (cpu_profile.block_linking == 0 && !JitBasicEdgesDiagnosticEnabled()) {
             direct_target = nullptr;
             resident_entry = nullptr;
             static_gpr_entry = nullptr;
@@ -11537,7 +11854,7 @@ public:
         std::uint32_t native_static_gpr_segment = kJitNativeNoSegment;
         std::uint32_t native_static_gpr_offset = 0;
         const bool should_capture_persistent_native =
-            compiled_native && persistent_native_mode && !restored_persistent_native &&
+            compiled_native && capture_relocations && !restored_persistent_native &&
             !IsRipRelativeIndirectControlBlock(*decoded) &&
             compiled_entry != nullptr && persistent_ir_cache_.AcceptsNewRecords();
         const bool captured_persistent_native =
@@ -11581,22 +11898,6 @@ public:
             g_jit_blocks_native.fetch_add(1, std::memory_order_relaxed);
         } else {
             g_jit_blocks_helper.fetch_add(1, std::memory_order_relaxed);
-        }
-        if (JitHelperPerfMapEnabled()) {
-            const std::array<Arm64BlockEntry, 3> entries{
-                compiled_entry, direct_target, resident_entry};
-            std::uint64_t previous_base{};
-            for (const auto entry : entries) {
-                const auto range = native_depot_.FindCodeRange(
-                    reinterpret_cast<std::uint64_t>(entry));
-                if (!range.has_value() || range->base == previous_base) {
-                    continue;
-                }
-                RegisterJitHelperPerfSymbol(
-                    reinterpret_cast<const void*>(range->base),
-                    static_cast<std::size_t>(range->size), *decoded);
-                previous_base = range->base;
-            }
         }
         if (compiled_entry != nullptr) {
             TranslationEnableFeature(result.flags, TranslationFeature::Executable);
@@ -11647,10 +11948,7 @@ public:
                     : std::nullopt;
         LsxDecodedRegion* decoded_ptr = decoded.get();
         if (indirect_pic_used && pending_indirect_edge_fanout) {
-            RetireIndirectEdgeFanout(guest_rip);
-            indirect_edge_fanouts_[guest_rip] = pending_indirect_edge_fanout.get();
-            indirect_edge_fanout_storage_.push_back(
-                std::move(pending_indirect_edge_fanout));
+            PublishIndirectEdgeFanout(guest_rip, pending_indirect_edge_fanout);
         }
         decoded_blocks_[guest_rip] = std::move(decoded);
         PublishedCodeWitness* const published_witness =
@@ -11807,9 +12105,9 @@ public:
                 (void)ResolveExecutableRegionLocked(
                     *split_publication_fallthrough, lock, false);
             } catch (...) {
-
-
-
+                // This is a cold scheduling optimization, not a semantic
+                // dependency.  Preserve the ordinary dispatcher fallback if
+                // the continuation cannot be emitted eagerly.
             }
             if (!lock.owns_lock()) {
                 lock.lock();
@@ -11989,6 +12287,30 @@ public:
             }
         }
         return witness;
+    }
+
+    void PublishIndirectEdgeFanout(
+        const std::uint64_t guest_rip,
+        std::unique_ptr<IndirectEdgeFanout>& pending) {
+        // Called under block_cache_mutex_. Native code can already reference
+        // pending, so acquire lifetime ownership before publishing any raw
+        // pointer. If storage growth fails, the caller retains pending and
+        // the previous directory entry has not been retired or replaced.
+        IndirectEdgeFanout* const replacement = pending.get();
+        indirect_edge_fanout_storage_.push_back(std::move(pending));
+        const auto previous = indirect_edge_fanouts_.find(guest_rip);
+        if (previous == indirect_edge_fanouts_.end()) {
+            // Index allocation failure leaves the new fanout owned by the
+            // lifetime storage, including pointers captured in emitted code.
+            indirect_edge_fanouts_.emplace(guest_rip, replacement);
+            return;
+        }
+        // Retirement is noexcept and keeps the old object owned for racing
+        // native readers. Replacing an existing pointer requires no allocation.
+        if (previous->second != nullptr) {
+            previous->second->Retire();
+        }
+        previous.value() = replacement;
     }
 
     void RetireIndirectEdgeFanout(const std::uint64_t guest_rip) {
@@ -12225,10 +12547,10 @@ private:
     std::condition_variable_any tiered_worker_cv_;
     std::unordered_map<std::uint64_t, TieredEdgeProfile> tiered_edge_profiles_;
     std::deque<std::uint64_t> tier1_compile_queue_;
-
-
-
-
+    // Persisted profiles are stored by RIP and native-cache publication order
+    // is unrelated to execution frequency. FIFO therefore compiled thousands
+    // of cold seeds before the few regions that dominate frame time. Keep the
+    // same per-seed queued bit, but consume requests by sampled edge weight.
     std::priority_queue<
         std::pair<std::uint64_t, std::uint64_t>>
         tiered_compile_queue_;
@@ -12257,11 +12579,11 @@ void RetiringTranslationRuntime::StartTieredWorker() {
         return;
     }
 #ifdef __ANDROID__
-
-
-
-
-
+    // Native-cache publication owns the same block directory needed by trace
+    // planning. Starting Tier1/T2 while hundreds of thousands of restored
+    // blocks are still being published stretches the critical startup path
+    // without making a single guest frame faster. Queue requests normally and
+    // let FinishPersistentNativePrewarm start the compiler afterwards.
     if (persistent_native_prewarm_active_.load(std::memory_order_acquire)) {
         return;
     }
@@ -12296,12 +12618,12 @@ void RetiringTranslationRuntime::StopTieredWorkerLocked() noexcept {
 
 void RetiringTranslationRuntime::ApplyTieredConfiguration(
     const bool enabled, const bool trace_compilation_enabled) noexcept {
-
-
-
-
-
-
+    // A managed OFF transition is a real execution-mode transition, not just
+    // a request to stop producing more Tier-2 code. Stop the compiler first,
+    // invalidate every published trace and reconnect its validated Tier-1
+    // destination before returning to the caller. The trace depot retains
+    // ownership of generated code, so an invocation already inside a trace
+    // can safely finish while all subsequent entries use baseline code.
     tiered_profile_accepting_samples_.store(false, std::memory_order_release);
     tiered_profile_generation_.fetch_add(1, std::memory_order_acq_rel);
     StopTieredWorker();
@@ -12376,9 +12698,9 @@ void RetiringTranslationRuntime::ApplyTieredConfiguration(
         g_tier1_no_win_streak.store(0, std::memory_order_relaxed);
     }
 
-
-
-
+    // Managed A/B telemetry is interval-local. Reset only Tier-2 counters:
+    // decoded/T0/T1 and persistent-cache counters describe the common
+    // baseline and intentionally remain continuous.
     g_tiered_counts.profiled_edges.store(0, std::memory_order_relaxed);
     g_tiered_counts.persistent_edges_loaded.store(0,
                                                    std::memory_order_relaxed);
@@ -12503,8 +12825,8 @@ void RetiringTranslationRuntime::LoadTieredEdgeProfile() noexcept {
                 record.samples == 0 || record.reserved != 0) {
                 continue;
             }
-
-
+            // Age every persisted observation by one generation. It remains a
+            // useful prior, but cannot indefinitely dominate fresh title data.
             const std::uint64_t samples = std::min<std::uint64_t>(
                 kTieredEdgeSampleCap, (static_cast<std::uint64_t>(record.samples) + 1u) / 2u);
             auto& profile = tiered_edge_profiles_[record.source_rip];
@@ -12689,9 +13011,9 @@ void RetiringTranslationRuntime::RecordTieredEdge(
     struct LocalEdgeSketch {
         RetiringTranslationRuntime* owner = nullptr;
         std::uint64_t generation = 0;
-
-
-
+        // Real games routinely execute several hundred distinct edges per
+        // host thread. A 64-entry sketch thrashed on FMOD and never reached
+        // the sparse stable state, preserving the million-sample PGO storm.
         std::array<LocalEdgeSample, 1024> samples{};
     };
     thread_local LocalEdgeSketch sketch{};
@@ -12724,14 +13046,14 @@ void RetiringTranslationRuntime::RecordTieredEdge(
         selected->source = source_rip;
         selected->target = target_rip;
     }
-
-
-
-
-
-
-
-
+    // Eight short windows are enough to promote T1 and validate the live
+    // target of an imported profile. T2 can start after two windows: each
+    // observation already arrives at a 4096-edge scheduling safepoint, so the
+    // former 32-observation gate delayed a guarded trace until roughly 131k
+    // executions of the same edge. Afterwards retain 1/256 observations.
+    // A changed target hashes to a distinct sample and is observed at full
+    // rate, while stable audio/job polling edges stop causing a shared-map
+    // merge and complete PGO-file rewrite every few hundred milliseconds.
     constexpr std::uint8_t kDenseProfileWindows = 8;
     constexpr std::uint16_t kStableProfilePeriod = 256;
     constexpr std::uint16_t kTraceGrowthProfilePeriod = 8;
@@ -12748,9 +13070,9 @@ void RetiringTranslationRuntime::RecordTieredEdge(
     if (selected->count != std::numeric_limits<std::uint8_t>::max()) {
         ++selected->count;
     }
-
-
-
+    // A four-observation window keeps shared-map traffic sparse while making
+    // the promotion unit match what is actually measured: periodic edge
+    // observations, not every guest traversal hidden behind that period.
     constexpr std::uint8_t kLocalMergeSamples = 4;
     if (selected->count < kLocalMergeSamples) {
         return;
@@ -12897,14 +13219,14 @@ void RetiringTranslationRuntime::RecordTieredEdge(
                     seed_profile->second, input_generation);
             if (!seed_is_queued && !seed_is_permanently_rejected &&
                 !no_wider_suppressed) {
-
-
-
-
-
-
-
-
+                // A rejected trigger edge must cool down before it can consume
+                // worker time again. Loop requests publish at the backward
+                // edge target (the loop head), which gives natural OSR on the
+                // next Tier-1 edge into that header.
+                // Retry units are sampled observations. Values inherited from
+                // the pre-sampling implementation (1024/64) became practically
+                // unreachable after the profile entered its sparse phase, so
+                // a publication-order miss permanently excluded a hot edge.
                 constexpr std::uint64_t kInitialTraceRetrySamples = 16;
                 constexpr std::uint64_t kTraceGrowthRetrySamples = 8;
                 profile.retry_after_samples =
@@ -12996,10 +13318,10 @@ RetiringTranslationRuntime::BuildTieredTracePlan(
     const std::uint64_t seed_rip,
     const bool require_loop_closure,
     TieredTracePlanDiagnostic* const diagnostic) {
-
-
-
-
+    // Eight blocks exhausted the managed Tier-2 budget on short fragments and
+    // returned to the dispatcher in the middle of stable game loops. Keep the
+    // same per-member witnesses, guards and deopt exits, but let one validated
+    // trace span a useful mobile CPU scheduling quantum.
     constexpr std::size_t kMaximumTraceBlocks = 32;
     if (diagnostic != nullptr) {
         *diagnostic = {};
@@ -13151,11 +13473,11 @@ RetiringTranslationRuntime::BuildTieredTracePlan(
             note_stop("member_revisited", rip);
             break;
         }
-
-
-
-
-
+        // Persistent native restore may compact a published region down to the
+        // instructions referenced by native fault/semantic relocations.  That
+        // non-empty subset is sufficient for the restored block, but it is not
+        // a complete input for a new multi-block trace.  Always decode a fresh
+        // member from current guest bytes before T2 concatenates regions.
         std::unique_ptr<LsxDecodedRegion> expanded;
         try {
             StableDecodedBlock stable =
@@ -13237,9 +13559,9 @@ RetiringTranslationRuntime::BuildTieredTracePlan(
             dominant_target = decoded.end_rip;
             can_fuse = true;
         } else if (removable_direct_jump) {
-
-
-
+            // A direct JMP has one statically known successor. It does not
+            // need sampled edge evidence and is safe to fuse without a side
+            // exit as long as the destination is a compatible native block.
             dominant_target = direct_target;
             can_fuse = true;
         } else if (conditional_target_resolved) {
@@ -13330,12 +13652,12 @@ RetiringTranslationRuntime::BuildTieredTracePlan(
         if (visited.contains(dominant_target) ||
             GuestTargetOverlapsDecoded(plan.combined.instructions,
                                        dominant_target)) {
-
-
-
-
-
-
+            // A trace initially queued from a forward edge can still discover
+            // a backedge after following several hot successors. Publishing
+            // that cycle as a straight-line trace creates a native self-chain
+            // with no periodic composite-witness safepoint. Promote an exact
+            // seed closure to the existing loop-OSR path; an internal cycle
+            // must be re-profiled and compiled from its real loop head.
             if (dominant_target != seed_rip) {
                 plan.discovered_loop_seed = dominant_target;
                 note_stop("internal_cycle_requires_loop_seed",
@@ -13388,9 +13710,9 @@ RetiringTranslationRuntime::BuildTieredTracePlan(
             break;
         }
         if (removable_direct_jump) {
-
-
-
+            // The selected path is unconditional, so the guest JMP has no
+            // architectural effect. Omitting it keeps native register caches
+            // live across what used to be a Tier-0 block boundary.
             plan.combined.instructions.pop_back();
         }
         if (pending_guard) {
@@ -13407,10 +13729,10 @@ RetiringTranslationRuntime::BuildTieredTracePlan(
         return reject("combined_instructions_empty", seed_rip);
     }
     if (plan.loop_head_osr) {
-
-
-
-
+        // Internal stable conditionals use explicit cold exits. The final
+        // closing branch remains ordinary loop control and is never converted
+        // into a guard, so both loop completion and the periodic composite
+        // witness safepoint stay reachable.
         if (plan.members.front().guest_rip != seed_rip) {
             return reject("loop_seed_mismatch",
                           plan.members.front().guest_rip);
@@ -13495,9 +13817,9 @@ void RetiringTranslationRuntime::CompileTieredTrace(
                     static_cast<std::uint16_t>(std::min<std::uint32_t>(
                         no_wider_active_members,
                         std::numeric_limits<std::uint16_t>::max()));
-
-
-
+                // The active artifact inspected under edge_graph_mutex_ is the
+                // authority for this key; keep the profile mirror synchronized
+                // so a stale bookkeeping value cannot defeat suppression.
                 profile->second.compiled_member_count =
                     profile->second.no_wider_active_member_count;
             }
@@ -13599,11 +13921,11 @@ void RetiringTranslationRuntime::CompileTieredTrace(
 
         const bool faultable_trace =
             BlockNeedsSynchronousFaultResume(plan.combined);
-
-
-
-
-
+        // Every T2 body uses the shared chain frame. Direct accesses publish
+        // exact recovery descriptors, while semantic/helper paths synchronize
+        // machine state before leaving generated code. The signal landing
+        // contract therefore covers faultable loops and guarded regions
+        // without a per-entry setjmp frame.
         const LsxDecodedOp& terminator = plan.combined.instructions.back();
         const auto mnemonic = static_cast<X86Mnemonic>(terminator.mnemonic);
         if (mnemonic == X86_MNEMONIC_RET ||
@@ -13685,7 +14007,7 @@ void RetiringTranslationRuntime::CompileTieredTrace(
             LocalJitTier::Tier2, &static_gpr, &full_gpr,
             &gpr_layout_signature, &successor_region_lookup,
             &successor_liveness_lookup,
-            &successor_flag_liveness_lookup);
+            &successor_flag_liveness_lookup, false);
         const auto compile_us =
             std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - compile_started)
@@ -14009,11 +14331,11 @@ void RetiringTranslationRuntime::CompileTier1Block(
                 profile->second.tier1_promoted = false;
                 if (reason != nullptr &&
                     std::string_view{reason} == "no-static-cost-win") {
-
-
-
-
-
+                    // Emission is deterministic for a decoded block in this
+                    // process. Retrying a known-larger T1 body every 1024
+                    // samples only burns a background core and leaks rejected
+                    // code into the native arena; an SMC invalidation clears
+                    // this terminal decision.
                     profile->second.tier1_permanently_rejected = true;
                 }
                 profile->second.tier1_retry_after_samples =
@@ -14274,7 +14596,7 @@ void RetiringTranslationRuntime::CompileTier1Block(
                 false, LocalJitTier::Tier1, &static_gpr, &full_gpr,
                 &gpr_layout_signature, &successor_region_lookup,
                 &successor_liveness_lookup,
-                &successor_flag_liveness_lookup);
+                &successor_flag_liveness_lookup, false);
         const auto compile_us =
             std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() -
@@ -14288,14 +14610,14 @@ void RetiringTranslationRuntime::CompileTier1Block(
         ConfigureOutboundEdgeEntryConvention(
             secondary, chain_abi, static_gpr != nullptr);
 
-
-
-
-
-
-
-
-
+        // Tier-1 is an optional optimization, not merely a second spelling of
+        // T0.  On wide SIMD blocks its current residency allocator can trade
+        // state loads for even more register moves and writebacks.  Publishing
+        // such a block made several of Bloodborne's hottest loops 13-20%
+        // larger than their baseline versions.  Keep the known-good T0 entry
+        // unless the optimized body has a strictly smaller static footprint.
+        // This also prevents a cold background compiler from reducing steady
+        // state performance after gameplay has already started.
         const auto tier0_body_range =
             snapshot.tier0_resident_entry != nullptr
                 ? native_depot_.FindCodeRange(
@@ -14328,10 +14650,10 @@ void RetiringTranslationRuntime::CompileTier1Block(
                     static_cast<std::size_t>(range->size), *tier1_decoded);
             }
         }
-
-
-
-
+        // Bloodborne reaches the old 32 MiB ceiling at roughly 350 promoted
+        // blocks while the title still spends most CPU time in guest threads.
+        // T1 remains opt-in and fully deoptimizable; raising only its arena
+        // budget allows the already validated hot-block policy to keep working.
         constexpr std::uint64_t kTier1CodeBudget =
             128u * 1024u * 1024u;
         std::uint64_t used =
@@ -14764,10 +15086,10 @@ std::uint64_t RetiringTranslationRuntime::HandleTieredGuardDeopt(
         1, std::memory_order_relaxed);
     RecordTieredEdge(source_rip, cold_target);
 
-
-
-
-
+    // Absolute exit counts eventually retired every long-lived trace even
+    // when its guarded edge stayed overwhelmingly hot. Use a minimum sample
+    // window and retire only after a sustained path change. A side exit is
+    // correctness-safe: it immediately resumes in the baseline tier.
     if (JitTraceCompilationEnabled()) {
         constexpr std::uint64_t kMinimumGuardExitSamples = 4096;
         constexpr std::uint64_t kMinimumTraceAttempts = 16384;
@@ -15015,28 +15337,37 @@ OutboundEdgeState* BindIndirectEdgeFanout(IndirectEdgeFanout* site,
         }
     }
 
-
-
-
-
-
-
-
+    // A resolved PS4/PS5 PLT target is a dispatcher/HLE boundary, not guest
+    // code. Publishing it in the indirect PIC lets a later hit bypass the HLE
+    // classifier and compile the synthetic thunk bytes as x86 guest code.
+    // Existing PIC entries were classified before publication, so avoid the
+    // guest-memory probes on the hot hit path and keep this check on the true
+    // cold bind path. The fallback returns guest_target to RunGuest, which
+    // performs the existing HLE dispatch.
     if (IsDirectHleBoundary(guest_target)) {
         return nullptr;
     }
 
     OutboundEdgeState* resolved = nullptr;
+    std::unique_lock<std::mutex> cold_lock;
     try {
-        resolved = site->owner->CreateOutboundEdge(
-            guest_target, site->source_rip, site->resident_frame);
-        site->owner->ConfigureOutboundEdgeEntryConvention(
-            resolved, site->resident_frame,
-            site->carries_static_gpr_cache.load(
-                std::memory_order_acquire) != 0);
-        site->owner->ConfigureOutboundEdgeSourceIdentity(
-            resolved, site->source_witness, site->source_revision,
-            site->source_tier);
+        cold_lock = std::unique_lock<std::mutex>{site->cold_bind_mutex};
+        if (site->active.load(std::memory_order_acquire) == 0) return nullptr;
+        const auto found = site->bound_targets.find(guest_target);
+        if (found != site->bound_targets.end()) {
+            resolved = found->second;
+        } else {
+            resolved = site->owner->CreateOutboundEdge(
+                guest_target, site->source_rip, site->resident_frame);
+            site->owner->ConfigureOutboundEdgeEntryConvention(
+                resolved, site->resident_frame,
+                site->carries_static_gpr_cache.load(
+                    std::memory_order_acquire) != 0);
+            site->owner->ConfigureOutboundEdgeSourceIdentity(
+                resolved, site->source_witness, site->source_revision,
+                site->source_tier);
+            if (resolved != nullptr) site->bound_targets.emplace(guest_target, resolved);
+        }
     } catch (...) {
         return nullptr;
     }
@@ -15379,6 +15710,21 @@ Arm64BlockEntry NativeSegmentDepot::CommitCode(
             reinterpret_cast<std::uintptr_t>(committed), code_size);
     }
     return reinterpret_cast<Arm64BlockEntry>(committed);
+#elif defined(__APPLE__)
+    const auto reservation = apple_code_arena_.Reserve(code_size, 16);
+    if (!reservation.IsValid()) {
+        throw std::runtime_error("Apple executable code arena is unavailable or exhausted");
+    }
+    std::memcpy(reservation.writable.data(), code->getCode(), code_size);
+    apple_code_arena_.Publish(reservation);
+    auto* committed = const_cast<std::uint8_t*>(reservation.executable.data());
+    {
+        std::lock_guard range_lock{code_ranges_mutex_};
+        code_ranges_.push_back({committed, code_size});
+        code_ranges_by_base_.emplace(
+            reinterpret_cast<std::uintptr_t>(committed), code_size);
+    }
+    return reinterpret_cast<Arm64BlockEntry>(committed);
 #else
     auto* committed = const_cast<std::uint8_t*>(code->getCode());
     {
@@ -15451,17 +15797,17 @@ bool NativeSegmentDepot::CapturePersistentNativeBlock(
         };
         if (has_slab_sidecar(*entry_range) ||
             (direct_range && has_slab_sidecar(*direct_range))) {
-
-
-
+            // Sidecar site metadata is process-local in v1. Keep the decoded
+            // IR persistent, but re-emit this native body after restart until
+            // the compact site schema is serialized with the native segment.
             g_jit_signal_fault_slab_persistent_rejections.fetch_add(
                 1, std::memory_order_relaxed);
             return false;
         }
     }
 
-
-
+    // Keep an immutable by-value snapshot. Background T2 compilation may
+    // append to code_ranges_ while relocation discovery scans these bytes.
     std::vector<CommittedCodeRange> ranges;
     if (direct_range) {
         ranges.push_back(*direct_range);
@@ -15581,9 +15927,9 @@ bool NativeSegmentDepot::CapturePersistentNativeBlock(
             return true;
         }
         if (JitAddressInOwnLoadSegment(value, module_base)) {
-
-
-
+            // Raw module offsets are Build-ID dependent. Reject this block
+            // instead of invalidating every portable JIT artifact whenever
+            // unrelated code changes the final shared-object layout.
             return false;
         }
         return false;
@@ -15737,11 +16083,11 @@ bool NativeSegmentDepot::RestorePersistentNativeBlock(
          static_gpr_entry_offset != 0)) {
         return false;
     }
-
-
-
-
-
+    // A static-GPR entry is an ABI promise, not a byte pattern.  In particular,
+    // guessing an alternate entry from a restored prologue can make an inbound
+    // edge skip the loads/publishes required by the actual body.  Records without
+    // explicit metadata remain valid resident entries; the edge directory will
+    // route static predecessors through its publication adapter.
     const std::uint64_t module_base = JitModuleBaseForNativeCache();
     if (module_base == 0) {
         return false;
@@ -15922,9 +16268,9 @@ bool NativeSegmentDepot::RestorePersistentNativeBlock(
                 reinterpret_cast<std::uintptr_t>(base), size);
         }
     }
-
-
-
+    // Persistent-native prewarm bypasses the normal block installation path.
+    // Emit its diagnostic symbols from the already-known segment addresses;
+    // using FindCodeRange() here would turn a full warm-cache map into O(n^2).
     if (JitHelperPerfMapEnabled()) {
         for (std::size_t index = 0; index < segments.size(); ++index) {
             RegisterJitHelperPerfSymbol(
@@ -15949,7 +16295,7 @@ Arm64BlockEntry NativeSegmentDepot::EmitReturnImmediateBlock(const std::uint64_t
     auto& emitter = *buffer;
     emitter.mov(emitter.x0, value);
     emitter.ret();
-    emitter.ready();
+    FinalizeNativeCodeDraft(emitter);
     return CommitCode(std::move(buffer));
 }
 
@@ -15963,7 +16309,7 @@ Arm64BlockEntry NativeSegmentDepot::EmitSharedChainReturnImmediateBlock(
                            offsetof(LsxMachineImage, native_edge_phase))));
     NativeCondition::EmitSharedFrameReturn(
         *code, value, kGenericSharedChainFrameSize);
-    code->ready();
+    FinalizeNativeCodeDraft(*code);
     return CommitCode(std::move(code));
 }
 
@@ -16007,7 +16353,7 @@ Arm64BlockEntry NativeSegmentDepot::EmitDistinctExecutionEntry(
     EmitJitRelocatablePointer(
         emitter, emitter.x17, reinterpret_cast<std::uint64_t>(direct_target));
     emitter.br(emitter.x17);
-    emitter.ready();
+    FinalizeNativeCodeDraft(emitter);
     return CommitCode(std::move(buffer));
 }
 
@@ -16198,6 +16544,7 @@ void RecordJitSemanticExecution(const LsxDecodedOp& ir, const bool simd) {
 }
 
 namespace {
+#if (defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)) && defined(__aarch64__)
 JitSynchronousFaultResumeFrame* ActiveSynchronousFaultFrame() {
     auto* frame = g_jit_fault_resume_frame;
     const bool usable = frame != nullptr && frame->armed != 0 &&
@@ -16208,7 +16555,7 @@ JitSynchronousFaultResumeFrame* ActiveSynchronousFaultFrame() {
 
 LsxMachineImage* ActiveSignalContextFaultState(
     const void* const raw_context) noexcept {
-#if defined(__ANDROID__) && defined(__aarch64__)
+#if (defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)) && defined(__aarch64__)
     if (g_jit_signal_context_fault_return_armed == 0 ||
         g_jit_signal_context_return_sp == 0 || raw_context == nullptr) {
         return nullptr;
@@ -16216,7 +16563,7 @@ LsxMachineImage* ActiveSignalContextFaultState(
     const auto* const context =
         static_cast<const ucontext_t*>(raw_context);
     auto* const state = reinterpret_cast<LsxMachineImage*>(
-        static_cast<std::uintptr_t>(context->uc_mcontext.regs[19]));
+        static_cast<std::uintptr_t>(Lsx4::Translation::SignalContextGpr(context, 19)));
     if (state == nullptr || state != FindActiveMachineImage()) {
         return nullptr;
     }
@@ -16226,7 +16573,7 @@ LsxMachineImage* ActiveSignalContextFaultState(
             ResolveSignalFaultPublicationLookup(raw_context);
         const bool published = lookup.covered
             ? lookup.publication != 0
-            : context->uc_mcontext.regs[21] != 0;
+            : Lsx4::Translation::SignalContextGpr(context, 21) != 0;
         return published ? state : nullptr;
     }
     return CurrentPublishedFaultInstruction() ? state : nullptr;
@@ -16242,6 +16589,7 @@ LsxMachineImage* ActiveSignalContextFaultState(
     std::atomic_signal_fence(std::memory_order_seq_cst);
     RestoreJitFaultResume(&frame);
 }
+#endif
 }
 
 extern "C" __attribute__((visibility("default"), used)) int
@@ -16250,7 +16598,7 @@ executor_jit_defer_synchronous_guest_fault(
     const std::int32_t si_errno, const std::int32_t source_pid,
     const std::uint32_t source_uid, const std::uint64_t fault_addr,
     const std::int32_t is_write, const void* const raw_context) {
-#if defined(__ANDROID__) && defined(__aarch64__)
+#if (defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)) && defined(__aarch64__)
     const auto report_reject = [&](const char* const reason,
                                    const LsxMachineImage* const state) {
         static std::atomic<std::uint32_t> reject_count{0};
@@ -16261,21 +16609,25 @@ executor_jit_defer_synchronous_guest_fault(
         }
         const auto* const context =
             static_cast<const ucontext_t*>(raw_context);
+#if defined(LSX4_APPLE_RUNTIME)
+        JitLog(
+#else
         __android_log_print(
             ANDROID_LOG_ERROR, "LSX4Native",
+#endif
             "[EXECUTOR_JIT_DEFER_REJECT] n=%u reason=%s sig=%d code=%d "
             "fault=0x%llx hostPc=0x%llx x19=0x%llx x21=0x%llx x30=0x%llx "
             "state=%p active=%p published=%p",
             index + 1, reason, native_sig, si_code,
             static_cast<unsigned long long>(fault_addr),
             static_cast<unsigned long long>(
-                context ? context->uc_mcontext.pc : 0),
+                context ? Lsx4::Translation::SignalContextPc(context) : 0),
             static_cast<unsigned long long>(
-                context ? context->uc_mcontext.regs[19] : 0),
+                context ? Lsx4::Translation::SignalContextGpr(context, 19) : 0),
             static_cast<unsigned long long>(
-                context ? context->uc_mcontext.regs[21] : 0),
+                context ? Lsx4::Translation::SignalContextGpr(context, 21) : 0),
             static_cast<unsigned long long>(
-                context ? context->uc_mcontext.regs[30] : 0),
+                context ? Lsx4::Translation::SignalContextGpr(context, 30) : 0),
             static_cast<const void*>(state),
             static_cast<void*>(FindActiveMachineImage()),
             reinterpret_cast<void*>(CurrentPublishedFaultInstruction().guest_rip));
@@ -16303,7 +16655,7 @@ executor_jit_defer_synchronous_guest_fault(
             : NativeSignalFaultLookup{};
         const std::uint64_t descriptor = generated_fault
             ? (lookup.covered ? lookup.publication
-                              : context->uc_mcontext.regs[21])
+                              : Lsx4::Translation::SignalContextGpr(context, 21))
             : 0;
         if (descriptor == 0 && generated_fault) {
             report_reject("generated_without_descriptor", fault_state);
@@ -16320,14 +16672,14 @@ executor_jit_defer_synchronous_guest_fault(
             report_reject("host_without_publication", fault_state);
             return 0;
         }
-
-
-
-
+        // Production shared-chain bodies keep the safepoint countdown in x30.
+        // Live-checked bodies retain the normal AAPCS link-register meaning of
+        // x30 and keep native_edge_phase memory-authoritative; copying their LR
+        // into the phase would corrupt the next scheduler cadence after a fault.
         if (generated_fault && !JitLiveCheckedNativeEnabled()) {
             fault_state->native_edge_phase =
                 static_cast<std::uint32_t>(
-                    context->uc_mcontext.regs[30]);
+                    Lsx4::Translation::SignalContextGpr(context, 30));
         }
     }
     if (generated_fault &&
@@ -16364,21 +16716,29 @@ executor_jit_defer_synchronous_guest_fault(
         auto* const context =
             const_cast<ucontext_t*>(
                 static_cast<const ucontext_t*>(raw_context));
-        context->uc_mcontext.sp =
-            g_jit_signal_context_return_sp;
-        context->uc_mcontext.pc =
-            reinterpret_cast<std::uintptr_t>(
-                &ReturnFromJitSignalContextFault);
+        Lsx4::Translation::SetSignalContextReturn(context,
+            g_jit_signal_context_return_sp,
+            reinterpret_cast<std::uintptr_t>(&ReturnFromJitSignalContextFault));
         return 1;
     }
+#if defined(LSX4_APPLE_RUNTIME)
+    // Return through Darwin's sigreturn before restoring the saved C++ frame:
+    // jumping out of the signal handler directly would retain its blocked mask.
+    frame->armed = 0;
+    auto* context=const_cast<ucontext_t*>(static_cast<const ucontext_t*>(raw_context));
+    context->uc_mcontext->__ss.__x[0]=reinterpret_cast<std::uintptr_t>(frame);
+    context->uc_mcontext->__ss.__pc=reinterpret_cast<std::uintptr_t>(&RestoreJitFaultResume);
+    return 1;
+#else
     JumpToSynchronousFaultResume(*frame);
+#endif
 #endif
     return 0;
 }
 
 extern "C" __attribute__((visibility("default"), used)) int
 executor_jit_resume_synchronous_guest_fault() {
-#if defined(__ANDROID__) && defined(__aarch64__)
+#if (defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)) && defined(__aarch64__)
     if (auto* frame = ActiveSynchronousFaultFrame(); frame != nullptr) {
         MaterializeDeferredFlags(*frame->state);
         JumpToSynchronousFaultResume(*frame);
@@ -16390,12 +16750,12 @@ executor_jit_resume_synchronous_guest_fault() {
 extern "C" __attribute__((visibility("default"), used)) int
 executor_jit_has_synchronous_guest_fault_frame(
     const void* const raw_context) {
-#if defined(__ANDROID__) && defined(__aarch64__)
+#if (defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)) && defined(__aarch64__)
     auto* const frame = ActiveSynchronousFaultFrame();
     if (ActiveSignalContextFaultState(raw_context) != nullptr) {
         return 1;
     }
-
+    // The Android SIGSEGV/SIGBUS route calls this before deferring a hardware
     if (SignalContextPcIsGeneratedCode(raw_context) &&
         raw_context != nullptr) {
         const auto* const context =
@@ -16404,7 +16764,7 @@ executor_jit_has_synchronous_guest_fault_frame(
             ResolveSignalFaultPublicationLookup(raw_context);
         const bool published = lookup.covered
             ? lookup.publication != 0
-            : context->uc_mcontext.regs[21] != 0;
+            : Lsx4::Translation::SignalContextGpr(context, 21) != 0;
         return published && frame != nullptr ? 1 : 0;
     }
     return frame != nullptr && CurrentPublishedFaultInstruction() ? 1 : 0;
@@ -16681,18 +17041,18 @@ enum class DirectTargetAudit : std::uint8_t {
 constexpr std::uint32_t kNativeEdgeSchedulePeriod = 4096;
 constexpr std::uint32_t kTieredLoopSafepointPeriod = 1024;
 constexpr std::uint32_t kTieredPollingLoopSafepointPeriod = 64;
-
-
-
-
-
-
+// Local T0 loops must retain the normal scheduling cadence while tiering is
+// enabled. Sampling them every 64 iterations increased Game:Main by 17.7%
+// instructions per presented frame even when strict admission published no
+// T1 blocks. Structural loops are queued independently, and ordinary edges
+// are already sampled at their sparse direct-edge safepoints, so a second
+// high-frequency loop cadence only repeats witness/PGO work.
 constexpr std::uint32_t kTier0PromotionLoopSamplePeriod =
     kTieredLoopSafepointPeriod;
-
-
-
-
+// T1 may reduce loop-safepoint overhead, but a long period starves another
+// emulated guest thread when the promoted block is a spin/scheduler loop.
+// Keep the latency within 2x of T0; 16384 caused Bloodborne's loading handoff
+// to stop all guest draw/submit progress on mobile ARM.
 constexpr std::uint32_t kTier1LoopSafepointPeriod = 2048;
 
 struct DirectTargetCheck {
@@ -16873,9 +17233,9 @@ Arm64BlockEntry ValidateObservedDirectTarget(OutboundEdgeState* slot,
 
 Arm64BlockEntry ValidateObservedDirectTargetAtGuardSafepoint(
     OutboundEdgeState* slot, Arm64BlockEntry observed) noexcept {
-
-
-
+    // A cold guard edge is not a completed traversal of the source trace, so
+    // audit the destination witness without feeding this exit back into the
+    // successful-trace entry counters.
     return AuditDirectTarget<DirectTargetAudit::Safepoint>(slot, observed);
 }
 
@@ -16883,18 +17243,18 @@ Arm64BlockEntry ValidateObservedDirectTargetAtSafepointPeriod(
     OutboundEdgeState* slot, Arm64BlockEntry observed,
     const std::uint64_t sample_period) noexcept {
 #ifdef __ANDROID__
-
-
-
+    // PS5 lifecycle pause piggybacks on an existing sparse direct-edge
+    // safepoint. PS4 builds leave the weak hook unresolved, so their hot path
+    // retains only the already-scheduled null branch.
     if (executor_lsx4_ps5_runtime_wait_if_paused != nullptr) {
         executor_lsx4_ps5_runtime_wait_if_paused();
     }
 #endif
     RecordExecutionQualityDirectSample(slot, sample_period);
-
-
-
-
+    // Page-protection invalidation clears the published target immediately.
+    // Use the same first-use plus sparse byte witness audit as ordinary
+    // scheduled edges instead of memcmp'ing immutable guest bytes at every
+    // loop boundary. The target equality check still runs on every call.
     Arm64BlockEntry validated =
         AuditDirectTarget<DirectTargetAudit::Scheduled>(slot, observed);
     if (validated != nullptr && slot != nullptr && slot->owner != nullptr &&
@@ -16905,11 +17265,11 @@ Arm64BlockEntry ValidateObservedDirectTargetAtSafepointPeriod(
             slot->owner->RecordTieredEdge(
                 slot->source_rip, slot->guest_rip);
         } else {
-
-
-
-
-
+            // Keep profiling the final edge at the existing sparse witness
+            // safepoint. This lets a short trace grow after its successor has
+            // become native or a conditional path has accumulated enough live
+            // evidence. RecordTieredEdge's thread-local sketch removes the
+            // shared-map cost after the short dense validation window.
             slot->owner->RecordTieredEdge(
                 slot->source_rip, slot->guest_rip, trace->seed_rip,
                 trace->loop_head_osr);
@@ -17109,10 +17469,10 @@ Arm64BlockEntry ValidateObservedDirectTargetAtPollingLoopSafepoint(
             slot, observed, kTieredPollingLoopSafepointPeriod);
     }
 
-
-
-
-
+    // Preserve sub-millisecond producer/consumer hand-offs, but stop idle
+    // guest workers from arming a 50-us timer thousands of times per second.
+    // The longest park is still only 1.5% of a 30 Hz frame and every wake
+    // revalidates the exact linked target before guest execution resumes.
     const auto aggressive_sleep_duration =
         backoff.consecutive <= 8
             ? std::chrono::microseconds(50)
@@ -17285,7 +17645,7 @@ Arm64BlockEntry NativeSegmentDepot::EmitCheckedNativeBlock(const LsxDecodedRegio
         *code, code->x17,
         reinterpret_cast<std::uint64_t>(&ExecuteCheckedNativeBlock));
     code->br(code->x17);
-    code->ready();
+    FinalizeNativeCodeDraft(*code);
     auto* entry = CommitCode(std::move(code));
     return entry;
 }
@@ -17317,7 +17677,7 @@ std::uint64_t ExecuteNativeSimdSemanticInstruction(LsxMachineImage* state,
             return kRunStopMarker;
         }
     } catch (const GuestMemoryAccessException& e) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         if (state != nullptr && ir != nullptr &&
             CpuTuning::Frozen().memory_exceptions != 0) {
             state->rip_or_exit = ir->guest_rip;
@@ -17484,7 +17844,8 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                              std::uint16_t&)>* const
         successor_liveness_lookup,
     const std::function<bool(std::uint64_t, std::uint64_t&)>* const
-        successor_flag_liveness_lookup) {
+        successor_flag_liveness_lookup,
+    const bool capture_relocations) {
     (void)force_local_loop_dispatch_safepoint;
     ReportJitProbeRegion(block);
     if (direct_target_out != nullptr) {
@@ -17515,7 +17876,7 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
         return NewNativeCodeBuffer(capacity);
     };
     const auto seal_code_draft = [&](auto draft) -> Arm64BlockEntry {
-        draft->ready();
+        FinalizeNativeCodeDraft(*draft);
         return CommitCode(std::move(draft));
     };
     std::array<const LsxDecodedOp*, kJitMaxTraceInstructions>
@@ -17537,10 +17898,10 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                 return fault_descriptor_copies[index];
             }
         }
-
-
-
-
+        // Exact bad-access recovery replays this descriptor through the
+        // semantic interpreter.  Retain the decoded operands and attributes,
+        // not just the signal-safe identity fields, so a faulting memory
+        // instruction can be reproduced without decoding guest memory again.
         NativeFaultDescriptor descriptor = instruction;
         auto* const bundle = acquire_descriptor_bundle();
         if (bundle->faults.capacity() == 0) {
@@ -17549,7 +17910,8 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
         bundle->faults.push_back(descriptor);
         const NativeFaultDescriptor* const copy =
             std::addressof(bundle->faults.back());
-        RegisterPersistentDescriptorRelocation(copy, block, instruction);
+        if (capture_relocations)
+            RegisterPersistentDescriptorRelocation(copy, block, instruction);
         if (fault_descriptor_count < fault_descriptor_sources.size()) {
             fault_descriptor_sources[fault_descriptor_count] =
                 std::addressof(instruction);
@@ -17571,14 +17933,12 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                 return semantic_descriptor_copies[index];
             }
         }
-        auto* const bundle = acquire_descriptor_bundle();
-        if (bundle->semantics.capacity() == 0) {
-            bundle->semantics.reserve(block.instructions.size());
-        }
-        bundle->semantics.push_back(instruction);
-        const LsxDecodedOp* const copy =
-            std::addressof(bundle->semantics.back());
-        RegisterPersistentDescriptorRelocation(copy, block, instruction);
+        const LsxDecodedOp* const copy = RetainNativeSemanticInstruction(
+            auxiliary_fault_descriptors_, auxiliary_fault_descriptors_mutex_, instruction,
+            [&](const LsxDecodedOp* retained) {
+                if (capture_relocations)
+                    RegisterPersistentDescriptorRelocation(retained, block, instruction);
+            });
         if (semantic_descriptor_count < semantic_descriptor_sources.size()) {
             semantic_descriptor_sources[semantic_descriptor_count] =
                 std::addressof(instruction);
@@ -22180,11 +22540,11 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
             compilation_tier != LocalJitTier::Tier0 &&
             (candidate_mnemonic == X86_MNEMONIC_INC ||
              candidate_mnemonic == X86_MNEMONIC_DEC)) {
-
-
-
-
-
+            // INC/DEC preserve CF, but all status bits they do write are dead
+            // when a later full flag writer is reached without a faulting or
+            // flag-consuming instruction in between. This pattern is common
+            // in audio/physics ring-buffer indexing (DEC; AND) and otherwise
+            // expands one x86 instruction into a full parity/AF/OF synthesis.
             flags_still_live =
                 kArithmeticStatusBits & ~Lsx4::Translation::CarryFlag;
         } else {
@@ -22194,8 +22554,8 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
         std::uint64_t required_flags = 0;
         for (std::size_t next_index = instruction_index + 1;
              next_index < generic_scalar_instruction_count; ++next_index) {
-
-
+            // A tiered guard consumes the status produced by the hot-prefix
+            // instructions. Never prove flags dead across its side exit.
             if (tiered_guard_for_instruction(next_index) != nullptr) {
                 required_flags |= flags_still_live;
                 flags_still_live = 0;
@@ -22247,10 +22607,10 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                 1, std::memory_order_relaxed);
         }
     }
-
-
-
-
+    // Keep exact flag inputs in the machine image while crossing a potentially
+    // faulting memory operation.  A real fault materializes the recipe; on the
+    // normal hot path a later unconditional writer simply replaces it.
+    //
     constexpr bool kEnableDeferredFaultFlagRecipes = true;
     std::vector<std::uint8_t> generic_defer_fault_status_flags(
         block.instructions.size(), 0);
@@ -22383,13 +22743,13 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
             return false;
         }
     };
-
-
-
-
-
-
-
+    //
+    // A common console wait primitive is a read-only CMP/TEST + Jcc ring.
+    // Keeping it as independent blocks expands every poll into full x86 flag
+    // synthesis and two linked-edge safepoints. In a Tier-2 loop trace, the
+    // following compare unconditionally replaces those flags; keep only the
+    // compact deferred recipe so a synchronous read fault can still
+    // materialize the exact architectural state.
     std::optional<std::size_t> generic_read_only_poll_compare_index;
     std::size_t generic_read_only_poll_branch_count = 0;
     bool generic_read_only_poll_body = !block.instructions.empty();
@@ -22932,12 +23292,12 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                 }
                 const bool generic_has_local_backedge =
                     generic_local_backedge_index.has_value();
-
-
-
-
-
-
+                // Idle waits are common in console audio/job systems. Tier-2
+                // can fuse a multi-block poll ring, but a single-block T0/T1
+                // CMP/TEST backedge is already sufficient proof that no
+                // guest-visible work is performed. Treat it as a bounded
+                // polling loop too, so idle guest workers park instead of
+                // occupying mobile cores needed by Game:Main.
                 const bool generic_read_only_poll_loop =
                     generic_has_local_backedge &&
                     generic_read_only_poll_body;
@@ -23201,21 +23561,6 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                     std::uint16_t vector_use{};
                     std::uint16_t vector_def{};
                 };
-                constexpr std::uint16_t kGuestAbiCallInputGprs =
-                    (1u << 0) | (1u << 1) | (1u << 2) | (1u << 4) |
-                    (1u << 6) | (1u << 7) | (1u << 8) | (1u << 9);
-                constexpr std::uint16_t kGuestAbiCallerClobberedGprs =
-                    (1u << 0) | (1u << 1) | (1u << 2) | (1u << 6) |
-                    (1u << 7) | (1u << 8) | (1u << 9) | (1u << 10) |
-                    (1u << 11);
-                constexpr std::uint16_t kGuestAbiCalleeSavedGprs =
-                    (1u << 3) | (1u << 5) | (1u << 12) | (1u << 13) |
-                    (1u << 14) | (1u << 15);
-                constexpr std::uint16_t kGuestAbiReturnGprs =
-                    (1u << 0) | (1u << 2) | (1u << 4) |
-                    kGuestAbiCalleeSavedGprs;
-                constexpr std::uint16_t kGuestAbiCallInputVectors = 0x00ffu;
-                constexpr std::uint16_t kGuestAbiReturnVectors = 0x0003u;
                 const auto instruction_register_dataflow =
                     [&](const LsxDecodedOp& candidate) {
                     RegisterDataflowMasks masks{};
@@ -23236,12 +23581,12 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                     }
                     const std::uint16_t bit = static_cast<std::uint16_t>(
                         1u << (state_offset / sizeof(std::uint64_t)));
-
-
-
-
-
-
+                    // A byte/word write preserves the rest of the x86 GPR.  It
+                    // is therefore a read-modify-write at the whole-register
+                    // granularity used by this liveness pass.  Treating it as
+                    // a kill lets a caller-clobbered pinned host register die
+                    // before the partial write and preserves garbage in the
+                    // untouched high bits.
                     if (read || (write && !complete_write)) {
                         masks.gpr_use |= bit;
                     }
@@ -23266,11 +23611,11 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                     }
                     const std::uint16_t bit = static_cast<std::uint16_t>(
                         1u << slot);
-
-
-
-
-
+                    // The dataflow bit represents the complete architectural
+                    // YMM register.  Legacy SSE writes leave the upper YMM
+                    // half intact, so they cannot kill that bit.  VEX/EVEX
+                    // destinations define the complete value (including the
+                    // architectural upper-half zeroing contract).
                     if (read || (write && !complete_write)) {
                         masks.vector_use |= bit;
                     }
@@ -23381,11 +23726,11 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                     return mask;
                 }();
 
-
-
-
-
-
+                // Solve live-in/live-out over a bounded successor CFG instead
+                // of treating every region exit as if all architectural
+                // registers were live. Unknown, indirect and HLE exits remain
+                // deliberately conservative. Tier-0 stays compile-latency
+                // oriented; the fixpoint is paid only by optimizing tiers.
                 struct ExternalRegisterFlowNode {
                     std::uint64_t guest_rip{};
                     std::uint16_t gpr_use{};
@@ -23458,22 +23803,9 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                         append_external_successor(node, target);
                         append_external_successor(
                             node, terminator.guest_rip + terminator.length);
-                    } else if (terminator_mnemonic ==
-                               X86_MNEMONIC_CALL) {
-                        node.gpr_use |= static_cast<std::uint16_t>(
-                            kGuestAbiCallInputGprs & ~node.gpr_def);
-                        node.vector_use |= static_cast<std::uint16_t>(
-                            kGuestAbiCallInputVectors & ~node.vector_def);
-                        node.gpr_def |= kGuestAbiCallerClobberedGprs;
-                        node.vector_def = 0xffffu;
-                        append_external_successor(
-                            node, terminator.guest_rip +
-                                      terminator.length);
-                    } else if (terminator_mnemonic ==
-                               X86_MNEMONIC_RET) {
-                        node.terminal_gpr_live = kGuestAbiReturnGprs;
-                        node.terminal_vector_live =
-                            kGuestAbiReturnVectors;
+                    } else if (terminator_mnemonic == X86_MNEMONIC_CALL ||
+                               terminator_mnemonic == X86_MNEMONIC_RET) {
+                        node.unknown_exit = true;
                     } else if (terminator_mnemonic == X86_MNEMONIC_JMP &&
                                TryResolveBranchTarget(terminator, target)) {
                         append_external_successor(node, target);
@@ -23715,24 +24047,12 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                                 vector_live_after,
                                 generic_gpr_live_in_masks,
                                 generic_vector_live_in_masks);
-                        } else if (generic_has_call_terminator) {
-                            gpr_live_after = kGuestAbiCallInputGprs;
-                            vector_live_after =
-                                kGuestAbiCallInputVectors;
-                            std::uint16_t continuation_gpr = 0;
-                            std::uint16_t continuation_vector = 0;
-                            merge_successor_liveness(
-                                fallthrough, continuation_gpr,
-                                continuation_vector,
-                                generic_gpr_live_in_masks,
-                                generic_vector_live_in_masks);
-                            gpr_live_after |= static_cast<std::uint16_t>(
-                                continuation_gpr &
-                                kGuestAbiCalleeSavedGprs);
-                        } else if (generic_has_ret_terminator) {
-                            gpr_live_after = kGuestAbiReturnGprs;
-                            vector_live_after =
-                                kGuestAbiReturnVectors;
+                        } else if (generic_has_call_terminator ||
+                                   generic_has_ret_terminator) {
+                            // The next guest instruction may read any register;
+                            // a CALL opcode does not establish a host/guest ABI.
+                            gpr_live_after = 0xffffu;
+                            vector_live_after = 0xffffu;
                         } else if (generic_has_dynamic_control_terminator) {
                             gpr_live_after = 0xffffu;
                             vector_live_after = 0xffffu;
@@ -23812,13 +24132,13 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                     (!generic_terminator_requires_local_gpr_cache ||
                      kLocalTerminatorGprCacheEnabled);
 #if defined(LSX4_PS5_DESKTOP_PATH)
-
-
-
-
-
-
-
+                // The Current PS5 HLE bridge publishes its return state through
+                // LsxMachineImage.  A resident GPR entry can otherwise be
+                // reached with pre-HLE x23-x30 values and consume a stale guest
+                // pointer before the first observable dispatcher boundary.
+                // Keep PS5 GPR state memory-authoritative until the bridge has
+                // an explicit resident-register invalidation handshake.  This
+                // is intentionally scoped away from Android PS4/FEX.
                 generic_gpr_cache_eligible = false;
 #endif
                 bool generic_gpr_cache_shape_rejected = false;
@@ -24019,7 +24339,7 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                         }
                     }
                 }
-                const bool generic_gpr_body_cache_aware =
+                bool generic_gpr_body_cache_aware =
                     generic_gpr_cache_eligible;
 #if !defined(LSX4_PS5_DESKTOP_PATH)
                 generic_gpr_cache_eligible =
@@ -24046,6 +24366,22 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                     account_cached_gpr(
                         X86_REGISTER_RAX, false, true);
                 }
+                if (generic_gpr_body_cache_aware &&
+                    CpuTuning::Frozen().block_linking == 0 &&
+                    !generic_has_local_backedge) {
+                    // With no successor chain, a fixed cache pays for every
+                    // resident GPR at both boundaries. Short blocks are cheaper
+                    // on the existing memory-authoritative lowering path.
+                    std::uint64_t uncached_state_accesses = 0;
+                    for (const auto accesses : generic_gpr_access_count) {
+                        uncached_state_accesses += accesses;
+                    }
+                    if (uncached_state_accesses <=
+                        2u * kStaticResidentGprCachedCount) {
+                        generic_gpr_cache_eligible = false;
+                        generic_gpr_body_cache_aware = false;
+                    }
+                }
                 if (generic_gpr_cache_eligible) {
                     struct CachedGprCandidate {
                         std::uint32_t state_offset;
@@ -24056,7 +24392,7 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                     std::size_t candidate_count = 0;
                     for (std::size_t slot = 0;
                          slot < generic_gpr_access_count.size(); ++slot) {
-
+                        // A trace-local loop pays its cache fill once and can
                         const std::uint32_t reusable_accesses =
                             generic_fault_loop_gpr_write_through_cache
                             ? generic_gpr_read_count[slot]
@@ -24218,8 +24554,13 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                     generic_has_local_backedge &&
                     !generic_fault_gpr_loop_writeback_safe;
                 const bool generic_chain_abi = !JitLiveCheckedNativeEnabled();
+                // Unlinked blocks always return through memory-authoritative state.
+                // Retain the signal-compatible chain frame, but use the existing
+                // per-block vector cache instead of loading/storing all 16 XMMs.
                 const bool generic_fixed_xmm_chain_abi =
-                    generic_chain_abi && generic_static_gpr_cache;
+                    generic_chain_abi && generic_static_gpr_cache &&
+                    CpuTuning::Frozen().block_linking != 0 &&
+                    !JitLocalXmmDiagnosticEnabled();
                 const bool generic_fixed_xmm_dirty_observer =
                     generic_fixed_xmm_chain_abi &&
                     JitFixedXmmDirtyObserverEnabled();
@@ -24265,12 +24606,12 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                     generic_vector_half_first_read);
                 std::array<bool, 21>
                     generic_cached_vector_half_entry_load_elided{};
-
-
-
-
-
-
+                // A guest CALL is a publication boundary, not a reason to
+                // keep every preceding SIMD value in the machine image. Both
+                // direct-edge and HLE/ABI paths flush the selected cache before
+                // leaving this body, and host-return paths reload it. Let the
+                // normal profitability/liveness analysis cache the arithmetic
+                // before the terminator instead of disabling the whole block.
                 bool generic_vector_cache_eligible = true;
                 std::size_t generic_vector_cache_instruction_limit =
                     generic_scalar_instruction_count;
@@ -24893,9 +25234,9 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                 std::array<const NativeFaultDescriptor*, 2>
                     generic_poll_fault_descriptors{};
                 std::size_t generic_poll_fault_descriptor_count = 0;
-
-
-
+                // Direct memory accesses publish their descriptor through x21.
+                // Preloading two descriptor pointers into cache registers no
+                // longer saves an instruction and only reduces the GPR cache.
                 constexpr bool generic_poll_fault_descriptor_cache_enabled =
                     false;
                 if (generic_poll_fault_descriptor_cache_enabled) {
@@ -24954,8 +25295,18 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                     generic_fault_recovery_base = nullptr;
                 if (generic_fault_cache_recovery_enabled) {
                     auto* const bundle = acquire_descriptor_bundle();
+                    // A dynamic register JMP also reads the return stack on
+                    // its HLE tail path, despite having no memory operand.
+                    // Reserve once: generated pointers and relative offsets
+                    // must remain valid for the lifetime of this bundle.
+                    const std::size_t recovery_descriptor_capacity =
+                        generic_faultable_memory_access_count +
+                        (generic_has_dynamic_control_terminator &&
+                                 !instruction_has_faultable_memory_access(terminator)
+                             ? 1u
+                             : 0u);
                     bundle->recoverable_faults.reserve(
-                        block.instructions.size());
+                        recovery_descriptor_capacity);
                     generic_fault_recovery_base =
                         bundle->recoverable_faults.data();
                 }
@@ -24995,13 +25346,20 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                         }
                     }
                     auto* const bundle = acquire_descriptor_bundle();
-                    assert(bundle->recoverable_faults.size() <
-                           bundle->recoverable_faults.capacity());
+                    if (bundle->recoverable_faults.size() >=
+                        bundle->recoverable_faults.capacity()) {
+                        throw std::logic_error(
+                            "JIT fault recovery descriptor capacity exhausted; "
+                            "refusing to relocate published descriptors");
+                    }
                     bundle->recoverable_faults.emplace_back();
                     NativeFaultRecoveryDescriptor& recovery =
                         bundle->recoverable_faults.back();
-                    recovery.instruction =
-                        *preserve_fault_descriptor(instruction);
+                    // The recovery record owns the full decoded instruction.
+                    // Do not also allocate a plain fault copy, or register this
+                    // address as IrInstruction: it is the tagged/relative recovery
+                    // base, whose layout cannot be restored as contiguous IR.
+                    recovery.instruction = instruction;
                     if (generic_resident_rflags) {
                         assert(recovery.gpr_count < recovery.gpr.size());
                         recovery.gpr[recovery.gpr_count++] = {
@@ -25168,12 +25526,12 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                 };
                 std::array<bool, 32> generic_vector_half_known_zero{};
                 const auto clear_vector_scratch = [&] {
-
-
-
-
-
-
+                    // q31 is shared by many SIMD lowering paths.  Keeping a
+                    // linear "known zero" fact for it is unsafe because those
+                    // paths can overwrite q31 without going through this
+                    // helper.  The architectural upper-half fact below is
+                    // still profitable; only materialize a trustworthy zero
+                    // whenever an actual upper-half clear is required.
                     code->movi(code->v31.b16, 0);
                 };
                 const auto clear_vector_result = [&] {
@@ -25183,10 +25541,10 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                 Xbyak_aarch64::Label skip;
                 Xbyak_aarch64::Label local_loop_body;
                 Xbyak_aarch64::Label scalar_semantic_exit;
-
-
-
-
+                // The generated body always clears x21 before its first guest
+                // operation. Preserve the ABI pair on every external entry;
+                // otherwise an unchecked leaf can corrupt a caller value even
+                // when the block itself has no faultable access.
                 constexpr bool generic_frame_preserves_x21_x22 = true;
                 const bool generic_frame_preserves_extended_gpr_cache =
                     generic_chain_abi ||
@@ -25519,9 +25877,9 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                     }
                     return stores;
                 };
-
-
-
+                // Compatible native edges carry the fixed q-bank directly.
+                // Keep the machine image deliberately stale until a real
+                // observer boundary and accumulate which lows require publish.
                 const auto fixed_xmm_dirty_guest_mask = [&]() {
                     return static_cast<std::uint16_t>(
                         generic_fixed_xmm_block_def_mask |
@@ -25632,10 +25990,10 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                             std::memory_order_relaxed);
                         return;
                     }
-
-
-
-
+                    // This is an observer boundary: HLE, scheduler and
+                    // external code may inspect any architectural XMM value.
+                    // Bounded liveness cannot prove the other fixed-q values
+                    // dead across that boundary, so publish the entire bank.
                     for (std::size_t guest = 0;
                          guest < kStaticResidentVectorHalfCount; ++guest) {
                         code->str(
@@ -25943,11 +26301,11 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                         code->b(diagnostic_done);
 
                         code->L(mismatch);
-
-
-
-
-
+                        // One cold report path per block. Publish every fixed
+                        // low immediately so the mismatching edge is repaired,
+                        // then preserve the full generated-code ABI across the
+                        // diagnostic call. Subsequent edges see state=2 and
+                        // take the cheap full-publish fallback above.
                         (void)emit_publish_fixed_xmm_mask_untracked(0xffffu);
                         EmitJitRelocatablePointer(
                             *code, code->x9,
@@ -26447,13 +26805,13 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                         generic_gpr_live_after_masks[instruction_index];
                     const std::uint16_t preserved =
                         static_cast<std::uint16_t>(live_after & ~defs);
-
-
-
-
-
-
-
+                    // RSP is part of the cross-block pinned ABI, not merely a
+                    // block-local temporary.  A bounded successor liveness
+                    // graph may legitimately stop before the eventual RET;
+                    // allowing that incomplete graph to kill x4 lets an ABI
+                    // helper clobber the pinned stack pointer while the
+                    // memory image remains correct.  The corruption is then
+                    // carried through direct chains until a later epilogue.
                     const std::uint16_t caller_preserved =
                         static_cast<std::uint16_t>(
                             (preserved | kPinnedStackPointerMask) &
@@ -26481,16 +26839,16 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                              ~caller_preserved_by_helper) |
                             (defs & live_after));
                     boundary.reload_vector_mask = vector_defs;
-
-
-
-
-
-
-
-
-
-
+                    // Fixed XMM-low pins are a cross-block ABI, not a
+                    // block-local optimization.  Successor liveness may be a
+                    // bounded or persisted summary and is therefore allowed to
+                    // omit a value which remains resident across several
+                    // blocks before its next use.  A host helper follows
+                    // AAPCS64 and may clobber every q16-q31 register, so every
+                    // fixed pin must survive every selective host call even
+                    // when that helper has no vector operands.  Liveness is
+                    // still exact and useful for the separately allocated,
+                    // block-local upper-YMM cache in q11-q15.
                     if (generic_fixed_xmm_chain_abi &&
                         !helper_abi.preserves_fixed_vectors) {
                         for (std::size_t guest = 0;
@@ -26631,6 +26989,7 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                 const auto emit_jit_pinned_gpr_probe =
                     [&](const std::uint64_t phase, const std::uint64_t rip,
                         const bool has_target, const XReg& target) {
+#if defined(__ANDROID__) && defined(__aarch64__)
                     emit_flush_register_caches();
                     EmitCallArgument(*code, 0, phase);
                     EmitCallArgument(*code, 1, rip);
@@ -26656,6 +27015,7 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                     code->blr(code->x16);
                     emit_reload_native_edge_phase();
                     emit_reload_register_caches(true);
+#endif
                 };
                 const bool generic_deferred_loop_flags =
                     generic_deferred_loop_dec_index !=
@@ -26780,7 +27140,8 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                     };
                 const bool generic_static_source_edge_patch =
                     kStaticSourceEdgePatchCellSupported &&
-                    generic_chain_abi && generic_static_gpr_cache &&
+                    // The fixed-q adapter cannot consume a per-block SIMD cache.
+                    generic_fixed_xmm_chain_abi &&
                     !generic_has_call_terminator &&
                     !generic_has_ret_terminator &&
                     !generic_has_dynamic_control_terminator;
@@ -26893,11 +27254,11 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                         *code, code->x0,
                         reinterpret_cast<std::uint64_t>(edge_slot));
                     if (static_source_patch) {
-
-
-
-
-
+                        // The patch cell may name the shared static-to-resident
+                        // adapter while the validation contract audits the
+                        // selected destination entry stored at edge offset 0.
+                        // Keep the hot chain at one acquire-load, and pay this
+                        // second load only at the bounded safepoint.
                         EmitJitRelocatablePointer(
                             *code, code->x17,
                             reinterpret_cast<std::uint64_t>(edge_slot));
@@ -26936,10 +27297,10 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                         *code, code->x17,
                         reinterpret_cast<std::uint64_t>(observer_target));
                     code->blr(code->x17);
-
-
-
-
+                    // The machine image was made authoritative before the
+                    // observer call.  This path always returns to RunGuest, so
+                    // reloading every cache only for the common epilogue to
+                    // write it back again is both redundant and expensive.
                     EmitCallArgument(*code, 9, target);
                     g_jit_static_published_state_exit_sites.fetch_add(
                         1, std::memory_order_relaxed);
@@ -26997,6 +27358,14 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                     } else {
                         emit_epilogue_restore();
                     }
+                    if (static_source_patch) {
+                        // The patch cell may select the resident adapter, whose
+                        // private ABI requires the edge in x17. Load it after
+                        // cache publication, which may itself use scratch regs.
+                        generic_literal_pool.EmitLoad(
+                            *code, code->x17,
+                            reinterpret_cast<std::uint64_t>(edge_slot));
+                    }
                     code->br(code->x16);
                     code->L(fallback);
                     emit_epilogue_return(target);
@@ -27010,10 +27379,10 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                         return false;
                     }
 
-
-
-
-
+                    // A guard can leave in the middle of a T2 region.  Publish
+                    // the complete architectural image before selecting any
+                    // destination ABI; this is deliberately the same state
+                    // boundary as the old RunGuest side exit.
                     emit_materialize_pending_fault_flags();
                     emit_flush_register_caches();
                     EmitCallArgument(*code, 9, target);
@@ -27062,10 +27431,10 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                     code->cbz(code->x0, fallback);
                     code->mov(code->x9, code->x0);
 
-
-
-
-
+                    // Reacquire both cells after the witness audit.  Publication
+                    // writes resident_target before target; withdrawal clears
+                    // resident_target before target, so equality here rejects a
+                    // racing replacement or withdrawal without entering it.
                     EmitJitRelocatablePointer(
                         *code, code->x17,
                         reinterpret_cast<std::uint64_t>(edge_slot));
@@ -27420,9 +27789,9 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                         reinterpret_cast<std::uint64_t>(
                             &ValidateObservedDirectTargetAtSafepoint));
                     code->blr(code->x17);
-
-
-
+                    // x22 is callee-saved and the pre-call flush already made
+                    // the complete guest image authoritative.  Exit directly
+                    // instead of reloading and immediately flushing it again.
                     g_jit_computed_published_state_exit_sites.fetch_add(
                         1, std::memory_order_relaxed);
                     emit_epilogue_after_published_state(code->x22);
@@ -27832,9 +28201,9 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                 const auto emit_publish_fault_ir =
                     [&](const LsxDecodedOp& ir,
                         const bool synchronize_caches = true) {
-
-
-
+                    // Helpers observe the machine image and may clobber
+                    // caller-saved cache registers.  Make dirty write-back
+                    // caches authoritative before entering an ABI boundary.
                     if (synchronize_caches) {
                         emit_flush_register_caches();
                     }
@@ -29495,9 +29864,9 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                     EmitNativeFrameEntry(*code, generic_frame_layout);
                 }
                 const auto emit_resident_block_initialization = [&]() {
-
-
-
+                    // x21 is the async-signal-safe current fault descriptor.
+                    // Every direct faultable access replaces it immediately
+                    // before touching guest memory.
                     if (!generic_signal_fault_sidecar_enabled) {
                         code->mov(code->x21, 0);
                     }
@@ -29528,11 +29897,11 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                     if (generic_gpr_body_cache_aware) {
                         emit_reload_gpr_cache(false, true);
                     } else {
-
-
-
-
-
+                        // A static-ABI predecessor owns the pinned values on
+                        // this entry.  Publish them once so a body which still
+                        // uses the machine image sees the exact guest state.
+                        // Normal/external entry is already memory-authoritative
+                        // and must not pay the same 16-load/16-store envelope.
                         emit_publish_static_gpr_pins();
                     }
                     if (generic_full_adaptive_gpr_chain) {
@@ -29599,13 +29968,13 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                     XReg value;
                     bool direct_pin = false;
                 };
-
-
-
-
-
-
-
+                // The selected instruction families consume only the low
+                // architectural width.  A low 8/16-bit view can therefore
+                // remain in its whole pinned host register: arithmetic,
+                // logical and variable-shift operations naturally preserve
+                // the required low bits, while their width-aware flag paths
+                // discard the rest.  High-8 views still materialize because
+                // their payload starts at bit 8.
                 const auto plan_scalar_modulo_read = [&]
                     (const LsxDecodedOp& ir,
                      const LsxOperandRecord& operand,
@@ -31667,11 +32036,14 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                             direct_ready =
                                 direct_ready && destination_cache >= 0;
 
-                            const bool vex_memory_zero_merge =
-                                vex_form && ir.operand_count == 2;
+                            // Both legacy and VEX memory loads zero unused XMM lanes.
+                            // Register forms instead merge their architectural source.
+                            const bool memory_zero_merge =
+                                ir.operands[ir.operand_count - 1].type ==
+                                    X86_OPERAND_TYPE_MEMORY;
                             int merge_cache = -1;
                             if (direct_ready &&
-                                !vex_memory_zero_merge) {
+                                !memory_zero_merge) {
                                 const auto& merge_operand =
                                     vex_form ? ir.operands[1]
                                              : ir.operands[0];
@@ -31739,7 +32111,7 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                                         static_cast<std::uint32_t>(
                                             destination_cache);
                                     if (direct_address.has_value() &&
-                                        vex_memory_zero_merge &&
+                                        memory_zero_merge &&
                                         is_double) {
                                         code->ldr(
                                             DReg{destination_host},
@@ -31752,7 +32124,7 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                                         destination_loaded_directly = true;
                                     } else if (
                                         direct_address.has_value() &&
-                                        vex_memory_zero_merge) {
+                                        memory_zero_merge) {
                                         code->ldr(
                                             SReg{destination_host},
                                             Xbyak_aarch64::ptr(
@@ -31784,7 +32156,7 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                                                 direct_address
                                                     ->displacement));
                                     } else if (
-                                        vex_memory_zero_merge &&
+                                        memory_zero_merge &&
                                         is_double) {
                                         code->ldr(
                                             DReg{destination_host},
@@ -31792,7 +32164,7 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                                                 code->x14));
                                         destination_loaded_directly = true;
                                     } else if (
-                                        vex_memory_zero_merge) {
+                                        memory_zero_merge) {
                                         code->ldr(
                                             SReg{destination_host},
                                             Xbyak_aarch64::ptr(
@@ -31823,7 +32195,7 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                                     static_cast<std::uint32_t>(
                                         destination_cache);
                                 if (!destination_loaded_directly &&
-                                    vex_memory_zero_merge) {
+                                    memory_zero_merge) {
                                     code->movi(
                                         VReg16B{destination_host}, 0);
                                 } else if (
@@ -31900,7 +32272,9 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                                               ir, ir.operands[1], code->q4,
                                               code->q5, merge_width) &&
                                           merge_width == 16;
-                            } else if (vex_form) {
+                            } else if (vex_form ||
+                                       ir.operands[ir.operand_count - 1].type ==
+                                           X86_OPERAND_TYPE_MEMORY) {
                                 clear_vector_result();
                                 code->orr(
                                     code->v4.b16, code->v0.b16,
@@ -33246,11 +33620,11 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                         const auto emit_float_lane = [&](const VReg4S& lhs,
                                                          const VReg4S& rhs) {
                             if (TieredJitEnabled()) {
-
-
-
-
-
+                                // SSE packed-single arithmetic is already
+                                // lane-wise binary32.  Keeping it in NEON
+                                // avoids eight widen/operate/narrow
+                                // instructions and also avoids double
+                                // rounding on the optimized tiers.
                                 emit_float_operation(lhs, lhs, rhs);
                                 return;
                             }
@@ -37629,9 +38003,9 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                         };
                         bool written = false;
                         if (source_plan->direct_pin) {
-
-
-
+                            // The destination pin is also the architectural
+                            // lhs.  Consume its old value for flags before the
+                            // result is committed back into the same pin.
                             emit_unary_status();
                             written = emit_write_operand(
                                 ir, destination, code->x12);
@@ -38359,10 +38733,10 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                                     });
                                 }
                             };
-
-
-
-
+                            // A register-register operation cannot fault.  When
+                            // lhs aliases the cached destination, synthesize
+                            // flags before publishing x12 so lhs remains the
+                            // original architectural input without a shuttle.
                             if (lhs_plan->direct_pin) {
                                 emit_nonadc_status();
                                 emitted = emit_write_operand(
@@ -38440,9 +38814,9 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                                     direct_source_count;
                             }
                             const bool compare = mnemonic == X86_MNEMONIC_CMP;
-
-
-
+                            // Tier0 kind 9 only shortcuts the terminal Jcc.
+                            // The producer still publishes exact architectural
+                            // RFLAGS here; no deferred recipe crosses an edge.
                             const bool fuse_branch =
                                 fused_compare_kind != 0 &&
                                 fused_compare_kind != 9;
@@ -39319,10 +39693,10 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                         }
                         if (emitted) {
                             code->sub(code->x10, code->x10, 8);
-
-
-
-
+                            // The stack store is a direct faultable guest access,
+                            // not an ABI boundary.  Keep the cached register map
+                            // live and let the signal sidecar reconstruct the
+                            // pre-instruction state if the store faults.
                             emit_publish_fault_ir_fast(ir);
                             code->str(code->x12, Xbyak_aarch64::ptr(code->x10));
                             close_signal_fault_site();
@@ -39336,9 +39710,9 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                         if (emitted) {
                             emit_publish_fault_ir_fast(ir);
                             code->ldr(code->x12, Xbyak_aarch64::ptr(code->x10));
-
-
-
+                            // POP r/m may perform a second faultable access while
+                            // publishing its destination; do not let that access
+                            // inherit the stack-load sidecar range.
                             close_signal_fault_site();
                             code->add(code->x10, code->x10, 8);
                             emitted = emit_write_implicit_gpr(
@@ -40059,7 +40433,7 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                     if (generic_has_dynamic_control_terminator) {
                         Xbyak_aarch64::Label dynamic_slow_semantic;
                         Xbyak_aarch64::Label dynamic_target_ready;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                         const std::uint64_t dynamic_hle_slab_base =
                             executor_jit_ensure_hle_thunk_slab();
                         const std::uint64_t dynamic_hle_slab_size =
@@ -40340,12 +40714,12 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                                generic_has_call_terminator) {
                         if (generic_has_call_terminator) {
                             if (generic_has_nonleaf_hle_call) {
-
-
-
-
-
-
+                                // A full HLE bridge consumes the authoritative
+                                // machine image.  Never carry pinned guest GPRs
+                                // across its PLT edge; publish through the
+                                // ordinary dispatcher epilogue instead.  This
+                                // decision is made while compiling the block,
+                                // so the generated path has no HLE lookup.
                                 emit_epilogue_return_reg(code->x10);
                             } else if (generic_has_dynamic_control_terminator &&
                                 emit_computed_edge_tail(code->x10)) {
@@ -40516,14 +40890,16 @@ Arm64BlockEntry NativeSegmentDepot::EmitNativeControlFlowBlock(
                         JitLiveCheckedNativeEnabled();
                     if (generic_chain_abi && entry != nullptr) {
                         if (static_gpr_entry_out != nullptr &&
-                            generic_static_gpr_entry_offset != 0) {
+                            generic_static_gpr_entry_offset != 0 &&
+                            !JitMemoryEdgesDiagnosticEnabled()) {
                             *static_gpr_entry_out =
                                 reinterpret_cast<Arm64BlockEntry>(
                                     reinterpret_cast<std::uintptr_t>(entry) +
                                     generic_static_gpr_entry_offset);
                         }
                         if (full_gpr_entry_out != nullptr &&
-                            generic_full_gpr_entry_offset != 0) {
+                            generic_full_gpr_entry_offset != 0 &&
+                            !JitMemoryEdgesDiagnosticEnabled()) {
                             *full_gpr_entry_out =
                                 reinterpret_cast<Arm64BlockEntry>(
                                     reinterpret_cast<std::uintptr_t>(entry) +
@@ -40780,7 +41156,7 @@ Arm64BlockEntry NativeSegmentDepot::EmitInterpreterBridge(const LsxDecodedRegion
     code->blr(code->x17);
     LeaveNativeLeafCall(*code);
     code->ret();
-    code->ready();
+    FinalizeNativeCodeDraft(*code);
     const std::size_t code_size = code->getSize();
     auto* entry = CommitCode(std::move(code));
     RegisterJitHelperPerfSymbol(reinterpret_cast<const void*>(entry), code_size, block);
@@ -40804,8 +41180,8 @@ void JitThreadName(const std::span<char> output) {
     }
     char* const out = output.data();
     const std::size_t size = output.size();
-#ifdef __ANDROID__
-    std::array<char, 16> kernel_name{};
+#if defined(__ANDROID__) || defined(__APPLE__)
+    std::array<char, 64> kernel_name{};
     if (pthread_getname_np(pthread_self(), kernel_name.data(),
                            kernel_name.size()) == 0) {
         std::snprintf(out, size, "%s", kernel_name.data());
@@ -41639,6 +42015,25 @@ std::uint64_t GuestStackSlotStride(const LsxStackReservoir& arena) noexcept {
     const auto bounded_budget =
         std::clamp(shared_budget, kStackSlotFloor, kStackSlotCeiling);
     return bounded_budget & ~std::uint64_t{0xf};
+}
+
+// A locally allocated reservoir stays owned by this runtime for its lifetime.
+// Imported guest VMAs have allocation == nullptr and must keep the normal VMA
+// validation and page-owner fault route. Only currently borrowed windows qualify.
+bool ContainsActiveOwnedGuestStackSpan(const LsxStackReservoir& arena,
+                                      const std::uint64_t address,
+                                      const std::size_t bytes) noexcept {
+    if (arena.allocation == nullptr || arena.low != arena.allocation ||
+        arena.active_leases == 0 || bytes == 0) {
+        return false;
+    }
+    const auto low = reinterpret_cast<std::uint64_t>(arena.low);
+    const auto top = reinterpret_cast<std::uint64_t>(arena.top);
+    if (top <= low) return false;
+    const auto stride = GuestStackSlotStride(arena);
+    if (stride == 0 || arena.active_leases > (top - low) / stride) return false;
+    const auto active_low = top - arena.active_leases * stride;
+    return address >= active_low && address < top && bytes <= top - address;
 }
 
 LsxStackLease BorrowGuestStackWindow() {
@@ -42511,7 +42906,16 @@ bool ReadGuestBytesChecked(const std::uint64_t guest_address, void* destination,
     if (!Lsx4::Translation::IsAddressRangeRepresentable(guest_address, byte_count)) {
         return false;
     }
-#ifdef __ANDROID__
+#if defined(LSX4_APPLE_RUNTIME)
+    if (ContainsActiveOwnedGuestStackSpan(
+            LocalGuestStackReservoir(), guest_address, byte_count)) {
+        std::memmove(destination, reinterpret_cast<const void*>(guest_address),
+                     byte_count);
+        return true;
+    }
+#endif
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    // Owned VMA accesses must preserve the common guest page-fault route.
     return g_jit_stable_guest_reads
                ? ExecutorJitReadGuestBytesStable(guest_address, destination, byte_count)
                : ExecutorJitReadGuestBytes(guest_address, destination, byte_count);
@@ -42533,11 +42937,20 @@ bool ReadGuestBytesForHostInspection(
         return false;
     }
 #ifdef __ANDROID__
-
-
-
-
+    // Classifiers, signature checks and HLE probes consume guest-controlled
+    // addresses outside the synchronous JIT memory contract.  The stable
+    // reader validates the complete mapping before copying, so an unmapped
+    // indirect target remains a cold miss instead of becoming a host fault.
     return ExecutorJitReadGuestBytesStable(
+        guest_address, destination, byte_count);
+#elif defined(LSX4_APPLE_RUNTIME)
+    // Reuse Android's validated mapping route for hot guest PLT inspections.
+    // Apple also inspects generated host-side HLE stubs outside guest VMAs;
+    // retain the non-faulting Mach reader for those and unknown addresses.
+    if (ExecutorJitReadGuestBytesStable(guest_address, destination, byte_count)) {
+        return true;
+    }
+    return Lsx4::Translation::ReadProcessGuestMemory(
         guest_address, destination, byte_count);
 #else
     return Lsx4::Translation::ReadProcessGuestMemory(
@@ -42566,7 +42979,14 @@ bool WriteGuestBytesChecked(const std::uint64_t guest_address,
 #endif
         return false;
     }
-#ifdef __ANDROID__
+#if defined(LSX4_APPLE_RUNTIME)
+    if (ContainsActiveOwnedGuestStackSpan(
+            LocalGuestStackReservoir(), guest_address, byte_count)) {
+        std::memmove(reinterpret_cast<void*>(guest_address), source, byte_count);
+        return true;
+    }
+#endif
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     return ExecutorJitWriteGuestBytes(guest_address, source, byte_count);
 #else
     return Lsx4::Translation::WriteProcessGuestMemory(
@@ -43400,6 +43820,8 @@ bool IsWholeVectorTransferMnemonic(const X86Mnemonic mnemonic) {
         X86_MNEMONIC_VMOVDQU32, X86_MNEMONIC_VMOVDQU64,
         X86_MNEMONIC_VLDDQU, X86_MNEMONIC_MOVNTDQ,
         X86_MNEMONIC_VMOVNTDQ, X86_MNEMONIC_VMOVNTDQA,
+        X86_MNEMONIC_MOVNTPS, X86_MNEMONIC_MOVNTPD,
+        X86_MNEMONIC_VMOVNTPS, X86_MNEMONIC_VMOVNTPD,
     };
     return std::ranges::find(transfers, mnemonic) != transfers.end();
 }
@@ -46020,6 +46442,23 @@ bool CanExecuteVectorInstruction(const LsxDecodedOp& ir) {
     };
 
     switch (mnemonic) {
+    case X86_MNEMONIC_MOVNTPS:
+    case X86_MNEMONIC_MOVNTPD:
+    case X86_MNEMONIC_VMOVNTPS:
+    case X86_MNEMONIC_VMOVNTPD:
+    {
+        const bool vex = mnemonic == X86_MNEMONIC_VMOVNTPS ||
+                         mnemonic == X86_MNEMONIC_VMOVNTPD;
+        // PS4 streaming stores carry a cache hint, not an FP conversion.
+        // Use the same coherent store/fence machinery as MOVNTDQ; admit
+        // only the legacy/VEX widths actually represented by this runtime.
+        const auto width = ir.operands[0].size;
+        return ir.operand_count == 2 && is_memory(0) && is_vector(1) &&
+               (width == 128 || (vex && width == 256)) &&
+               ir.operands[1].size == width &&
+               ir.decoded.encoding == (vex ? X86_INSTRUCTION_ENCODING_VEX
+                                            : X86_INSTRUCTION_ENCODING_LEGACY);
+    }
     case X86_MNEMONIC_MOVAPS:
     case X86_MNEMONIC_MOVAPD:
     case X86_MNEMONIC_MOVUPS:
@@ -47863,17 +48302,11 @@ std::uint64_t X87ConvertToSignedInteger(const X87Extended& value,
                           ? lower : lower + 1.0L;
         }
     }
-    const long double minimum =
-        size == 16 ? static_cast<long double>(std::numeric_limits<std::int16_t>::min())
-                   : size == 32
-                         ? static_cast<long double>(std::numeric_limits<std::int32_t>::min())
-                         : static_cast<long double>(std::numeric_limits<std::int64_t>::min());
-    const long double maximum =
-        size == 16 ? static_cast<long double>(std::numeric_limits<std::int16_t>::max())
-                   : size == 32
-                         ? static_cast<long double>(std::numeric_limits<std::int32_t>::max())
-                         : static_cast<long double>(std::numeric_limits<std::int64_t>::max());
-    if (rounded < minimum || rounded > maximum) {
+    // Exact half-open limits also work when host long double is binary64.
+    // Converting INT64_MAX to that format rounds up to the invalid +2^63.
+    const long double exclusive_limit =
+        size == 16 ? 0x1p15L : size == 32 ? 0x1p31L : 0x1p63L;
+    if (rounded < -exclusive_limit || rounded >= exclusive_limit) {
         return X87IntegerIndefinite(size);
     }
     const std::uint64_t bits = static_cast<std::uint64_t>(static_cast<std::int64_t>(rounded));
@@ -49001,9 +49434,9 @@ bool TryExecutePs5FsTrapReturnBlock(
                 std::span{bytes}.subspan(4, fs_store.size()),
                 fs_store) &&
             bytes[16] == 0xcd && bytes[17] == 0x45) {
-
-
-
+            // Kyty patches the fs store through ud2 to "pop rbp; ret".
+            // From the function entry the prologue and epilogue cancel,
+            // so the exact equivalent is a single guest return.
             next_rip = Pop64(state);
             return true;
         }
@@ -49193,6 +49626,10 @@ bool CanInterpretInstruction(const LsxDecodedOp& ir) {
     case X86_MNEMONIC_VMOVDQU32:
     case X86_MNEMONIC_VMOVDQU64:
     case X86_MNEMONIC_VLDDQU:
+    case X86_MNEMONIC_MOVNTPS:
+    case X86_MNEMONIC_MOVNTPD:
+    case X86_MNEMONIC_VMOVNTPS:
+    case X86_MNEMONIC_VMOVNTPD:
     case X86_MNEMONIC_MOVNTDQ:
     case X86_MNEMONIC_VMOVNTDQ:
     case X86_MNEMONIC_VMOVNTDQA:
@@ -49780,11 +50217,19 @@ bool IsJitHleThunkAddressCandidate(const std::uint64_t thunk) {
     if (thunk == 0) {
         return false;
     }
-#if defined(__ANDROID__) && !defined(LSX4_PS5_DESKTOP_PATH)
+#if (defined(__ANDROID__) && !defined(LSX4_PS5_DESKTOP_PATH)) || defined(LSX4_APPLE_RUNTIME)
     const std::uint64_t slab_base = executor_jit_hle_thunk_slab_base();
     const std::uint64_t slab_size = executor_jit_hle_thunk_slab_size();
     if (slab_base != 0 && slab_size != 0 && thunk >= slab_base &&
         thunk - slab_base < slab_size) {
+        return true;
+    }
+#endif
+#if defined(LSX4_APPLE_RUNTIME)
+    // Mach-O native HLE wrappers may be below 1 TiB and outside the thunk
+    // slab. Admit the owning image for lookup; the registered HLE resolver
+    // still decides whether this address is a callable host boundary.
+    if (Lsx4::Translation::IsProcessImageMemory(thunk, 1)) {
         return true;
     }
 #endif
@@ -49985,7 +50430,7 @@ std::uint64_t InterpretDecodedInstructionScoped(LsxMachineImage* state,
         }
         return result;
     } catch (const GuestMemoryAccessException& e) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         if (state != nullptr && ir != nullptr &&
             CpuTuning::Frozen().memory_exceptions != 0) {
             state->rip_or_exit = ir->guest_rip;
@@ -50577,6 +51022,10 @@ std::uint64_t InterpretDecodedInstructionCore(LsxMachineImage* state,
     case X86_MNEMONIC_VMOVDQU32:
     case X86_MNEMONIC_VMOVDQU64:
     case X86_MNEMONIC_VLDDQU:
+    case X86_MNEMONIC_MOVNTPS:
+    case X86_MNEMONIC_MOVNTPD:
+    case X86_MNEMONIC_VMOVNTPS:
+    case X86_MNEMONIC_VMOVNTPD:
     case X86_MNEMONIC_MOVNTDQ:
     case X86_MNEMONIC_VMOVNTDQ:
     case X86_MNEMONIC_VMOVNTDQA:
@@ -51692,7 +52141,7 @@ LsxDecodedRegion DecodeGuestBasicRegion(const std::uint64_t guest_rip, const std
     while (remaining != 0) {
         --remaining;
         std::array<std::uint8_t, X86_MAX_INSTRUCTION_LENGTH> decode_bytes{};
-        const bool have_decode_bytes = ReadGuestBytesChecked(
+        const bool have_decode_bytes = ReadGuestBytesForHostInspection(
             block.end_rip, decode_bytes.data(), decode_bytes.size());
         LsxDecodedOp operation{};
         const ByteLensResult lens_result =
@@ -54498,9 +54947,10 @@ std::uint64_t ConvertRoundedScalarToInteger(const double rounded, const std::uin
         return outside ? indefinite
                        : static_cast<std::uint32_t>(static_cast<std::int32_t>(rounded));
     }
-    const auto extended = static_cast<long double>(rounded);
-    const bool outside = extended < std::numeric_limits<std::int64_t>::min() ||
-                         extended > std::numeric_limits<std::int64_t>::max();
+    // Apple arm64 long double is binary64: converting INT64_MAX rounds it
+    // up to +2^63. Use exactly representable, half-open bounds so that value
+    // returns x86 integer-indefinite instead of reaching an undefined C++ cast.
+    const bool outside = rounded < -0x1p63 || rounded >= 0x1p63;
     if (outside) {
         return indefinite;
     }
@@ -54715,9 +55165,9 @@ void ApplyPackedReciprocalEstimate(const PackedReciprocalPlan& plan) {
                 !std::isfinite(exact) || exact == 0.0f) {
                 return exact;
             }
-
-
-
+            // RCP*/RSQRT* are estimate instructions. Approximate modes retain
+            // a bounded mantissa instead of paying for an exact scalar divide;
+            // Relaxed intentionally retains fewer bits and also enables fusion.
             const std::uint32_t retained_mantissa =
                 accuracy == CpuTuning::FpAccuracyMode::Relaxed ? 9u : 12u;
             const std::uint32_t discarded = 23u - retained_mantissa;
@@ -55118,6 +55568,943 @@ std::string RenderSelfTestFailure(const std::string_view detail) {
     return document.dump();
 }
 
+bool ExerciseIndirectEdgeCacheLifetime() {
+    // More colliding destinations than either native PIC can hold. Repeated
+    // misses must reuse their original edge, including under cold contention.
+    RetiringTranslationRuntime backend;
+    constexpr std::size_t targets = 40;
+    constexpr std::uint64_t base = 0x800400000ull;
+    for (const bool is_return : {false, true}) {
+        IndirectEdgeFanout site(&backend, base - 0x1000, is_return);
+        std::array<OutboundEdgeState*, targets> original{};
+        for (unsigned round = 0; round < 16; ++round) {
+            for (std::size_t i = 0; i < targets; ++i) {
+                auto* edge = BindIndirectEdgeFanout(&site, base + i * 0x20);
+                if (!edge) return false;
+                if (round == 0) original[i] = edge;
+                else if (edge != original[i]) return false;
+            }
+        }
+        site.Retire();
+        if (BindIndirectEdgeFanout(&site, base) != nullptr) return false;
+
+        IndirectEdgeFanout shared(&backend, base - 0x2000, is_return);
+        std::array<std::array<OutboundEdgeState*, targets>, 4> concurrent{};
+        std::array<std::jthread, 4> threads;
+        std::atomic<unsigned> ready{0};
+        for (std::size_t worker = 0; worker < threads.size(); ++worker) {
+            threads[worker] = std::jthread([&, worker] {
+                ready.fetch_add(1, std::memory_order_release);
+                while (ready.load(std::memory_order_acquire) != threads.size())
+                    std::this_thread::yield();
+                for (std::size_t i = 0; i < targets; ++i)
+                    concurrent[worker][i] = BindIndirectEdgeFanout(&shared, base + i * 0x20);
+            });
+        }
+        for (auto& thread : threads) thread.join();
+        for (std::size_t i = 0; i < targets; ++i) {
+            if (!concurrent[0][i]) return false;
+            for (std::size_t worker = 1; worker < threads.size(); ++worker)
+                if (concurrent[worker][i] != concurrent[0][i]) return false;
+        }
+    }
+    return true;
+}
+
+bool NativeSegmentDepot::ExerciseFaultRecoveryCapacity(
+    std::uint8_t* const storage, const std::size_t storage_bytes) {
+    if (storage == nullptr || storage_bytes < 2048u) return false;
+    const ScopedJitSelfTestProductionDirect production_direct_scope;
+    const auto exercise = [&](const bool mixed_plain) {
+        EncodedX64Fixture program;
+        constexpr std::size_t prefix_count = 64;
+        for (std::size_t i = 0; i < prefix_count; ++i)
+            program.Instruction({0x49, 0x83, 0xc0, 0x01}); // add r8, 1
+        program.Instruction({0x48, 0x8b, 0x07});        // mov rax, [rdi]
+        if (mixed_plain)
+            program.Instruction({0x0f, 0xae, 0x5f, 0x10}); // stmxcsr [rdi+16]
+        const auto bytes = program
+            .Instruction({0x4c, 0x01, 0xc0})             // add rax, r8
+            .Instruction({0x48, 0x89, 0x47, 0x08})       // mov [rdi+8], rax
+            .Instruction({0xff, 0xe3})                   // jmp rbx
+            .Finish();
+        std::memcpy(storage, bytes.data(), bytes.size());
+        const std::size_t instruction_count = prefix_count + 4u + (mixed_plain ? 1u : 0u);
+        LsxDecodedRegion region = DecodeGuestBasicRegion(
+            reinterpret_cast<std::uint64_t>(storage), instruction_count);
+        if (region.HasDecodeFailure() || region.instructions.size() != instruction_count)
+            return false;
+        // Force owned overflow storage without changing any visible operand. The
+        // generated recovery copy must keep it after the decoded region is freed.
+        region.instructions[prefix_count].operands[LsxOperandStorage::InlineCapacity] = {};
+        const auto* const source_operands = region.instructions[prefix_count].operands.data();
+        const std::uint64_t load_rip = region.instructions[prefix_count].guest_rip;
+        const std::uint64_t jump_rip = region.instructions.back().guest_rip;
+        const std::size_t bundles_before = native_descriptor_bundles_.size();
+        Arm64BlockEntry direct = nullptr;
+        bool chain_abi = false;
+        const Arm64BlockEntry entry = EmitNativeControlFlowBlock(
+            region, nullptr, &direct, nullptr, nullptr, nullptr, &chain_abi);
+        if (entry == nullptr || direct == nullptr || !chain_abi ||
+            native_descriptor_bundles_.size() != bundles_before + 1u)
+            return false;
+        const auto& bundle = *native_descriptor_bundles_.back();
+        const auto& recovery = bundle.recoverable_faults;
+        // Two native memory operations plus the register JMP's HLE stack read.
+        // STMXCSR adds one pre-counted memory op but publishes a plain descriptor.
+        const bool capacity_ok = recovery.size() == 3u &&
+            recovery.capacity() == (mixed_plain ? 4u : 3u);
+        const bool plain_capacity_ok = mixed_plain
+            ? bundle.faults.size() == 1u && bundle.faults.capacity() == instruction_count
+            : bundle.faults.empty() && bundle.faults.capacity() == 0u;
+        std::fprintf(stderr,
+            "[JIT_RECOVERY_OWNERSHIP_TEST] mixed=%u instructions=%zu faultSize=%zu "
+            "faultCapacity=%zu faultBytes=%zu oldFaultBytes=%zu recoveryBytes=%zu\n",
+            mixed_plain, instruction_count, bundle.faults.size(), bundle.faults.capacity(),
+            bundle.faults.capacity() * sizeof(LsxDecodedOp), instruction_count * sizeof(LsxDecodedOp),
+            recovery.capacity() * sizeof(NativeFaultRecoveryDescriptor));
+        std::fprintf(stderr,
+            "[JIT_RECOVERY_CAPACITY_TEST] instructions=%zu descriptors=%zu capacity=%zu "
+            "reservedBytes=%zu allInstructionBytes=%zu\n",
+            region.instructions.size(), recovery.size(), recovery.capacity(),
+            recovery.capacity() * sizeof(NativeFaultRecoveryDescriptor),
+            region.instructions.size() * sizeof(NativeFaultRecoveryDescriptor));
+        if (recovery.size() != 3u) return false;
+        const auto* const base = recovery.data();
+        const auto* const load = std::addressof(recovery[0]);
+        const auto* const jump = std::addressof(recovery[2]);
+        const auto load_publication =
+            reinterpret_cast<std::uintptr_t>(load) | kNativeFaultRecoveryTag;
+        const auto jump_publication =
+            reinterpret_cast<std::uintptr_t>(base) +
+            2u * sizeof(NativeFaultRecoveryDescriptor) + kNativeFaultRecoveryTag;
+        const bool publication_ok =
+            load->instruction.guest_rip == load_rip && jump->instruction.guest_rip == jump_rip &&
+            FaultDescriptorFromPublication(load_publication) == &load->instruction &&
+            FaultDescriptorFromPublication(jump_publication) == &jump->instruction &&
+            load->gpr_count != 0 && jump->gpr_count != 0 &&
+            load->instruction.operands.data() != source_operands;
+
+        // Recovery pointers carry cache maps and a 464-byte stride. Native-cache
+        // relocation must never pretend that their base/tag is ordinary 200-byte
+        // IR. Plain helper publication retains its independently registered copy.
+        bool persistent_ok = true;
+        for (const auto& descriptor : recovery) {
+            JitNativeRelocation relocation{};
+            const auto address = reinterpret_cast<std::uint64_t>(&descriptor);
+            persistent_ok &= !ClassifyPersistentDescriptorRelocation(address, region, relocation);
+            persistent_ok &= !ClassifyPersistentDescriptorRelocation(
+                address | kNativeFaultRecoveryTag, region, relocation);
+        }
+        const NativeFaultDescriptor* plain = nullptr;
+        if (mixed_plain) {
+            if (bundle.faults.empty()) return false;
+            plain = std::addressof(bundle.faults.front());
+            JitNativeRelocation relocation{};
+            const auto address = reinterpret_cast<std::uint64_t>(plain);
+            persistent_ok &= FaultDescriptorFromPublication(address) == plain &&
+                ClassifyPersistentDescriptorRelocation(address, region, relocation) &&
+                relocation.kind == JitNativeRelocationKind::IrInstruction &&
+                relocation.target_index == prefix_count + 1u && relocation.addend == 0 &&
+                plain->guest_rip == region.instructions[prefix_count + 1u].guest_rip &&
+                plain != &load->instruction;
+        }
+
+        constexpr std::uint64_t target = 0x800091230ull;
+        auto* const memory = reinterpret_cast<std::uint64_t*>(storage + 1024u);
+        memory[0] = 1234; memory[1] = 0; memory[2] = 0;
+        LsxMachineImage initial{};
+        initial.mxcsr = 0x1f80u;
+        initial.rflags = 0x202u;
+        WriteGuestGpr64(initial, LsxGpr::R8, 7);
+        WriteGuestGpr64(initial, LsxGpr::Rbx, target);
+        WriteGuestGpr64(initial, LsxGpr::Rdi, reinterpret_cast<std::uint64_t>(memory));
+        auto expected = initial;
+        auto actual = initial;
+        const std::uint64_t expected_next = InterpretDecodedRegion(&expected, &region);
+        const std::uint64_t expected_store = memory[1];
+        const std::uint64_t expected_control_store = memory[2];
+        memory[1] = 0; memory[2] = 0;
+        std::uint64_t actual_next = 0;
+        const bool abi_ok = InvokeGeneratedCodeWithAbiCanaries(entry, actual, actual_next);
+        const bool guest_ok =
+            abi_ok && expected_next == target && actual_next == target &&
+            memory[0] == 1234 && memory[1] == expected_store &&
+            memory[1] == 1234u + 7u + prefix_count &&
+            memory[2] == expected_control_store &&
+            (!mixed_plain || memory[2] == initial.mxcsr) &&
+            CheckedNativeStateMatches(actual, expected);
+
+        // Exact replay must survive the original region's operand storage being
+        // destroyed. Use its retained load descriptor to recover a rejected read.
+        region.instructions.clear();
+        region.instructions.shrink_to_fit();
+        auto replay = initial;
+        WriteGuestGpr64(replay, LsxGpr::Rdi, 1);
+        WriteGuestGpr64(replay, LsxGpr::Rax, ~std::uint64_t{0});
+        replay.native_fault_ir = load_publication;
+        auto replay_expected = replay;
+        WriteGuestGpr64(replay_expected, LsxGpr::Rax, 0);
+        replay_expected.rip_or_exit = load_rip + 3u;
+        replay_expected.native_fault_ir = 0;
+        std::uint64_t continuation = 0;
+        const bool replay_ok =
+            recovery.data() == base &&
+            TryReplayIgnoredBadAccess(replay, FaultDescriptorFromPublication(load_publication),
+                                      1, false, continuation) &&
+            continuation == load_rip + 3u &&
+            replay.rip_or_exit == continuation && replay.native_fault_ir == 0 &&
+            CheckedNativeStateMatches(replay, replay_expected);
+        bool plain_lifetime_ok = true;
+        if (plain != nullptr) {
+            memory[2] = 0;
+            auto plain_state = initial;
+            const auto next = InterpretDecodedInstruction(&plain_state, plain);
+            plain_lifetime_ok = next == 0 &&
+                memory[2] == initial.mxcsr;
+        }
+        std::fprintf(stderr,
+            "[JIT_RECOVERY_CAPACITY_TEST] capacity=%u publication=%u guest=%u replay=%u\n",
+            capacity_ok, publication_ok, guest_ok, replay_ok);
+        std::fprintf(stderr,
+            "[JIT_RECOVERY_OWNERSHIP_TEST] mixed=%u plainCapacity=%u persistent=%u plainLifetime=%u\n",
+            mixed_plain, plain_capacity_ok, persistent_ok, plain_lifetime_ok);
+        return capacity_ok && plain_capacity_ok && publication_ok && persistent_ok &&
+            guest_ok && replay_ok && plain_lifetime_ok;
+    };
+    const bool pure_ok = exercise(false);
+    const bool mixed_ok = exercise(true);
+    return pure_ok && mixed_ok;
+}
+
+struct SemanticFixtureAllocationState { bool fail{}; };
+template<class T> struct SemanticFixtureAllocator {
+    using value_type = T;
+    SemanticFixtureAllocationState* state;
+    explicit SemanticFixtureAllocator(SemanticFixtureAllocationState* value) : state(value) {}
+    template<class U> SemanticFixtureAllocator(const SemanticFixtureAllocator<U>& other)
+        : state(other.state) {}
+    T* allocate(std::size_t count) {
+        if (state->fail) throw std::bad_alloc();
+        return std::allocator<T>{}.allocate(count);
+    }
+    void deallocate(T* value, std::size_t count) { std::allocator<T>{}.deallocate(value, count); }
+    template<class U> bool operator==(const SemanticFixtureAllocator<U>& other) const {
+        return state == other.state;
+    }
+};
+
+bool NativeSegmentDepot::ExerciseSemanticDescriptorStorage(
+    std::uint8_t* const storage, const std::size_t bytes) {
+    if (storage == nullptr || bytes < 16384u) return false;
+    const ScopedJitSelfTestDifferential differential_scope;
+    const ScopedJitSelfTestProductionDirect production_direct_scope;
+    const auto require = [](bool passed, const char* detail) {
+        if (!passed) throw std::runtime_error(std::string("semantic storage fixture: ") + detail);
+    };
+    struct Retained {
+        Arm64BlockEntry entry;
+        LsxMachineImage initial, expected;
+        std::uint64_t next;
+        const LsxDecodedOp* descriptor;
+        std::uint64_t descriptor_rip;
+        std::size_t storage_index;
+    };
+    std::vector<Retained> retained;
+    const std::size_t first_copy = auxiliary_fault_descriptors_.size();
+    std::size_t expected_copies = 0, old_capacity = 0;
+    constexpr unsigned rounds = 16;
+    auto* const guest_stack = reinterpret_cast<std::uint64_t*>(storage + 12288u);
+    *guest_stack = 0; // Force dynamic HLE-candidate JMP through full semantics.
+    for (unsigned round = 0; round < rounds; ++round) {
+        for (unsigned kind = 0; kind < 4; ++kind) {
+            EncodedX64Fixture program;
+            const unsigned prefix = kind == 0 ? 64 : kind == 2 ? 32 : kind == 3 ? 4 : 0;
+            for (unsigned i = 0; i < prefix; ++i)
+                program.Instruction({0x49,0x83,0xc0,0x01}); // add r8,1
+            const unsigned semantic_count = kind == 1 ? 64 : 1;
+            if (kind < 2) {
+                for (unsigned i = 0; i < semantic_count; ++i)
+                    program.Instruction({0xf3,0x48,0x0f,0xb8,0xc3}); // popcnt rax,rbx
+            } else if (kind == 2) {
+                program.Instruction({0x66,0x0f,0x3a,0x62,0xc1,0x00}); // pcmpistrm xmm0,xmm1,bytes
+            }
+            if (kind == 3) program.Instruction({0xff,0xe3}); // jmp rbx
+            else program.Instruction({0xe9,0,0,0,0}); // static exit
+            const auto encoded = program.Finish();
+            auto* const code = storage + kind * 2048u;
+            std::memcpy(code, encoded.data(), encoded.size());
+            auto region = DecodeGuestBasicRegion(reinterpret_cast<std::uint64_t>(code), 128);
+            require(!region.HasDecodeFailure(), "decode failed");
+            const std::size_t source_index = kind == 3 ? region.instructions.size()-1u : prefix;
+            // Force a deep-owned operand extension without changing visible operands.
+            region.instructions[source_index].operands[LsxOperandStorage::InlineCapacity] = {};
+            const auto* const source_operands = region.instructions[source_index].operands.data();
+            const auto source_rip = region.instructions[source_index].guest_rip;
+            const std::size_t copies_before = auxiliary_fault_descriptors_.size();
+            const std::size_t bundles_before = native_descriptor_bundles_.size();
+            const auto scalar_before = g_jit_native_scalar_semantic_instructions.load();
+            const auto simd_before = g_jit_native_simd_semantic_instructions.load();
+            Arm64BlockEntry direct{};
+            const auto entry = EmitNativeControlFlowBlock(region, nullptr, &direct);
+            require(entry != nullptr && direct != nullptr, "actual generic native emission failed");
+            if (auxiliary_fault_descriptors_.size() != copies_before + semantic_count)
+                std::fprintf(stderr, "[JIT_SEMANTIC_STORAGE_SHAPE] round=%u kind=%u instructions=%zu "
+                    "expected=%u copied=%zu scalar=%llu simd=%llu\n", round, kind,
+                    region.instructions.size(), semantic_count,
+                    auxiliary_fault_descriptors_.size()-copies_before,
+                    static_cast<unsigned long long>(g_jit_native_scalar_semantic_instructions.load()-scalar_before),
+                    static_cast<unsigned long long>(g_jit_native_simd_semantic_instructions.load()-simd_before));
+            require(auxiliary_fault_descriptors_.size() == copies_before + semantic_count,
+                    "semantic copies did not use shared stable storage");
+            if (kind != 3)
+                require(native_descriptor_bundles_.size() == bundles_before,
+                        "semantics-only block allocated a fault bundle");
+            require(kind >= 2 || g_jit_native_scalar_semantic_instructions.load() ==
+                    scalar_before + semantic_count, "scalar semantic route not emitted");
+            require(kind != 2 || g_jit_native_simd_semantic_instructions.load() == simd_before + 1,
+                    "SIMD semantic route not emitted");
+            const auto* const copy = &auxiliary_fault_descriptors_[copies_before];
+            require(copy->guest_rip == source_rip && copy->operands.data() != source_operands,
+                    "retained operands borrowed original IR storage");
+            JitNativeRelocation relocation{};
+            require(ClassifyPersistentDescriptorRelocation(reinterpret_cast<std::uint64_t>(copy),
+                    region, relocation) && relocation.kind == JitNativeRelocationKind::IrInstruction &&
+                    relocation.target_index == source_index && relocation.addend == 0,
+                    "persistent descriptor source index changed");
+            require(!ClassifyPersistentDescriptorRelocation(reinterpret_cast<std::uint64_t>(copy)+1,
+                    region, relocation), "unregistered descriptor interior accepted");
+            LsxMachineImage initial{};
+            initial.rflags = 0x202; initial.mxcsr = 0x1f80;
+            const std::array<float,4> lanes{1.75f,-2.25f,3.5f,-0.125f};
+            std::memcpy(initial.ymm[1].data(), lanes.data(), sizeof(lanes));
+            if (kind == 2) {
+                initial.ymm[1].fill(0);
+                std::memcpy(initial.ymm[0].data(), "alpha", 6);
+                std::memcpy(initial.ymm[1].data(), "beta", 5);
+            }
+            WriteGuestGpr64(initial, LsxGpr::Rbx, kind == 3 ? 0x18000912300ULL : 0x123456789abcdef0ULL);
+            WriteGuestGpr64(initial, LsxGpr::Rsp, reinterpret_cast<std::uint64_t>(guest_stack));
+            WriteGuestGpr64(initial, LsxGpr::R8, 7);
+            auto expected = initial, actual = initial;
+            const auto next = InterpretDecodedRegion(&expected, &region);
+            const auto dynamic_before = g_jit_selftest_dynamic_control_semantic_calls;
+            std::uint64_t actual_next{};
+            require(InvokeGeneratedCodeWithAbiCanaries(entry, actual, actual_next) &&
+                    actual_next == next && CheckedNativeStateMatches(actual, expected),
+                    "actual helper execution or ABI differs from interpretation");
+            require(kind != 3 || g_jit_selftest_dynamic_control_semantic_calls == dynamic_before + 1,
+                    "dynamic full semantic fallback was not executed");
+            retained.push_back({entry, initial, expected, next, copy, source_rip, copies_before});
+            expected_copies += semantic_count;
+            old_capacity += region.instructions.size();
+            region.instructions.clear(); region.instructions.shrink_to_fit();
+        }
+    }
+    require(auxiliary_fault_descriptors_.size() == first_copy + expected_copies,
+            "unexpected shared-storage ownership count");
+    for (const auto& item : retained)
+        require(item.descriptor == &auxiliary_fault_descriptors_[item.storage_index],
+                "published descriptor address changed during storage growth");
+    // The real retaining/registration path remains safe with concurrent emitters.
+    // Readers only touch immutable element objects, never deque internals.
+    LsxDecodedRegion shared_source;
+    shared_source.instructions.push_back(*retained.front().descriptor);
+    std::array<std::array<const LsxDecodedOp*,128>,4> concurrent{};
+    std::array<std::jthread,4> workers;
+    std::atomic<bool> concurrency_failed{false};
+    for (std::size_t worker = 0; worker < workers.size(); ++worker) {
+        workers[worker] = std::jthread([&,worker] {
+            try {
+                for (auto& pointer : concurrent[worker]) {
+                    pointer = RetainNativeSemanticInstruction(auxiliary_fault_descriptors_,
+                        auxiliary_fault_descriptors_mutex_, shared_source.instructions.front(),
+                        [&](const LsxDecodedOp* retained_copy) {
+                            RegisterPersistentDescriptorRelocation(retained_copy, shared_source,
+                                shared_source.instructions.front());
+                        });
+                    if (retained.front().descriptor->guest_rip != retained.front().descriptor_rip)
+                        concurrency_failed.store(true);
+                }
+            } catch (...) { concurrency_failed.store(true); }
+        });
+    }
+    for (auto& worker : workers) worker.join();
+    require(!concurrency_failed.load(), "concurrent stable publication failed");
+    for (const auto& batch : concurrent) for (const auto* pointer : batch) {
+        JitNativeRelocation relocation{};
+        require(pointer != nullptr && pointer->guest_rip == shared_source.instructions.front().guest_rip &&
+                ClassifyPersistentDescriptorRelocation(reinterpret_cast<std::uint64_t>(pointer),
+                    shared_source, relocation) && relocation.target_index == 0 &&
+                relocation.kind == JitNativeRelocationKind::IrInstruction,
+                "concurrent descriptor registration lost source ownership");
+    }
+    shared_source.instructions.clear(); shared_source.instructions.shrink_to_fit();
+    // Original decoded objects and bytes are gone. Execute the first and every
+    // later generated entry after multiple deque block/map growth boundaries.
+    std::memset(storage, 0xcc, 8192u);
+    for (const auto& item : retained) {
+        require(item.descriptor->guest_rip == item.descriptor_rip,
+                "shared-storage growth moved a published instruction");
+        auto actual = item.initial; std::uint64_t next{};
+        require(InvokeGeneratedCodeWithAbiCanaries(item.entry, actual, next) &&
+                next == item.next && CheckedNativeStateMatches(actual, item.expected),
+                "compiled entry failed after source IR release and storage growth");
+    }
+
+    // The actual retaining helper, with a failing allocator for its own deque:
+    // old publications survive growth OOM and callback/registry OOM. No global
+    // allocation hook or production-runtime fault switch is required.
+    SemanticFixtureAllocationState allocation;
+    std::deque<LsxDecodedOp, SemanticFixtureAllocator<LsxDecodedOp>> failing{
+        SemanticFixtureAllocator<LsxDecodedOp>{&allocation}};
+    std::mutex failing_mutex;
+    std::size_t publications = 0;
+    const auto publish = [&](const LsxDecodedOp*) { ++publications; };
+    const auto* first = RetainNativeSemanticInstruction(failing, failing_mutex,
+                                                       *retained.front().descriptor, publish);
+    allocation.fail = true;
+    bool allocation_rejected = false;
+    for (unsigned attempt = 0; attempt < 128 && !allocation_rejected; ++attempt) {
+        const auto before = publications;
+        try { (void)RetainNativeSemanticInstruction(failing, failing_mutex, *first, publish); }
+        catch (const std::bad_alloc&) {
+            allocation_rejected = publications == before;
+        }
+    }
+    require(allocation_rejected && first == &failing.front() &&
+            first->guest_rip == retained.front().descriptor_rip, "allocation failure broke prior publication");
+    allocation.fail = false;
+    const auto before_registry_failure = failing.size();
+    bool registry_rejected = false;
+    try {
+        (void)RetainNativeSemanticInstruction(failing, failing_mutex, *first,
+            [&](const LsxDecodedOp*) { throw std::bad_alloc(); });
+    } catch (const std::bad_alloc&) { registry_rejected = true; }
+    require(registry_rejected && failing.size() == before_registry_failure + 1 &&
+            first == &failing.front(), "registry failure lost storage ownership");
+    // Registry callback may acquire storage again: proves the storage lock has
+    // been released before publication, without relying on recursive mutexes.
+    (void)RetainNativeSemanticInstruction(failing, failing_mutex, *first,
+        [&](const LsxDecodedOp*) {
+            require(failing_mutex.try_lock(), "storage lock held across registry callback");
+            failing_mutex.unlock();
+        });
+    std::fprintf(stderr,
+        "[JIT_SEMANTIC_STORAGE_TEST] blocks=%zu matrixCopies=%zu matrixPayloadBytes=%zu oldMatrixReservedBytes=%zu "
+        "scalar=1 simd=1 dynamic=1 dense=1 growth=1 sourceLifetime=1 registry=1 allocationFailure=1 concurrent=512\n",
+        retained.size(), expected_copies, expected_copies*sizeof(LsxDecodedOp),
+        old_capacity*sizeof(LsxDecodedOp));
+    return ExerciseDescriptorRelocationPolicy(storage, bytes);
+}
+
+bool NativeSegmentDepot::ExerciseDescriptorRelocationPolicy(
+    std::uint8_t* const storage, const std::size_t bytes) {
+    if (storage == nullptr || bytes < 16384u) return false;
+    const ScopedJitSelfTestDifferential differential_scope;
+    const ScopedJitSelfTestProductionDirect production_direct_scope;
+    const auto require = [](bool value, const char* detail) {
+        if (!value) throw std::runtime_error(std::string("descriptor capture policy fixture: ") + detail);
+    };
+    const auto emit = [&](const LsxDecodedRegion& region, bool capture,
+                          Arm64BlockEntry* captured_direct = nullptr) {
+        Arm64BlockEntry direct{};
+        auto entry = EmitNativeControlFlowBlock(region, nullptr, &direct,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, false,
+            LocalJitTier::Tier0, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, capture);
+        require(entry && direct, "native emitter did not produce direct entry");
+        if (captured_direct != nullptr) *captured_direct = direct;
+        return entry;
+    };
+    struct Retained {
+        Arm64BlockEntry entry;
+        LsxMachineImage initial, expected;
+        std::uint64_t next;
+        const LsxDecodedOp* descriptor;
+        std::uint64_t rip;
+    };
+    std::vector<Retained> retained;
+    std::size_t runtime_only = 0, with_capture = 0, capture_roundtrips = 0;
+#if defined(LSX4_APPLE_CORE_TEST_FIXTURES)
+    std::size_t registry_allocations = 0;
+#endif
+    // Alternate intent in one depot; no mutable global cache switch controls
+    // registration. Both plain helpers and semantic helpers retain live data.
+    for (unsigned pass = 0; pass != 3; ++pass) {
+        const bool capture = pass == 1;
+        for (unsigned kind = 0; kind != 2; ++kind) {
+            EncodedX64Fixture program;
+            for (unsigned i = 0; i != 64; ++i)
+                program.Instruction({0x49,0x83,0xc0,0x01}); // add r8,1
+            if (kind == 0)
+                program.Instruction({0xf3,0x48,0x0f,0xb8,0xc3}); // popcnt rax,rbx
+            else
+                program.Instruction({0x0f,0xae,0x5f,0x10}); // stmxcsr [rdi+16]
+            program.Instruction({0xe9,0,0,0,0}); // static exit
+            const auto encoded = program.Finish();
+            auto* code = storage + (pass*2u+kind)*512u;
+            std::memcpy(code, encoded.data(), encoded.size());
+            auto region = DecodeGuestBasicRegion(reinterpret_cast<std::uint64_t>(code),128);
+            require(!region.HasDecodeFailure(), "decode failed");
+            constexpr std::size_t source_index = 64;
+            region.instructions[source_index].operands[LsxOperandStorage::InlineCapacity] = {};
+            const auto* original_operands = region.instructions[source_index].operands.data();
+            const auto source_rip = region.instructions[source_index].guest_rip;
+            const auto registry_before = persistent_descriptor_relocations_.size();
+            const auto buckets_before = persistent_descriptor_relocations_.bucket_count();
+            const auto copies_before = auxiliary_fault_descriptors_.size();
+            const auto bundles_before = native_descriptor_bundles_.size();
+            Arm64BlockEntry entry{}, direct{};
+#if defined(LSX4_APPLE_CORE_TEST_FIXTURES)
+            DescriptorRegistryAllocationProbe allocations{};
+            allocations.fail = !capture;
+            {
+                ScopedDescriptorRegistryAllocationProbe scope{allocations};
+                try {
+                    entry = emit(region,capture,&direct);
+                } catch (const std::bad_alloc&) {
+                    require(capture, "runtime-only emission attempted forbidden registry allocation");
+                    throw;
+                }
+            }
+            registry_allocations += allocations.calls;
+            require(capture ? allocations.calls > 0 : allocations.calls == 0,
+                    "runtime-only emission allocated relocation registry storage");
+#else
+            entry = emit(region,capture,&direct);
+#endif
+            const LsxDecodedOp* copy = nullptr;
+            if (kind == 0) {
+                require(auxiliary_fault_descriptors_.size() == copies_before+1,
+                        "semantic owner was not retained");
+                copy = &auxiliary_fault_descriptors_[copies_before];
+            } else {
+                require(native_descriptor_bundles_.size() == bundles_before+1 &&
+                        native_descriptor_bundles_.back()->faults.size() == 1,
+                        "plain helper owner was not retained");
+                copy = &native_descriptor_bundles_.back()->faults.front();
+            }
+            require(copy->guest_rip == source_rip && copy->operands.data() != original_operands,
+                    "payload borrowed source operands");
+            JitNativeRelocation relocation{};
+            require(ClassifyPersistentDescriptorRelocation(reinterpret_cast<std::uint64_t>(copy),
+                    region,relocation) == capture, "metadata intent was not respected");
+            require(!ClassifyPersistentDescriptorRelocation(reinterpret_cast<std::uint64_t>(copy)+1,
+                    region,relocation), "interior pointer classified");
+            if (capture) {
+                ++with_capture;
+                require(persistent_descriptor_relocations_.size() == registry_before+1 &&
+                        relocation.target_index == source_index,
+                        "capture source identity changed");
+            } else {
+                ++runtime_only;
+                require(persistent_descriptor_relocations_.size() == registry_before &&
+                        persistent_descriptor_relocations_.bucket_count() == buckets_before,
+                        "runtime-only emission retained registry metadata");
+            }
+            auto* guest_data = reinterpret_cast<std::uint64_t*>(storage+12288u);
+            std::memset(guest_data,0,32);
+            LsxMachineImage initial{};
+            initial.rflags=0x202;initial.mxcsr=0x1f80;
+            WriteGuestGpr64(initial,LsxGpr::Rbx,0x123456789abcdef0ULL);
+            WriteGuestGpr64(initial,LsxGpr::Rdi,reinterpret_cast<std::uint64_t>(guest_data));
+            WriteGuestGpr64(initial,LsxGpr::R8,7);
+            auto expected=initial,actual=initial;
+            const auto expected_next=InterpretDecodedRegion(&expected,&region);
+            const std::uint32_t expected_memory=*reinterpret_cast<std::uint32_t*>(storage+12304u);
+            std::memset(guest_data,0,32);
+            std::uint64_t next{};
+            require(InvokeGeneratedCodeWithAbiCanaries(entry,actual,next) &&
+                    next==expected_next && CheckedNativeStateMatches(actual,expected) &&
+                    *reinterpret_cast<std::uint32_t*>(storage+12304u)==expected_memory,
+                    "native helper state/memory/ABI mismatch");
+            std::vector<JitNativeSegment> segments;
+            std::uint32_t entry_index=kJitNativeNoSegment,direct_index=kJitNativeNoSegment;
+            const bool captured=CapturePersistentNativeBlock(entry,direct,region,nullptr,
+                nullptr,nullptr,segments,entry_index,direct_index);
+#ifdef __ANDROID__
+            // Scalar semantic-only block is serializable. Plain signal metadata
+            // may correctly fail closed and is validated above without widening it.
+            if (kind == 0 && capture) {
+                require(captured, "cache-enabled semantic capture failed");
+                bool semantic_relocation=false;
+                for (const auto& segment:segments) for (const auto& r:segment.relocs)
+                    semantic_relocation |= r.kind==JitNativeRelocationKind::IrInstruction &&
+                        r.target_index==source_index && r.addend==0;
+                require(semantic_relocation, "capture lost semantic relocation");
+                auto restored_ir=region;
+                require(restored_ir.instructions.data()!=region.instructions.data(),
+                        "restore did not use independent source owner");
+                // Require the restored helper to bind the independent IR. Its
+                // changed operand gives a different result from the old owner.
+                restored_ir.instructions[source_index].operands[1].reg.value = X86_REGISTER_RDX;
+                auto restored_expected = initial;
+                const auto restored_expected_next =
+                    InterpretDecodedRegion(&restored_expected,&restored_ir);
+                require(!CheckedNativeStateMatches(restored_expected,expected),
+                        "restore source binding fixture is not discriminating");
+                region.instructions.clear();region.instructions.shrink_to_fit();
+                Arm64BlockEntry restored{},restored_direct{};
+                require(RestorePersistentNativeBlock(segments,entry_index,direct_index,
+                        restored_ir,nullptr,nullptr,nullptr,restored,restored_direct),
+                        "cache-enabled native restore failed");
+                auto restored_state=initial;std::uint64_t restored_next{};
+                require(InvokeGeneratedCodeWithAbiCanaries(restored,restored_state,restored_next) &&
+                        restored_next==restored_expected_next &&
+                        CheckedNativeStateMatches(restored_state,restored_expected),
+                        "restored semantic helper execution differs");
+                ++capture_roundtrips;
+            }
+            if (!capture) require(!captured,"runtime-only pointer was serialized without metadata");
+#else
+            require(!captured && JitModuleBaseForNativeCache()==0,
+                    "Apple unexpectedly bypassed native cache platform policy");
+#endif
+            retained.push_back({entry,initial,expected,expected_next,copy,source_rip});
+            region.instructions.clear();region.instructions.shrink_to_fit();
+        }
+    }
+    std::memset(storage,0xcc,8192u);
+    for (const auto& item:retained) {
+        auto state=item.initial;std::uint64_t next{};
+        require(item.descriptor->guest_rip==item.rip &&
+                InvokeGeneratedCodeWithAbiCanaries(item.entry,state,next) &&
+                next==item.next && CheckedNativeStateMatches(state,item.expected),
+                "published native entry lost descriptor lifetime across intent changes");
+    }
+#if defined(LSX4_APPLE_CORE_TEST_FIXTURES)
+    // This is an allocator for the actual registry, not a global operator-new
+    // hook. A failed capture-enabled insertion leaves every earlier owner valid.
+    EncodedX64Fixture failing_program;
+    for(unsigned i=0;i!=64;++i) failing_program.Instruction({0x49,0x83,0xc0,0x01});
+    const auto encoded=failing_program.Instruction({0xf3,0x48,0x0f,0xb8,0xc3})
+        .Instruction({0xe9,0,0,0,0}).Finish();
+    std::memcpy(storage,encoded.data(),encoded.size());
+    auto failed_ir=DecodeGuestBasicRegion(reinterpret_cast<std::uint64_t>(storage),128);
+    const auto count_before=persistent_descriptor_relocations_.size();
+    DescriptorRegistryAllocationProbe allocation{};allocation.fail=true;bool rejected=false;
+    try {
+        ScopedDescriptorRegistryAllocationProbe scope{allocation};
+        (void)emit(failed_ir,true);
+    } catch(const std::bad_alloc&) { rejected=true; }
+    require(rejected && allocation.calls>0 && persistent_descriptor_relocations_.size()==count_before,
+            "capture allocation failure was not propagated safely");
+    auto state=retained.front().initial;std::uint64_t next{};
+    require(InvokeGeneratedCodeWithAbiCanaries(retained.front().entry,state,next) &&
+            next==retained.front().next && CheckedNativeStateMatches(state,retained.front().expected),
+            "registry allocation failure invalidated earlier code");
+    // Exercise the real T0 emission/capture decision across artifact-store
+    // reconfiguration. The host can enable the IR artifact writer, but native
+    // capture/restore remains unavailable without an Android module base.
+    const auto saved_profile=CpuTuning::Get();
+    struct RestoreFixtureProfile {
+        CpuTuning::ProfileV1 value;
+        ~RestoreFixtureProfile() { CpuTuning::SetForTesting(value); }
+    } restore_profile{saved_profile};
+    auto profile=saved_profile;
+    profile.execution_mode=CpuTuning::ExecutionMode::Jit;
+    CpuTuning::SetForTesting(profile);
+    const auto cache_root = std::filesystem::temp_directory_path() /
+        ("lsx4-descriptor-policy-" + std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count()));
+    struct RemoveFixtureCache {
+        std::filesystem::path path;
+        ~RemoveFixtureCache() {
+            std::error_code error;
+            std::filesystem::remove_all(path, error);
+        }
+    } remove_cache{cache_root};
+    RetiringTranslationRuntime runtime;
+    std::size_t configured_generations=0;
+    for (bool requested : {false,true,false}) {
+        runtime.ConfigurePersistentCache(cache_root.string(),
+            "descriptor-policy-fixture",1,requested);
+        require(g_jit_persistent_ir_enabled.load() == requested,
+                "artifact store did not follow real off/on/off configuration");
+        DescriptorRegistryAllocationProbe no_registry{};
+        no_registry.fail = !requested;
+        TranslationRecord translated;
+        {
+            ScopedDescriptorRegistryAllocationProbe scope{no_registry};
+            translated=runtime.ResolveTranslation(reinterpret_cast<std::uint64_t>(storage));
+        }
+        require((requested ? no_registry.calls>0 : no_registry.calls==0) &&
+                translated.entry!=nullptr &&
+                TranslationHasFeature(translated.flags,TranslationFeature::NativeCode),
+                "real T0 admission did not match configured writer or lost native execution");
+        auto actual=retained.front().initial;std::uint64_t target{};
+        auto expected=actual;
+        const auto expected_target=InterpretDecodedRegion(&expected,&failed_ir);
+        require(InvokeGeneratedCodeWithAbiCanaries(translated.entry,actual,target) &&
+                target==expected_target && CheckedNativeStateMatches(actual,expected),
+                "real T0 generation execution mismatch");
+        require(g_jit_persistent_native_records_captured.load()==0 &&
+                (requested ? g_jit_persistent_native_capture_rejected.load()>0 :
+                    g_jit_persistent_native_capture_rejected.load()==0),
+                "host native serialization did not preserve module-base rejection");
+        ++configured_generations;
+    }
+    std::fprintf(stderr,"[JIT_DESCRIPTOR_REGISTRY_LIFECYCLE_TEST] configuredGenerations=%zu requestedOffOnOff=1 actualOffOnOff=1 runtimeOnlyAllocations=0 hostNativeCaptureRejected=1\n",configured_generations);
+    std::fprintf(stderr,"[JIT_DESCRIPTOR_REGISTRY_ALLOCATION_TEST] runtimeOnlyAllocations=0 retainedAllocations=%zu failedInsertion=1 oldEntryAlive=1\n",registry_allocations);
+#endif
+    std::fprintf(stderr,"[JIT_DESCRIPTOR_CAPTURE_POLICY_TEST] runtimeOnly=%zu retained=%zu plain=1 semantic=1 ownership=1 abi=1 cacheRoundtrips=%zu appleCachePolicyPreserved=%u\n",
+        runtime_only,with_capture,capture_roundtrips,JitModuleBaseForNativeCache()==0);
+    return true;
+}
+
+bool ExerciseNativeSemanticDescriptorStorage(std::uint8_t* storage, std::size_t bytes) {
+    NativeSegmentDepot arena;
+    return arena.ExerciseSemanticDescriptorStorage(storage, bytes);
+}
+
+bool ExerciseNativeFaultDescriptorCapacity(std::uint8_t* storage, std::size_t bytes) {
+    NativeSegmentDepot arena;
+    return arena.ExerciseFaultRecoveryCapacity(storage, bytes);
+}
+
+bool ExerciseScalarMoveMemoryContract(std::uint8_t* storage, std::size_t bytes) {
+#if defined(__aarch64__)
+    if (storage == nullptr || bytes < 1024) return false;
+    const ScopedJitSelfTestProductionDirect production_direct_scope;
+    unsigned cases = 0;
+    for (unsigned form = 0; form < 4; ++form) {
+        for (unsigned reg : {0u, 3u, 6u, 15u}) {
+            for (bool memory_source : {false, true}) {
+            for (auto tier : {LocalJitTier::Tier0, LocalJitTier::Tier1}) {
+                NativeSegmentDepot arena;
+                const bool vex = form >= 2, is_double = (form & 1) != 0;
+                std::size_t size = 0;
+                const auto emit = [&](std::uint8_t value) { storage[size++] = value; };
+                const auto prefix = [&] {
+                    if (vex) { emit(0xc5); emit((reg < 8 ? 0x80 : 0) | (is_double ? 0x7b : 0x7a)); }
+                    else { emit(is_double ? 0xf2 : 0xf3); if (reg >= 8) emit(0x44); emit(0x0f); }
+                };
+                prefix(); emit(0x10); emit(((reg & 7) << 3) | (memory_source ? 7 : 0xc1));
+                prefix(); emit(0x11); emit(((reg & 7) << 3) | 6); // scalar store [RSI]
+                emit(0xeb); emit(0);
+                auto block = DecodeGuestBasicRegion(reinterpret_cast<std::uint64_t>(storage), 3);
+                if (block.HasDecodeFailure() || block.instructions.size() != 3) return false;
+                const auto fast_before = g_jit_native_simd_fast_instructions.load();
+                const auto entry = arena.EmitNativeControlFlowBlock(block, nullptr, nullptr,
+                    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, false, tier);
+                if (!entry || g_jit_native_simd_fast_instructions.load() < fast_before + 2) return false;
+                std::memset(storage + 512, 0xaf, 256);
+                const std::uint64_t input = 0x81726354a1b2c3d4ULL;
+                std::memcpy(storage + 512, &input, sizeof(input));
+                LsxMachineImage initial{}; initial.rflags = 0x202; initial.mxcsr = 0x1f80;
+                initial.native_edge_phase = 1;
+                WriteGuestGpr64(initial, LsxGpr::Rdi, reinterpret_cast<std::uint64_t>(storage + 512));
+                WriteGuestGpr64(initial, LsxGpr::Rsi, reinterpret_cast<std::uint64_t>(storage + 643));
+                for (unsigned r = 0; r < 16; ++r) for (unsigned b = 0; b < 32; ++b)
+                    initial.ymm[r][b] = static_cast<std::uint8_t>(0x31 + r * 17 + b);
+                auto expected = initial, actual = initial;
+                const auto expected_next = InterpretDecodedRegion(&expected, &block);
+                std::array<std::uint8_t, 128> expected_memory{};
+                std::memcpy(expected_memory.data(), storage + 640, expected_memory.size());
+                std::memset(storage + 640, 0xaf, expected_memory.size());
+                std::uint64_t next{};
+                const bool abi = InvokeGeneratedCodeWithAbiCanaries(entry, actual, next);
+                const bool state_ok = CheckedNativeStateMatches(actual, expected);
+                const bool memory_ok = std::memcmp(storage + 640, expected_memory.data(), expected_memory.size()) == 0;
+                if (!abi || next != expected_next || !state_ok || !memory_ok) {
+                    std::fprintf(stderr, "[JIT_SCALAR_MOVE_MEMORY_TEST] form=%u reg=%u tier=%u abi=%u state=%u memory=%u actualLane1=%x expectedLane1=%x\n",
+                        form, reg, static_cast<unsigned>(tier), abi, state_ok, memory_ok,
+                        LoadUnaligned<std::uint32_t>(actual.ymm[reg].data() + 4),
+                        LoadUnaligned<std::uint32_t>(expected.ymm[reg].data() + 4));
+                    return false;
+                }
+                ++cases;
+            }
+            }
+        }
+    }
+    std::fprintf(stderr, "[JIT_SCALAR_MOVE_MEMORY_TEST] cases=%u legacyLoadClearsXmm=1 legacyUpperYmmPreserved=1 vexUpperZero=1 registerMerge=1 exactStoreExtent=1 abi=1\n", cases);
+    return true;
+#else
+    (void)storage; (void)bytes; return true;
+#endif
+}
+
+bool ExerciseInstructionHelperCallBoundary(std::uint8_t* storage, std::size_t bytes) {
+#if defined(__aarch64__)
+    if (storage == nullptr || bytes < 1024) return false;
+    const ScopedJitSelfTestProductionDirect production_direct_scope;
+    for (unsigned kind = 0; kind < 3; ++kind) {
+        NativeSegmentDepot arena;
+        std::size_t size = 0;
+        const auto emit = [&](std::uint8_t byte) { storage[size++] = byte; };
+        // Dirty caller-clobbered host pins, including guest R10 in host x3.
+        for (unsigned reg = 5; reg < 12; ++reg) {
+            emit(0x48 | (reg >= 8 ? 1 : 0)); emit(0x83);
+            emit(0xc0 | (reg & 7)); emit(1); // ADD guest register,1
+        }
+        if (kind == 0) {
+            for (auto byte : {0xf3,0x48,0x0f,0xb8,0xc3}) emit(byte); // POPCNT
+        } else if (kind == 1) {
+            for (auto byte : {0x66,0x0f,0x3a,0x62,0xc1,0x00}) emit(byte); // PCMPISTRM
+        } else {
+            for (auto byte : {0x48,0xf7,0xe3}) emit(byte); // MUL RBX
+        }
+        constexpr std::size_t callee_offset = 128;
+        emit(0xe8); // CALL a guest assembly function; x86 CALL clobbers no GPR.
+        const auto displacement = static_cast<std::int32_t>(callee_offset - (size + 4));
+        std::memcpy(storage + size, &displacement, sizeof(displacement)); size += 4;
+        const std::array<std::uint8_t,4> callee{0x4c,0x89,0xd0,0xc3}; // MOV RAX,R10; RET
+        std::memcpy(storage + callee_offset, callee.data(), callee.size());
+        auto first = DecodeGuestBasicRegion(reinterpret_cast<std::uint64_t>(storage), 9);
+        auto second = DecodeGuestBasicRegion(reinterpret_cast<std::uint64_t>(storage + callee_offset), 2);
+        Arm64BlockEntry callee_direct{}, callee_resident{}, callee_static{};
+        const auto callee_entry = arena.EmitNativeControlFlowBlock(second, nullptr, &callee_direct,
+            nullptr, nullptr, nullptr, nullptr, &callee_resident, nullptr, false,
+            LocalJitTier::Tier0, &callee_static);
+        if (!callee_entry || !callee_resident || first.HasDecodeFailure() || second.HasDecodeFailure()) return false;
+        OutboundEdgeState edge(second.start_rip, nullptr, first.start_rip, true);
+        edge.carries_static_gpr_cache = true;
+        PublishedDestination destination{.external_entry=callee_entry,
+            .resident_entry=callee_resident,.static_gpr_entry=callee_static};
+        PublishEdgeEntryVariants(edge, &destination);
+        PublishEdgeDestinationSnapshot(edge, SelectDestinationEntry(destination, edge),
+            DestinationAcceptsStaticGprCache(destination, edge));
+        Arm64BlockEntry direct{};
+        if (!arena.EmitNativeControlFlowBlock(first, &edge, &direct) || !direct) return false;
+        LsxMachineImage initial{};
+        initial.rflags=0x202; initial.native_edge_phase=20;
+        for (unsigned reg=0;reg<16;++reg) WriteGuestGpr64(initial,static_cast<LsxGpr>(reg),0x100+reg);
+        auto expected=initial, actual=initial;
+        auto* expected_stack=storage+512; auto* actual_stack=storage+768;
+        std::memset(expected_stack,0,128); std::memset(actual_stack,0,128);
+        WriteGuestGpr64(expected,LsxGpr::Rsp,reinterpret_cast<std::uint64_t>(expected_stack+64));
+        WriteGuestGpr64(actual,LsxGpr::Rsp,reinterpret_cast<std::uint64_t>(actual_stack+64));
+        (void)InterpretDecodedRegion(&expected,&first);
+        const auto target=InterpretDecodedRegion(&expected,&second);
+        std::uint64_t result{};
+        bool abi=InvokeGeneratedCodeWithAbiCanaries(direct,actual,result);
+        // The unlinked/PS5 policy may return at the CALL boundary.
+        if (result==second.start_rip) abi &= InvokeGeneratedCodeWithAbiCanaries(callee_direct,actual,result);
+        const bool stack_ok=ReadGuestGpr64(actual,LsxGpr::Rsp)==reinterpret_cast<std::uint64_t>(actual_stack+64)
+            && !std::memcmp(expected_stack,actual_stack,128);
+        WriteGuestGpr64(expected,LsxGpr::Rsp,0); WriteGuestGpr64(actual,LsxGpr::Rsp,0);
+        const bool passed=abi && stack_ok && target==result &&
+            ReadGuestGpr64(actual,LsxGpr::Rax)==0x10b && CheckedNativeStateMatches(actual,expected);
+        std::fprintf(stderr,"[JIT_HELPER_CALL_BOUNDARY_TEST] kind=%u abi=%u result=%llx expected=10b state=%u\n",
+            kind,abi,static_cast<unsigned long long>(ReadGuestGpr64(actual,LsxGpr::Rax)),passed);
+        if (!passed) return false;
+    }
+#endif
+    return true;
+}
+
+bool ExerciseStaticEdgeAdapter(std::uint8_t* storage, std::size_t bytes) {
+#if defined(__aarch64__) && !defined(LSX4_PS5_DESKTOP_PATH)
+    if (storage == nullptr || bytes < 1024) return false;
+    const bool local_vectors = CpuTuning::Frozen().block_linking == 0 ||
+                               JitLocalXmmDiagnosticEnabled();
+    if (CpuTuning::Frozen().block_linking == 0 && !JitBasicEdgesDiagnosticEnabled()) return true;
+    const ScopedJitSelfTestProductionDirect production_direct_scope;
+    NativeSegmentDepot arena;
+    // PADD D across all three fixed-SIMD bank boundaries, then a forward edge.
+    const std::array<std::uint8_t,16> producer{
+        0x66,0x0f,0xfe,0xc1, 0x66,0x44,0x0f,0xfe,0xf2,
+        0x66,0x44,0x0f,0xfe,0xfb, 0xeb,0x00};
+    const std::array<std::uint8_t,14> consumer{
+        0x66,0x41,0x0f,0xfe,0xc6, 0x66,0x41,0x0f,0xfe,0xc7,
+        0xf3,0x0f,0x7f,0x00};
+    std::size_t prefix_bytes=0;
+    if (local_vectors) {
+        // Keep enough GPR work to exercise the cached, per-block SIMD route;
+        // short unlinked blocks otherwise select memory-only GPR lowering.
+        for (unsigned i=0;i<10;++i) {
+            const std::array<std::uint8_t,4> add_r8{0x49,0x83,0xc0,0x01};
+            std::memcpy(storage+prefix_bytes,add_r8.data(),add_r8.size());
+            prefix_bytes+=add_r8.size();
+        }
+    }
+    const auto consumer_offset=prefix_bytes+producer.size();
+    std::memcpy(storage+prefix_bytes,producer.data(),producer.size());
+    std::memcpy(storage+consumer_offset,consumer.data(),consumer.size());
+    storage[consumer_offset+14]=0xeb; storage[consumer_offset+15]=0x00;
+    auto first=DecodeGuestBasicRegion(reinterpret_cast<std::uint64_t>(storage),local_vectors?14:4);
+    auto second=DecodeGuestBasicRegion(reinterpret_cast<std::uint64_t>(storage+consumer_offset),4);
+    Arm64BlockEntry consumer_direct=nullptr, consumer_resident=nullptr;
+    bool chain=false;
+    const auto consumer_entry=arena.EmitNativeControlFlowBlock(
+        second,nullptr,&consumer_direct,nullptr,nullptr,nullptr,&chain,&consumer_resident);
+    if (first.HasDecodeFailure() || second.HasDecodeFailure() ||
+        !consumer_entry || !consumer_resident || !chain) return false;
+    OutboundEdgeState edge(second.start_rip,nullptr,first.start_rip,true);
+    edge.carries_static_gpr_cache=true;
+    PublishedDestination destination{.external_entry=consumer_entry,.resident_entry=consumer_resident};
+    PublishEdgeEntryVariants(edge,&destination);
+    PublishEdgeDestinationSnapshot(edge,SelectDestinationEntry(destination,edge),0);
+    Arm64BlockEntry producer_direct=nullptr;
+    const auto sites_before=g_jit_static_edge_patch_sites.load(std::memory_order_relaxed);
+    const auto producer_entry=arena.EmitNativeControlFlowBlock(first,&edge,&producer_direct);
+    const bool patched=g_jit_static_edge_patch_sites.load(std::memory_order_relaxed)!=sites_before;
+    if (!producer_entry || !producer_direct || patched==local_vectors ||
+        (!local_vectors && edge.static_source_patch_target.load(std::memory_order_acquire)!=
+            reinterpret_cast<Arm64BlockEntry>(&Lsx4JitStaticEdgeToResident))) return false;
+    LsxMachineImage initial{};
+    initial.rflags=0x202; initial.native_edge_phase=2;
+    for (std::size_t g=0;g<initial.ymm.size();++g)
+        for (std::size_t b=0;b<initial.ymm[g].size();++b)
+            initial.ymm[g][b]=static_cast<std::uint8_t>(g*37+b*11+3);
+    auto expected=initial, actual=initial;
+    WriteGuestGpr64(expected,LsxGpr::Rax,reinterpret_cast<std::uint64_t>(storage+512));
+    WriteGuestGpr64(actual,LsxGpr::Rax,reinterpret_cast<std::uint64_t>(storage+544));
+    (void)InterpretDecodedRegion(&expected,&first);
+    (void)InterpretDecodedRegion(&expected,&second);
+    std::uint64_t result=0;
+    const bool abi=InvokeGeneratedCodeWithAbiCanaries(producer_direct,actual,result);
+    WriteGuestGpr64(expected,LsxGpr::Rax,0); WriteGuestGpr64(actual,LsxGpr::Rax,0);
+    const bool ok=abi && !std::memcmp(storage+512,storage+544,16) &&
+        CheckedNativeStateMatches(actual,expected) && actual.fixed_xmm_dirty_mask==0;
+    std::fprintf(stderr,local_vectors ?
+        "[JIT_LOCAL_VECTOR_EDGE_TEST] forcedResident=1 generatedEdge=1 abi=%u state=%u\n" :
+        "[JIT_STATIC_ADAPTER_TEST] forcedResident=1 generatedEdge=1 abi=%u state=%u\n",abi,ok);
+    return ok;
+#else
+    return true; // PS5 keeps GPRs memory-authoritative; this adapter is unreachable.
+#endif
+}
+
+bool ExerciseOwnedGuestStackAccess() {
+    // Ownership, complete-range bounds and LIFO release must all hold;
+    // registered/imported guest memory alone is not direct-access authority.
+    std::vector<std::uint8_t> owned_stack_probe(2u * kStackSlotFloor);
+    LsxStackReservoir owned_stack_window{
+        .allocation = owned_stack_probe.data(),
+        .low = owned_stack_probe.data(),
+        .top = owned_stack_probe.data() + owned_stack_probe.size(),
+        .active_leases = 1,
+        .generation = 1,
+    };
+    const auto owned_top = reinterpret_cast<std::uint64_t>(owned_stack_window.top);
+    const auto owned_stride = GuestStackSlotStride(owned_stack_window);
+    bool owned_stack_access_ok =
+        ContainsActiveOwnedGuestStackSpan(owned_stack_window, owned_top - 8, 8) &&
+        !ContainsActiveOwnedGuestStackSpan(owned_stack_window, owned_top - 4, 8) &&
+        !ContainsActiveOwnedGuestStackSpan(owned_stack_window, owned_top, 1) &&
+        !ContainsActiveOwnedGuestStackSpan(owned_stack_window, owned_top - owned_stride - 1, 1) &&
+        !ContainsActiveOwnedGuestStackSpan(owned_stack_window, UINT64_MAX - 3, 8);
+    owned_stack_window.active_leases = 2;
+    owned_stack_access_ok = owned_stack_access_ok &&
+        ContainsActiveOwnedGuestStackSpan(owned_stack_window, owned_top - owned_stride - 8, 8) &&
+        ContainsActiveOwnedGuestStackSpan(owned_stack_window, owned_top - 8, 8);
+    owned_stack_window.active_leases = 1;
+    owned_stack_access_ok = owned_stack_access_ok &&
+        !ContainsActiveOwnedGuestStackSpan(owned_stack_window, owned_top - owned_stride - 8, 8);
+    owned_stack_window.active_leases = 0;
+    owned_stack_access_ok = owned_stack_access_ok &&
+        !ContainsActiveOwnedGuestStackSpan(owned_stack_window, owned_top - 8, 8);
+    owned_stack_window.active_leases = 1;
+    owned_stack_window.allocation = nullptr;
+    owned_stack_access_ok = owned_stack_access_ok &&
+        !ContainsActiveOwnedGuestStackSpan(owned_stack_window, owned_top - 8, 8);
+
+    return owned_stack_access_ok;
+}
+
 std::string ExerciseTranslationEngineJson() {
     std::ostringstream out;
     try {
@@ -55138,6 +56525,10 @@ std::string ExerciseTranslationEngineJson() {
         using Lsx4::Translation::SelfTestValues::EncodeMovEaxReturn;
         const ScopedJitSelfTestDifferential selftest_differential_scope;
         NativeSegmentDepot arena;
+        alignas(16) std::array<std::uint8_t, 16384> semantic_storage{};
+        const bool semantic_storage_ok = arena.ExerciseSemanticDescriptorStorage(
+            semantic_storage.data(), semantic_storage.size());
+        if (!semantic_storage_ok) return RenderSelfTestFailure("semantic descriptor storage");
         auto* ret_block = arena.EmitReturnImmediateBlock(kReturnMarker);
         const auto ret_value = std::invoke(ret_block, nullptr);
 
@@ -55147,8 +56538,8 @@ std::string ExerciseTranslationEngineJson() {
             .Finish();
         LsxDecodedRegion block = DecodeGuestBasicRegion(
             reinterpret_cast<std::uint64_t>(add_rax_imm8.data()), 8);
-
-
+        // Keep this fixture free of four-part MOVZ/MOVK immediates: persistent
+        // capture deliberately treats that encoding as a relocatable pointer.
         auto* code_range_snapshot_block = arena.EmitReturnImmediateBlock(0);
         std::vector<JitNativeSegment> code_range_snapshot_baseline;
         std::uint32_t code_range_snapshot_entry = kJitNativeNoSegment;
@@ -55544,6 +56935,8 @@ std::string ExerciseTranslationEngineJson() {
         ReturnGuestStackWindow(nested_callback_frame);
         ExchangeDiagnosticMachineImage(prior_callback_state);
         ReturnGuestStackWindow(outer_callback_frame);
+
+        const bool owned_stack_access_ok = ExerciseOwnedGuestStackAccess();
 
         LsxEntryPacket ctx{};
         ctx.arg_count = 1;
@@ -55977,8 +57370,8 @@ std::string ExerciseTranslationEngineJson() {
             const std::uint64_t full_observer_fallback_stores_before =
                 g_jit_native_simd_fixed_xmm_full_observer_fallback_stores.load(
                     std::memory_order_relaxed);
-
-
+            // Every true observer publishes the complete fixed-q bank and
+            // clears the sticky compatible-edge dirty ledger.
             auto scalar_only_code = EncodedX64Fixture{}
                 .Instruction({0x48, 0x83, 0xc0, 0x01})
                 .Finish();
@@ -56420,8 +57813,8 @@ std::string ExerciseTranslationEngineJson() {
         {
             const ScopedJitSelfTestProductionDirect production_direct_scope;
             alignas(16) std::array<std::uint8_t, 4> loop_code = {
-                0xff, 0xc9,
-                0x75, 0xfc,
+                0xff, 0xc9, // dec ecx
+                0x75, 0xfc, // jnz loop_code
             };
             const std::uint64_t loop_rip =
                 reinterpret_cast<std::uint64_t>(loop_code.data());
@@ -56461,12 +57854,12 @@ std::string ExerciseTranslationEngineJson() {
         {
             const ScopedJitSelfTestProductionDirect production_direct_scope;
             alignas(16) std::array<std::uint8_t, 11> guarded_loop_code = {
-                0x85, 0xc0,
-                0x74, 0x06,
-                0xff, 0xc1,
-                0xff, 0xca,
-                0x75, 0xf6,
-                0x90,
+                0x85, 0xc0, // test eax, eax
+                0x74, 0x06, // jz cold/loop exit
+                0xff, 0xc1, // inc ecx
+                0xff, 0xca, // dec edx
+                0x75, 0xf6, // jnz guarded_loop_code
+                0x90,       // cold/loop exit
             };
             const std::uint64_t guarded_loop_rip =
                 reinterpret_cast<std::uint64_t>(
@@ -57146,7 +58539,9 @@ std::string ExerciseTranslationEngineJson() {
             generic_indirect_pic_persistence_roundtrip_ok = pic_persistence_captured;
 #endif
         }
+        const bool generic_indirect_pic_lifetime_ok = ExerciseIndirectEdgeCacheLifetime();
         const bool generic_indirect_pic_core_ok =
+            generic_indirect_pic_lifetime_ok &&
             generic_indirect_pic_mono_poly_ok &&
             generic_indirect_pic_miss_publish_hit_ok &&
             generic_indirect_pic_ret_stack_zero_ok &&
@@ -59913,16 +61308,16 @@ std::string ExerciseTranslationEngineJson() {
             generic_addsub_fault_barrier_semantic_ok &&
             generic_addsub_fault_barrier_structural_ok;
 
-
-
-
-
-
-
-
-
-
-
+        // Synthetic two-block trace:
+        //   add eax, ecx       ; flags are consumed by the guard
+        //   jz cold
+        // hot:
+        //   add edx, r8d       ; flags are dead
+        //   mov ebx, edi
+        //   cmp r9d, r10d      ; unconditional overwrite
+        //
+        // The guard must stop the first ADD from being elided, while the ADD
+        // in the hot continuation is safe to elide.
         const std::array<std::uint8_t, 12> generic_guarded_dead_flags = {
             0x01, 0xc8,
             0x74, 0x08,
@@ -60066,10 +61461,10 @@ std::string ExerciseTranslationEngineJson() {
             generic_guarded_dead_flags_semantic_ok &&
             generic_guarded_dead_flags_structural_ok;
 
-
-
-
-
+        // A guarded trace must publish all architectural GPR state before both
+        // its cold side exit and a resident-frame handoff.  In particular, the
+        // next block may compute an indirect target from memory addressed by a
+        // GPR written before the guard.
         bool generic_guarded_indirect_handoff_ok = false;
         {
             const ScopedJitSelfTestProductionDirect production_direct_scope;
@@ -60079,14 +61474,14 @@ std::string ExerciseTranslationEngineJson() {
                 0x4755415244494e44ull;
             alignas(16) std::array<std::uint8_t, 21>
                 generic_guarded_indirect_code = {
-                    0x48, 0x89, 0xf7,
-                    0x48, 0x89, 0xf8,
-                    0x48, 0x89, 0xfb,
-                    0x85, 0xc9,
-                    0x74, 0x08,
-                    0x48, 0x89, 0xfa,
-                    0x45, 0x39, 0xd1,
-                    0xff, 0x27,
+                    0x48, 0x89, 0xf7,       // mov rdi, rsi
+                    0x48, 0x89, 0xf8,       // mov rax, rdi
+                    0x48, 0x89, 0xfb,       // mov rbx, rdi
+                    0x85, 0xc9,             // test ecx, ecx
+                    0x74, 0x08,             // jz cold
+                    0x48, 0x89, 0xfa,       // mov rdx, rdi
+                    0x45, 0x39, 0xd1,       // cmp r9d, r10d
+                    0xff, 0x27,             // jmp qword ptr [rdi]
                 };
             const std::uint64_t guarded_indirect_rip =
                 reinterpret_cast<std::uint64_t>(
@@ -60120,8 +61515,8 @@ std::string ExerciseTranslationEngineJson() {
                         kGuardedIndirectMarker);
                 OutboundEdgeState guarded_indirect_way(
                     kGuardedIndirectGuestTarget);
-
-
+                // The PIC handoff selects frame teardown from this per-way
+                // convention, so this external marker requires false.
                 guarded_indirect_way.enters_resident_frame = false;
                 guarded_indirect_way.target.store(
                     guarded_indirect_marker, std::memory_order_release);
@@ -60536,11 +61931,11 @@ std::string ExerciseTranslationEngineJson() {
             });
         const std::array<std::uint8_t, 15>
             generic_fixed_scalar_hot_cold = {
-                0x48, 0x89, 0xd8,
-                0x48, 0x83, 0xc0, 0x07,
-                0x48, 0x01, 0xc8,
-                0x48, 0x85, 0xc0,
-                0x74, 0x02,
+                0x48, 0x89, 0xd8,       // mov rax, rbx
+                0x48, 0x83, 0xc0, 0x07, // add rax, 7
+                0x48, 0x01, 0xc8,       // add rax, rcx
+                0x48, 0x85, 0xc0,       // test rax, rax
+                0x74, 0x02,             // jz cold
             };
         LsxDecodedRegion generic_fixed_scalar_block =
             DecodeGuestBasicRegion(
@@ -63609,15 +65004,15 @@ std::string ExerciseTranslationEngineJson() {
             generic_high8_native_memory[1] == 0xabu &&
             ReadGuestGpr64(generic_high8_native_state, LsxGpr::Rax) == 0xabu;
 
-
+        // Keep the parent RAX resident while AH is both merged and consumed.
         // The two inputs cover the fallthrough (hot) and taken (cold) Jcc exits.
         const std::array<std::uint8_t, 13> generic_high8_cached_branch = {
-            0x48, 0x89, 0xf0,
-            0x88, 0xd4,
-            0x88, 0xe1,
-            0x88, 0xe3,
-            0x84, 0xe4,
-            0x74, 0x02,
+            0x48, 0x89, 0xf0, // mov rax, rsi
+            0x88, 0xd4,       // mov ah, dl
+            0x88, 0xe1,       // mov cl, ah
+            0x88, 0xe3,       // mov bl, ah
+            0x84, 0xe4,       // test ah, ah
+            0x74, 0x02,       // jz cold
         };
         LsxDecodedRegion generic_high8_cached_branch_block =
             DecodeGuestBasicRegion(
@@ -64380,7 +65775,7 @@ std::string ExerciseTranslationEngineJson() {
                              runtime_elf_build_identity_ok &&
                              module_relative_native_relocation_ok &&
                              unwind_stop_frames_ok &&
-                             nested_stack_isolation_ok &&
+                             nested_stack_isolation_ok && owned_stack_access_ok &&
                              execute_loop_ok && direct_zero_root_chain_ok && cache_contract_ok &&
                              cache_public_hash_abi_ok &&
                                persistent_ir_derived_recompute_ok && edge_e2e_ok &&
@@ -64470,6 +65865,8 @@ std::string ExerciseTranslationEngineJson() {
             << R"("hleFpBridgeOk":)" << (hle_fp_bridge_ok ? "true" : "false") << ","
             << R"("unwindStopFramesOk":)"
             << (unwind_stop_frames_ok ? "true" : "false") << ","
+            << R"("ownedStackAccessOk":)"
+            << (owned_stack_access_ok ? "true" : "false") << ","
             << R"("nestedStackIsolationOk":)"
             << (nested_stack_isolation_ok ? "true" : "false") << ","
             << R"("mappedSupportsNative":)" << (mapped_block.SupportsInitialNativeTier() ? "true" : "false") << ","
@@ -64859,6 +66256,7 @@ std::string ExerciseTranslationEngineJson() {
         emit_flag("genericIndirectMemoryJmpNativeOk", generic_indirect_memory_jmp_native_ok);
         emit_flag("genericIndirectMemoryCallNativeOk", generic_indirect_memory_call_native_ok);
         emit_flag("genericIndirectPicOk", generic_indirect_pic_ok);
+        emit_flag("genericIndirectPicLifetimeOk", generic_indirect_pic_lifetime_ok);
         emit_flag("genericIndirectPicMonoPolyOk", generic_indirect_pic_mono_poly_ok);
         emit_flag("genericIndirectPicMissPublishHitOk", generic_indirect_pic_miss_publish_hit_ok);
         emit_flag("genericIndirectPicRetStackZeroOk", generic_indirect_pic_ret_stack_zero_ok);

@@ -97,6 +97,23 @@ int NativeThread::CreateDefaultStack(ThreadFunc func, void* arg) {
 #endif
 }
 
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+int NativeThread::CreateDetachedDefaultStack(ThreadFunc func, void* arg) {
+    pthread_t* pthr = reinterpret_cast<pthread_t*>(&native_handle);
+    pthread_attr_t pattr;
+    int result = pthread_attr_init(&pattr);
+    if (result != 0) {
+        return result;
+    }
+    result = pthread_attr_setdetachstate(&pattr, PTHREAD_CREATE_DETACHED);
+    if (result == 0) {
+        result = pthread_create(pthr, &pattr, (PthreadFunc)func, arg);
+    }
+    pthread_attr_destroy(&pattr);
+    return result;
+}
+#endif
+
 void NativeThread::Exit() {
     if (!native_handle) {
         return;
@@ -160,7 +177,7 @@ void NativeThread::Initialize() {
     const auto self = pthread_self();
     tid = (u64)self;
     if (native_handle == 0) {
-        native_handle = static_cast<uintptr_t>(self);
+        native_handle = tid;
     }
 
     const size_t page_size = getpagesize();

@@ -4,11 +4,14 @@
 #include <bit>
 #ifdef __ANDROID__
 #include <android/log.h>
+#include <algorithm>
+#include <atomic>
 #include <cerrno>
-#include <dlfcn.h>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <sys/mman.h>
+#include <vector>
 #endif
 
 #include "common/alignment.h"
@@ -31,11 +34,12 @@ static s32 g_sdk_version = -1;
 static bool g_alias_dmem = false;
 
 #ifdef __ANDROID__
-static bool ExecutorIsHostMmapAddr(VAddr addr);
+static bool ExecutorHostMmapContains(VAddr addr);
 static int ExecutorToHostProt(Core::MemoryProt prot);
-static int ExecutorRegisterFexHostExecutableRange(VAddr addr, u64 size,
-                                                  Core::MemoryProt prot,
-                                                  const char* source);
+static s32 ExecutorHostMprotect(VAddr addr, u64 size, Core::MemoryProt prot);
+static void* ExecutorHostMmap(VAddr requested_addr, u64 size, Core::MemoryProt prot,
+                              bool fixed);
+static s32 ExecutorHostMunmap(VAddr addr, u64 size);
 
 static void ExecutorLiveMmapLog(const char* event, const void* in_addr, u64 len, s32 prot,
                                 s32 flags, s32 fd, s64 phys_addr, const void* out_addr,
@@ -105,6 +109,18 @@ s32 PS4_SYSV_ABI sceKernelAllocateDirectMemory(s64 searchStart, s64 searchEnd, u
     auto* memory = Core::Memory::Instance();
     PAddr phys_addr = memory->Allocate(searchStart, searchEnd, len, alignment, memoryType);
     if (phys_addr == -1) {
+#ifdef __ANDROID__
+        __android_log_print(
+            ANDROID_LOG_ERROR, "LSX4Native",
+            "[EXECUTOR_DMEM_ALLOC_FAIL] searchStart=0x%llx searchEnd=0x%llx "
+            "len=0x%llx alignment=0x%llx memoryType=0x%x physOutPtr=%p result=0x%x",
+            static_cast<unsigned long long>(searchStart),
+            static_cast<unsigned long long>(searchEnd),
+            static_cast<unsigned long long>(len),
+            static_cast<unsigned long long>(alignment), memoryType,
+            static_cast<void*>(physAddrOut),
+            static_cast<unsigned>(ORBIS_KERNEL_ERROR_EAGAIN));
+#endif
         return ORBIS_KERNEL_ERROR_EAGAIN;
     }
 
@@ -145,7 +161,19 @@ s32 PS4_SYSV_ABI sceKernelCheckedReleaseDirectMemory(u64 start, u64 len) {
         return ORBIS_OK;
     }
     auto* memory = Core::Memory::Instance();
-    return memory->Free(start, len, true);
+    const s32 result = memory->Free(start, len, true);
+#ifdef __ANDROID__
+    static std::atomic<u64> release_count{};
+    const u64 count = release_count.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (count <= 32 || std::has_single_bit(count)) {
+        __android_log_print(
+            ANDROID_LOG_INFO, "LSX4Native",
+            "[EXECUTOR_DMEM_RELEASE] checked=1 count=%llu start=0x%llx len=0x%llx result=0x%x",
+            static_cast<unsigned long long>(count), static_cast<unsigned long long>(start),
+            static_cast<unsigned long long>(len), static_cast<unsigned>(result));
+    }
+#endif
+    return result;
 }
 
 s32 PS4_SYSV_ABI sceKernelReleaseDirectMemory(u64 start, u64 len) {
@@ -159,7 +187,18 @@ s32 PS4_SYSV_ABI sceKernelReleaseDirectMemory(u64 start, u64 len) {
         return ORBIS_OK;
     }
     auto* memory = Core::Memory::Instance();
-    memory->Free(start, len, false);
+    const s32 result = memory->Free(start, len, false);
+#ifdef __ANDROID__
+    static std::atomic<u64> release_count{};
+    const u64 count = release_count.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (count <= 32 || std::has_single_bit(count)) {
+        __android_log_print(
+            ANDROID_LOG_INFO, "LSX4Native",
+            "[EXECUTOR_DMEM_RELEASE] checked=0 count=%llu start=0x%llx len=0x%llx result=0x%x",
+            static_cast<unsigned long long>(count), static_cast<unsigned long long>(start),
+            static_cast<unsigned long long>(len), static_cast<unsigned>(result));
+    }
+#endif
     return ORBIS_OK;
 }
 
@@ -387,26 +426,17 @@ s32 PS4_SYSV_ABI sceKernelMprotect(const void* addr, u64 size, s32 prot) {
     const VAddr in_addr = reinterpret_cast<VAddr>(addr);
 
 #ifdef __ANDROID__
-    if (ExecutorIsHostMmapAddr(in_addr)) {
+    if (ExecutorHostMmapContains(in_addr)) {
         constexpr VAddr HostPageSize = 4_KB;
         const VAddr host_aligned_addr = Common::AlignDown(in_addr, HostPageSize);
+        if (size > std::numeric_limits<u64>::max() - (in_addr - host_aligned_addr)) {
+            *__Error() = EINVAL;
+            return ORBIS_KERNEL_ERROR_EINVAL;
+        }
         const u64 host_aligned_size =
             Common::AlignUp(size + in_addr - host_aligned_addr, HostPageSize);
         const auto protection_flags = static_cast<Core::MemoryProt>(prot);
-        const int host_prot = ExecutorToHostProt(protection_flags);
-        if (::mprotect(reinterpret_cast<void*>(host_aligned_addr), host_aligned_size, host_prot) !=
-            0) {
-            *__Error() = errno;
-            return ORBIS_KERNEL_ERROR_EINVAL;
-        }
-        __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
-                            "[EXECUTOR_HOST_MPROTECT] addr=0x%llx size=0x%llx rawAddr=0x%llx "
-                            "rawSize=0x%llx prot=0x%x hostProt=0x%x",
-                            static_cast<unsigned long long>(host_aligned_addr),
-                            static_cast<unsigned long long>(host_aligned_size),
-                            static_cast<unsigned long long>(in_addr),
-                            static_cast<unsigned long long>(size), prot, host_prot);
-        return ORBIS_OK;
+        return ExecutorHostMprotect(host_aligned_addr, host_aligned_size, protection_flags);
     }
 #endif
 
@@ -750,32 +780,389 @@ s32 PS4_SYSV_ABI sceKernelMemoryPoolGetBlockStats(OrbisKernelMemoryPoolBlockStat
 }
 
 #ifdef __ANDROID__
+extern "C" int executor_lsx4_android_fault_signal_owner() __attribute__((weak));
+extern "C" int executor_lsx4_android_fex_signal_api_active() __attribute__((weak));
+extern "C" int executor_lsx4_android_fex_publish_dynamic_executable_range(
+    std::uint64_t address, std::uint64_t size, std::uint64_t range_cookie,
+    std::uint32_t protection, std::uint32_t range_flags) __attribute__((weak));
+extern "C" int executor_lsx4_android_fex_invalidate_dynamic_executable_range(
+    std::uint64_t address, std::uint64_t size, std::uint64_t range_cookie,
+    std::uint32_t invalidate_flags) __attribute__((weak));
+
+namespace {
+
+constexpr std::uint32_t ExecutorFexRangeExecutable = 1u << 0;
+constexpr std::uint32_t ExecutorFexRangeWritable = 1u << 1;
+constexpr std::uint32_t ExecutorFexRangeSelfModifying = 1u << 3;
+constexpr std::uint32_t ExecutorFexInvalidateTranslations = 1u << 0;
+constexpr std::uint32_t ExecutorFexRemoveRegistrations = 1u << 1;
+constexpr std::uint64_t ExecutorDynamicRangeCookieDomain =
+    UINT64_C(0x44594e4d41505258); // "DYNMAPRX"
+
+struct ExecutorHostMmapRange {
+    u64 size{};
+    Core::MemoryProt protection{Core::MemoryProt::NoAccess};
+    std::uint64_t executable_cookie{};
+};
+
+struct ExecutorHostMmapSpan {
+    VAddr address{};
+    u64 size{};
+    Core::MemoryProt protection{Core::MemoryProt::NoAccess};
+    std::uint64_t executable_cookie{};
+};
+
 static std::mutex g_host_mmap_mutex;
-static std::map<VAddr, u64> g_host_mmap_ranges;
+static std::map<VAddr, ExecutorHostMmapRange> g_host_mmap_ranges;
+static std::uint64_t g_dynamic_range_cookie_serial = 1;
 
-void ExecutorRecordHostMmapRange(VAddr start, u64 size) {
-    std::scoped_lock lk{g_host_mmap_mutex};
-    g_host_mmap_ranges[start] = size;
-}
-
-static bool ExecutorTakeHostMmapRange(VAddr addr) {
-    std::scoped_lock lk{g_host_mmap_mutex};
-    auto it = g_host_mmap_ranges.find(addr);
-    if (it == g_host_mmap_ranges.end()) {
+static bool ExecutorRangeEnd(const VAddr address, const u64 size, VAddr& end) {
+    if (size == 0 || size > std::numeric_limits<VAddr>::max() - address) {
         return false;
     }
-    g_host_mmap_ranges.erase(it);
+    end = address + size;
     return true;
 }
 
-static bool ExecutorIsHostMmapAddr(VAddr addr) {
+static bool ExecutorRangeExecutable(const Core::MemoryProt protection) {
+    return True(protection & Core::MemoryProt::CpuExec);
+}
+
+static bool ExecutorRangeWritable(const Core::MemoryProt protection) {
+    return True(protection & Core::MemoryProt::CpuWrite);
+}
+
+static std::uint32_t ExecutorFexProtection(const Core::MemoryProt protection) {
+    return static_cast<std::uint32_t>(protection) & 0x7u;
+}
+
+static std::uint32_t ExecutorFexRangeFlags(const Core::MemoryProt protection) {
+    std::uint32_t flags = 0;
+    if (ExecutorRangeExecutable(protection)) {
+        flags |= ExecutorFexRangeExecutable;
+    }
+    if (ExecutorRangeWritable(protection)) {
+        flags |= ExecutorFexRangeWritable;
+    }
+    if ((flags & (ExecutorFexRangeExecutable | ExecutorFexRangeWritable)) ==
+        (ExecutorFexRangeExecutable | ExecutorFexRangeWritable)) {
+        flags |= ExecutorFexRangeSelfModifying;
+    }
+    return flags;
+}
+
+static std::uint64_t ExecutorMixDynamicRangeCookie(std::uint64_t value) {
+    value ^= value >> 30;
+    value *= UINT64_C(0xbf58476d1ce4e5b9);
+    value ^= value >> 27;
+    value *= UINT64_C(0x94d049bb133111eb);
+    return value ^ (value >> 31);
+}
+
+static std::uint64_t ExecutorAllocateDynamicRangeCookieLocked() {
+    while (g_dynamic_range_cookie_serial != 0 &&
+           g_dynamic_range_cookie_serial != std::numeric_limits<std::uint64_t>::max()) {
+        const std::uint64_t serial = g_dynamic_range_cookie_serial++;
+        const std::uint64_t cookie =
+            ExecutorMixDynamicRangeCookie(ExecutorDynamicRangeCookieDomain ^ serial);
+        // The mixer is a permutation over 64-bit values. Skipping its sole
+        // zero result therefore preserves uniqueness for every live process.
+        if (cookie != 0) {
+            return cookie;
+        }
+    }
+    return 0;
+}
+
+static bool ExecutorFexDynamicRangeActive() {
+    return executor_lsx4_android_fault_signal_owner != nullptr &&
+           executor_lsx4_android_fault_signal_owner() == 2 &&
+           executor_lsx4_android_fex_signal_api_active != nullptr &&
+           executor_lsx4_android_fex_signal_api_active() != 0;
+}
+
+static int ExecutorPublishFexDynamicRange(const ExecutorHostMmapSpan& span,
+                                          const char* source) {
+    if (!ExecutorRangeExecutable(span.protection) || span.size == 0) {
+        return 0;
+    }
+    if (!ExecutorFexDynamicRangeActive()) {
+        return 0;
+    }
+    if (span.executable_cookie == 0 ||
+        executor_lsx4_android_fex_publish_dynamic_executable_range == nullptr) {
+        __android_log_print(
+            ANDROID_LOG_ERROR, "LSX4Native",
+            "[EXECUTOR_FEX_DYNAMIC_EXEC_RANGE] op=publish source=%s addr=0x%llx "
+            "size=0x%llx cookie=0x%llx result=missing_bridge",
+            source, static_cast<unsigned long long>(span.address),
+            static_cast<unsigned long long>(span.size),
+            static_cast<unsigned long long>(span.executable_cookie));
+        return -4;
+    }
+    const std::uint32_t protection = ExecutorFexProtection(span.protection);
+    const std::uint32_t range_flags = ExecutorFexRangeFlags(span.protection);
+    const int rc = executor_lsx4_android_fex_publish_dynamic_executable_range(
+        span.address, span.size, span.executable_cookie, protection, range_flags);
+    __android_log_print(
+        rc == 0 ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR, "LSX4Native",
+        "[EXECUTOR_FEX_DYNAMIC_EXEC_RANGE] op=publish source=%s addr=0x%llx "
+        "size=0x%llx cookie=0x%llx prot=0x%x flags=0x%x rc=%d",
+        source, static_cast<unsigned long long>(span.address),
+        static_cast<unsigned long long>(span.size),
+        static_cast<unsigned long long>(span.executable_cookie), protection,
+        range_flags, rc);
+    return rc;
+}
+
+static int ExecutorInvalidateFexDynamicRange(const ExecutorHostMmapSpan& span,
+                                             const std::uint32_t flags,
+                                             const char* source) {
+    if (!ExecutorRangeExecutable(span.protection) || span.size == 0) {
+        return 0;
+    }
+    if (!ExecutorFexDynamicRangeActive()) {
+        return 0;
+    }
+    if (span.executable_cookie == 0 ||
+        executor_lsx4_android_fex_invalidate_dynamic_executable_range == nullptr) {
+        __android_log_print(
+            ANDROID_LOG_ERROR, "LSX4Native",
+            "[EXECUTOR_FEX_DYNAMIC_EXEC_RANGE] op=invalidate source=%s addr=0x%llx "
+            "size=0x%llx cookie=0x%llx flags=0x%x result=missing_bridge",
+            source, static_cast<unsigned long long>(span.address),
+            static_cast<unsigned long long>(span.size),
+            static_cast<unsigned long long>(span.executable_cookie), flags);
+        return -4;
+    }
+    const int rc = executor_lsx4_android_fex_invalidate_dynamic_executable_range(
+        span.address, span.size, span.executable_cookie, flags);
+    __android_log_print(
+        rc == 0 ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR, "LSX4Native",
+        "[EXECUTOR_FEX_DYNAMIC_EXEC_RANGE] op=invalidate source=%s addr=0x%llx "
+        "size=0x%llx cookie=0x%llx flags=0x%x rc=%d",
+        source, static_cast<unsigned long long>(span.address),
+        static_cast<unsigned long long>(span.size),
+        static_cast<unsigned long long>(span.executable_cookie), flags, rc);
+    return rc;
+}
+
+static std::vector<ExecutorHostMmapSpan> ExecutorOverlappingHostRangesLocked(
+    const VAddr begin, const VAddr end) {
+    std::vector<ExecutorHostMmapSpan> spans;
+    auto it = g_host_mmap_ranges.upper_bound(begin);
+    if (it != g_host_mmap_ranges.begin()) {
+        --it;
+    }
+    for (; it != g_host_mmap_ranges.end(); ++it) {
+        VAddr span_end = 0;
+        if (!ExecutorRangeEnd(it->first, it->second.size, span_end)) {
+            continue;
+        }
+        if (span_end <= begin) {
+            continue;
+        }
+        if (it->first >= end) {
+            break;
+        }
+        spans.push_back({it->first, it->second.size, it->second.protection,
+                         it->second.executable_cookie});
+    }
+    return spans;
+}
+
+static bool ExecutorRangesCover(const std::vector<ExecutorHostMmapSpan>& spans,
+                                const VAddr begin, const VAddr end) {
+    VAddr cursor = begin;
+    for (const auto& span : spans) {
+        VAddr span_end = 0;
+        if (!ExecutorRangeEnd(span.address, span.size, span_end) || span_end <= cursor) {
+            continue;
+        }
+        if (span.address > cursor) {
+            return false;
+        }
+        cursor = std::min(end, span_end);
+        if (cursor == end) {
+            return true;
+        }
+    }
+    return cursor == end;
+}
+
+static bool ExecutorAssignExecutableCookiesLocked(
+    std::vector<ExecutorHostMmapSpan>& spans) {
+    for (auto& span : spans) {
+        if (!ExecutorRangeExecutable(span.protection)) {
+            span.executable_cookie = 0;
+            continue;
+        }
+        span.executable_cookie = ExecutorAllocateDynamicRangeCookieLocked();
+        if (span.executable_cookie == 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static std::vector<ExecutorHostMmapSpan> ExecutorReplaceHostRangeLocked(
+    const std::vector<ExecutorHostMmapSpan>& old_spans, const VAddr begin,
+    const VAddr end, const Core::MemoryProt replacement,
+    const bool include_replacement) {
+    std::vector<ExecutorHostMmapSpan> next;
+    next.reserve(old_spans.size() * 3 + (old_spans.empty() && include_replacement ? 1 : 0));
+    VAddr replacement_cursor = begin;
+    for (const auto& old : old_spans) {
+        const VAddr old_end = old.address + old.size;
+        if (old.address < begin) {
+            next.push_back({old.address, begin - old.address, old.protection, 0});
+        }
+        const VAddr intersection_begin = std::max(old.address, begin);
+        const VAddr intersection_end = std::min(old_end, end);
+        if (include_replacement && intersection_begin < intersection_end) {
+            if (replacement_cursor < intersection_begin) {
+                next.push_back({replacement_cursor, intersection_begin - replacement_cursor,
+                                replacement, 0});
+            }
+            next.push_back({intersection_begin, intersection_end - intersection_begin,
+                            replacement, 0});
+            replacement_cursor = intersection_end;
+        }
+        if (old_end > end) {
+            next.push_back({end, old_end - end, old.protection, 0});
+        }
+    }
+    if (include_replacement && replacement_cursor < end) {
+        next.push_back({replacement_cursor, end - replacement_cursor, replacement, 0});
+    }
+    return next;
+}
+
+static void ExecutorEraseHostRangesLocked(
+    const std::vector<ExecutorHostMmapSpan>& spans) {
+    for (const auto& span : spans) {
+        g_host_mmap_ranges.erase(span.address);
+    }
+}
+
+static void ExecutorInsertHostRangesLocked(
+    const std::vector<ExecutorHostMmapSpan>& spans) {
+    for (const auto& span : spans) {
+        g_host_mmap_ranges.emplace(
+            span.address,
+            ExecutorHostMmapRange{span.size, span.protection, span.executable_cookie});
+    }
+}
+
+static bool ExecutorRemoveExecutableRanges(
+    const std::vector<ExecutorHostMmapSpan>& spans, const char* source) {
+    bool ok = true;
+    for (const auto& span : spans) {
+        if (ExecutorRangeExecutable(span.protection) &&
+            ExecutorInvalidateFexDynamicRange(
+                span, ExecutorFexInvalidateTranslations |
+                          ExecutorFexRemoveRegistrations,
+                source) != 0) {
+            ok = false;
+        }
+    }
+    return ok;
+}
+
+static bool ExecutorPublishExecutableRanges(
+    const std::vector<ExecutorHostMmapSpan>& spans, std::size_t& published_count,
+    const char* source) {
+    published_count = 0;
+    for (const auto& span : spans) {
+        if (!ExecutorRangeExecutable(span.protection)) {
+            continue;
+        }
+        if (ExecutorPublishFexDynamicRange(span, source) != 0) {
+            return false;
+        }
+        ++published_count;
+    }
+    return true;
+}
+
+static void ExecutorRemovePublishedExecutableRanges(
+    const std::vector<ExecutorHostMmapSpan>& spans, std::size_t published_count,
+    const char* source) {
+    for (const auto& span : spans) {
+        if (!ExecutorRangeExecutable(span.protection) || published_count == 0) {
+            continue;
+        }
+        (void)ExecutorInvalidateFexDynamicRange(
+            span, ExecutorFexInvalidateTranslations |
+                      ExecutorFexRemoveRegistrations,
+            source);
+        --published_count;
+    }
+}
+
+static bool ExecutorRestoreHostProtections(
+    const std::vector<ExecutorHostMmapSpan>& old_spans, const VAddr begin,
+    const VAddr end) {
+    bool ok = true;
+    for (const auto& old : old_spans) {
+        const VAddr old_end = old.address + old.size;
+        const VAddr restore_begin = std::max(old.address, begin);
+        const VAddr restore_end = std::min(old_end, end);
+        if (restore_begin < restore_end &&
+            ::mprotect(reinterpret_cast<void*>(restore_begin),
+                       restore_end - restore_begin,
+                       ExecutorToHostProt(old.protection)) != 0) {
+            ok = false;
+        }
+    }
+    return ok;
+}
+
+} // namespace
+
+extern "C" __attribute__((visibility("default"), used)) int
+executor_lsx4_android_is_live_dynamic_guest_executable_address(
+    const std::uint64_t address) {
+    if (address == 0) {
+        return 0;
+    }
+
+    std::scoped_lock lock{g_host_mmap_mutex};
+    auto it = g_host_mmap_ranges.upper_bound(address);
+    if (it == g_host_mmap_ranges.begin()) {
+        return 0;
+    }
+    --it;
+
+    VAddr end = 0;
+    const auto& range = it->second;
+    if (!ExecutorRangeEnd(it->first, range.size, end) || address < it->first ||
+        address >= end) {
+        return 0;
+    }
+
+    // The interval map is committed only after mmap/mprotect publication and
+    // is erased only after a successful retirement/unmap transaction.  A
+    // non-zero executable cookie therefore identifies the currently live
+    // generation, while RW-only and retired intervals fail closed.
+    return ExecutorRangeExecutable(range.protection) &&
+                   range.executable_cookie != 0
+               ? 1
+               : 0;
+}
+
+static bool ExecutorHostMmapContains(const VAddr addr) {
     std::scoped_lock lk{g_host_mmap_mutex};
     auto it = g_host_mmap_ranges.upper_bound(addr);
     if (it == g_host_mmap_ranges.begin()) {
         return false;
     }
     --it;
-    return addr >= it->first && addr < it->first + it->second;
+    VAddr end = 0;
+    if (!ExecutorRangeEnd(it->first, it->second.size, end)) {
+        return false;
+    }
+    return addr >= it->first && addr < end;
 }
 
 static int ExecutorToHostProt(Core::MemoryProt prot) {
@@ -792,69 +1179,256 @@ static int ExecutorToHostProt(Core::MemoryProt prot) {
     return host_prot;
 }
 
-using ExecutorFexRegisterGuestExecutableRangeFn = int (*)(std::uint64_t address,
-                                                           std::uint64_t size,
-                                                           std::uint32_t prot);
+static s32 ExecutorHostMprotect(const VAddr addr, const u64 size,
+                                const Core::MemoryProt protection) {
+    VAddr end = 0;
+    if (!ExecutorRangeEnd(addr, size, end)) {
+        *__Error() = EINVAL;
+        return ORBIS_KERNEL_ERROR_EINVAL;
+    }
 
-static ExecutorFexRegisterGuestExecutableRangeFn ExecutorResolveFexExecRangeRegistrar() {
-    void* sym = dlsym(RTLD_DEFAULT, "executor_fexcore_register_guest_executable_range");
-    if (sym == nullptr) {
-        void* handle = dlopen("libexecutor_fexcore_embed.so", RTLD_NOW | RTLD_NOLOAD);
-        if (handle != nullptr) {
-            sym = dlsym(handle, "executor_fexcore_register_guest_executable_range");
+    std::scoped_lock lock{g_host_mmap_mutex};
+    const auto old_spans = ExecutorOverlappingHostRangesLocked(addr, end);
+    if (!ExecutorRangesCover(old_spans, addr, end)) {
+        *__Error() = EINVAL;
+        return ORBIS_KERNEL_ERROR_EINVAL;
+    }
+
+    const bool protection_changes = std::any_of(
+        old_spans.begin(), old_spans.end(),
+        [protection](const auto& span) { return span.protection != protection; });
+    if (!protection_changes) {
+        if (::mprotect(reinterpret_cast<void*>(addr), size,
+                       ExecutorToHostProt(protection)) != 0) {
+            *__Error() = errno;
+            return ORBIS_KERNEL_ERROR_EINVAL;
+        }
+        if (ExecutorRangeExecutable(protection) &&
+            ExecutorRangeWritable(protection)) {
+            for (const auto& old : old_spans) {
+                const VAddr old_end = old.address + old.size;
+                ExecutorHostMmapSpan changed{
+                    std::max(old.address, addr),
+                    std::min(old_end, end) - std::max(old.address, addr),
+                    old.protection, old.executable_cookie};
+                if (changed.size != 0 &&
+                    ExecutorInvalidateFexDynamicRange(
+                        changed, ExecutorFexInvalidateTranslations,
+                        "mprotect_wx_barrier") != 0) {
+                    *__Error() = EIO;
+                    return ORBIS_KERNEL_ERROR_EIO;
+                }
+            }
+        }
+        return ORBIS_OK;
+    }
+
+    auto next_spans =
+        ExecutorReplaceHostRangeLocked(old_spans, addr, end, protection, true);
+    if (!ExecutorAssignExecutableCookiesLocked(next_spans)) {
+        *__Error() = EOVERFLOW;
+        return ORBIS_KERNEL_ERROR_EOVERFLOW;
+    }
+    if (!ExecutorRemoveExecutableRanges(old_spans, "mprotect_remove_old")) {
+        std::size_t restored = 0;
+        (void)ExecutorPublishExecutableRanges(old_spans, restored,
+                                              "mprotect_remove_rollback");
+        *__Error() = EIO;
+        return ORBIS_KERNEL_ERROR_EIO;
+    }
+    if (::mprotect(reinterpret_cast<void*>(addr), size,
+                   ExecutorToHostProt(protection)) != 0) {
+        const int saved_errno = errno;
+        std::size_t restored = 0;
+        (void)ExecutorPublishExecutableRanges(old_spans, restored,
+                                              "mprotect_os_rollback");
+        *__Error() = saved_errno;
+        return ORBIS_KERNEL_ERROR_EINVAL;
+    }
+
+    std::size_t published = 0;
+    if (!ExecutorPublishExecutableRanges(next_spans, published,
+                                         "mprotect_publish_new")) {
+        ExecutorRemovePublishedExecutableRanges(next_spans, published,
+                                                "mprotect_publish_cleanup");
+        const bool host_restored =
+            ExecutorRestoreHostProtections(old_spans, addr, end);
+        if (host_restored) {
+            std::size_t restored = 0;
+            (void)ExecutorPublishExecutableRanges(old_spans, restored,
+                                                  "mprotect_publish_rollback");
+        }
+        *__Error() = EIO;
+        return ORBIS_KERNEL_ERROR_EIO;
+    }
+
+    ExecutorEraseHostRangesLocked(old_spans);
+    ExecutorInsertHostRangesLocked(next_spans);
+    __android_log_print(
+        ANDROID_LOG_INFO, "LSX4Native",
+        "[EXECUTOR_HOST_MPROTECT] addr=0x%llx size=0x%llx prot=0x%x "
+        "oldIntervals=%zu newIntervals=%zu",
+        static_cast<unsigned long long>(addr),
+        static_cast<unsigned long long>(size),
+        static_cast<unsigned int>(protection), old_spans.size(),
+        next_spans.size());
+    return ORBIS_OK;
+}
+
+static void* ExecutorHostMmap(const VAddr requested_addr, const u64 size,
+                              const Core::MemoryProt protection,
+                              const bool fixed) {
+    VAddr requested_end = 0;
+    if (size == 0 || (fixed && !ExecutorRangeEnd(requested_addr, size, requested_end))) {
+        *__Error() = EINVAL;
+        return MAP_FAILED;
+    }
+
+    std::scoped_lock lock{g_host_mmap_mutex};
+    std::vector<ExecutorHostMmapSpan> old_spans;
+    std::vector<ExecutorHostMmapSpan> survivors;
+    if (fixed) {
+        old_spans = ExecutorOverlappingHostRangesLocked(requested_addr, requested_end);
+        survivors = ExecutorReplaceHostRangeLocked(
+            old_spans, requested_addr, requested_end, Core::MemoryProt::NoAccess,
+            false);
+        if (!ExecutorAssignExecutableCookiesLocked(survivors)) {
+            *__Error() = EOVERFLOW;
+            return MAP_FAILED;
+        }
+        if (!ExecutorRemoveExecutableRanges(old_spans, "mmap_fixed_remove_old")) {
+            std::size_t restored = 0;
+            (void)ExecutorPublishExecutableRanges(old_spans, restored,
+                                                  "mmap_fixed_remove_rollback");
+            *__Error() = EIO;
+            return MAP_FAILED;
         }
     }
-    return reinterpret_cast<ExecutorFexRegisterGuestExecutableRangeFn>(sym);
+
+    const int host_flags = MAP_PRIVATE | MAP_ANONYMOUS | (fixed ? MAP_FIXED : 0);
+    void* const host_addr =
+        ::mmap(fixed ? reinterpret_cast<void*>(requested_addr) : nullptr, size,
+               ExecutorToHostProt(protection), host_flags, -1, 0);
+    if (host_addr == MAP_FAILED) {
+        const int saved_errno = errno;
+        if (fixed) {
+            std::size_t restored = 0;
+            (void)ExecutorPublishExecutableRanges(old_spans, restored,
+                                                  "mmap_fixed_os_rollback");
+        }
+        *__Error() = saved_errno;
+        return MAP_FAILED;
+    }
+
+    const VAddr mapped_addr = reinterpret_cast<VAddr>(host_addr);
+    VAddr mapped_end = 0;
+    if (!ExecutorRangeEnd(mapped_addr, size, mapped_end) ||
+        (fixed && mapped_addr != requested_addr) ||
+        (!fixed && !ExecutorOverlappingHostRangesLocked(mapped_addr, mapped_end).empty())) {
+        (void)::munmap(host_addr, size);
+        if (fixed) {
+            std::size_t survivor_published = 0;
+            (void)ExecutorPublishExecutableRanges(
+                survivors, survivor_published, "mmap_geometry_survivors");
+            ExecutorEraseHostRangesLocked(old_spans);
+            ExecutorInsertHostRangesLocked(survivors);
+        }
+        *__Error() = EIO;
+        return MAP_FAILED;
+    }
+
+    std::vector<ExecutorHostMmapSpan> next_spans = survivors;
+    next_spans.push_back({mapped_addr, size, protection, 0});
+    if (!ExecutorAssignExecutableCookiesLocked(next_spans)) {
+        (void)::munmap(host_addr, size);
+        if (fixed) {
+            std::size_t survivor_published = 0;
+            (void)ExecutorPublishExecutableRanges(
+                survivors, survivor_published, "mmap_cookie_survivors");
+            ExecutorEraseHostRangesLocked(old_spans);
+            ExecutorInsertHostRangesLocked(survivors);
+        }
+        *__Error() = EOVERFLOW;
+        return MAP_FAILED;
+    }
+
+    std::size_t published = 0;
+    if (!ExecutorPublishExecutableRanges(next_spans, published,
+                                         "mmap_publish_new")) {
+        ExecutorRemovePublishedExecutableRanges(next_spans, published,
+                                                "mmap_publish_cleanup");
+        (void)::munmap(host_addr, size);
+        if (fixed) {
+            std::size_t survivor_published = 0;
+            (void)ExecutorPublishExecutableRanges(survivors, survivor_published,
+                                                  "mmap_publish_survivors");
+            ExecutorEraseHostRangesLocked(old_spans);
+            ExecutorInsertHostRangesLocked(survivors);
+        }
+        *__Error() = EIO;
+        return MAP_FAILED;
+    }
+
+    if (fixed) {
+        ExecutorEraseHostRangesLocked(old_spans);
+    }
+    ExecutorInsertHostRangesLocked(next_spans);
+    return host_addr;
 }
 
-static std::uint32_t ExecutorToElfSegmentProt(Core::MemoryProt prot) {
-    constexpr std::uint32_t ElfPfExecute = 0x1;
-    constexpr std::uint32_t ElfPfWrite = 0x2;
-    constexpr std::uint32_t ElfPfRead = 0x4;
-
-    std::uint32_t elf_prot = 0;
-    if (True(prot & Core::MemoryProt::CpuRead)) {
-        elf_prot |= ElfPfRead;
-    }
-    if (True(prot & Core::MemoryProt::CpuWrite)) {
-        elf_prot |= ElfPfWrite;
-    }
-    if (True(prot & Core::MemoryProt::CpuExec)) {
-        elf_prot |= ElfPfExecute;
-    }
-    return elf_prot;
-}
-
-static int ExecutorRegisterFexHostExecutableRange(VAddr addr, u64 size,
-                                                  Core::MemoryProt prot,
-                                                  const char* source) {
-    if (!True(prot & Core::MemoryProt::CpuExec) || size == 0) {
-        return 0;
+static s32 ExecutorHostMunmap(const VAddr addr, const u64 size) {
+    VAddr end = 0;
+    if (!ExecutorRangeEnd(addr, size, end)) {
+        *__Error() = EINVAL;
+        return ORBIS_KERNEL_ERROR_EINVAL;
     }
 
-    const ExecutorFexRegisterGuestExecutableRangeFn registrar =
-        ExecutorResolveFexExecRangeRegistrar();
-    if (registrar == nullptr) {
-        __android_log_print(ANDROID_LOG_WARN, "LSX4Native",
-                            "[EXECUTOR_FEX_DYNAMIC_EXEC_RANGE] source=%s addr=0x%llx "
-                            "size=0x%llx prot=0x%x result=no_registrar",
-                            source ? source : "unknown",
-                            static_cast<unsigned long long>(addr),
-                            static_cast<unsigned long long>(size),
-                            static_cast<unsigned int>(prot));
-        return -1;
+    std::scoped_lock lock{g_host_mmap_mutex};
+    const auto old_spans = ExecutorOverlappingHostRangesLocked(addr, end);
+    if (!ExecutorRangesCover(old_spans, addr, end)) {
+        *__Error() = EINVAL;
+        return ORBIS_KERNEL_ERROR_EINVAL;
+    }
+    auto survivors = ExecutorReplaceHostRangeLocked(
+        old_spans, addr, end, Core::MemoryProt::NoAccess, false);
+    if (!ExecutorAssignExecutableCookiesLocked(survivors)) {
+        *__Error() = EOVERFLOW;
+        return ORBIS_KERNEL_ERROR_EOVERFLOW;
+    }
+    if (!ExecutorRemoveExecutableRanges(old_spans, "munmap_remove_old")) {
+        std::size_t restored = 0;
+        (void)ExecutorPublishExecutableRanges(old_spans, restored,
+                                              "munmap_remove_rollback");
+        *__Error() = EIO;
+        return ORBIS_KERNEL_ERROR_EIO;
     }
 
-    const std::uint32_t elf_prot = ExecutorToElfSegmentProt(prot);
-    const int rc = registrar(addr, size, elf_prot);
-    __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
-                        "[EXECUTOR_FEX_DYNAMIC_EXEC_RANGE] source=%s addr=0x%llx size=0x%llx "
-                        "orbisProt=0x%x elfProt=0x%x rc=%d",
-                        source ? source : "unknown",
-                        static_cast<unsigned long long>(addr),
-                        static_cast<unsigned long long>(size),
-                        static_cast<unsigned int>(prot), elf_prot, rc);
-    return rc;
+    std::size_t survivors_published = 0;
+    if (!ExecutorPublishExecutableRanges(survivors, survivors_published,
+                                         "munmap_publish_survivors")) {
+        ExecutorRemovePublishedExecutableRanges(
+            survivors, survivors_published, "munmap_publish_cleanup");
+        std::size_t restored = 0;
+        (void)ExecutorPublishExecutableRanges(old_spans, restored,
+                                              "munmap_publish_rollback");
+        *__Error() = EIO;
+        return ORBIS_KERNEL_ERROR_EIO;
+    }
+
+    if (::munmap(reinterpret_cast<void*>(addr), size) != 0) {
+        const int saved_errno = errno;
+        ExecutorRemovePublishedExecutableRanges(
+            survivors, survivors_published, "munmap_os_cleanup");
+        std::size_t restored = 0;
+        (void)ExecutorPublishExecutableRanges(old_spans, restored,
+                                              "munmap_os_rollback");
+        *__Error() = saved_errno;
+        return ORBIS_KERNEL_ERROR_EINVAL;
+    }
+
+    ExecutorEraseHostRangesLocked(old_spans);
+    ExecutorInsertHostRangesLocked(survivors);
+    return ORBIS_OK;
 }
 #endif
 
@@ -888,20 +1462,14 @@ void* PS4_SYSV_ABI posix_mmap(void* addr, u64 len, s32 prot, s32 flags, s32 fd, 
          True(mem_flags & Core::MemoryMapFlags::Stack)) &&
         fd == -1) {
         const bool fixed = True(mem_flags & Core::MemoryMapFlags::Fixed);
-        int host_flags = MAP_PRIVATE | MAP_ANONYMOUS | (fixed ? MAP_FIXED : 0);
-        void* host_addr = ::mmap(fixed ? reinterpret_cast<void*>(aligned_addr) : nullptr, aligned_size,
-                                 prot, host_flags, -1, 0);
+        void* host_addr = ExecutorHostMmap(aligned_addr, aligned_size, mem_prot, fixed);
         if (host_addr == MAP_FAILED) {
-            *__Error() = errno;
 #ifdef __ANDROID__
             ExecutorLiveMmapLog("posix_mmap_host_fail", addr, len, prot, flags, fd, phys_addr,
                                 reinterpret_cast<void*>(-1), *__Error(), -1);
 #endif
             return reinterpret_cast<void*>(-1);
         }
-        ExecutorRecordHostMmapRange(reinterpret_cast<VAddr>(host_addr), aligned_size);
-        ExecutorRegisterFexHostExecutableRange(reinterpret_cast<VAddr>(host_addr), aligned_size,
-                                               mem_prot, "posix_mmap_host");
 #ifdef __ANDROID__
         ExecutorLiveMmapLog("posix_mmap_host_ok", addr, len, prot, flags, fd, phys_addr,
                             host_addr, 0, ORBIS_OK);
@@ -989,18 +1557,35 @@ s32 PS4_SYSV_ABI sceKernelMunmap(void* addr, u64 len) {
         return ORBIS_KERNEL_ERROR_EINVAL;
     }
 #ifdef __ANDROID__
-    if (ExecutorIsHostMmapAddr(std::bit_cast<VAddr>(addr))) {
+    if (ExecutorHostMmapContains(std::bit_cast<VAddr>(addr))) {
         const u64 aligned_size = Common::AlignUp(len, 16_KB);
-        ExecutorTakeHostMmapRange(std::bit_cast<VAddr>(addr));
-        if (::munmap(addr, aligned_size) != 0) {
-            *__Error() = errno;
-            return ORBIS_KERNEL_ERROR_EINVAL;
+        const s32 result = ExecutorHostMunmap(std::bit_cast<VAddr>(addr), aligned_size);
+        static std::atomic<u64> host_unmap_count{};
+        const u64 count = host_unmap_count.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (count <= 32 || std::has_single_bit(count)) {
+            __android_log_print(
+                ANDROID_LOG_INFO, "LSX4Native",
+                "[EXECUTOR_MUNMAP] host=1 count=%llu addr=%p len=0x%llx result=0x%x",
+                static_cast<unsigned long long>(count), addr,
+                static_cast<unsigned long long>(aligned_size), static_cast<unsigned>(result));
         }
-        return ORBIS_OK;
+        return result;
     }
 #endif
     auto* memory = Core::Memory::Instance();
-    return memory->UnmapMemory(std::bit_cast<VAddr>(addr), len);
+    const s32 result = memory->UnmapMemory(std::bit_cast<VAddr>(addr), len);
+#ifdef __ANDROID__
+    static std::atomic<u64> guest_unmap_count{};
+    const u64 count = guest_unmap_count.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (count <= 32 || std::has_single_bit(count)) {
+        __android_log_print(
+            ANDROID_LOG_INFO, "LSX4Native",
+            "[EXECUTOR_MUNMAP] host=0 count=%llu addr=%p len=0x%llx result=0x%x",
+            static_cast<unsigned long long>(count), addr, static_cast<unsigned long long>(len),
+            static_cast<unsigned>(result));
+    }
+#endif
+    return result;
 }
 
 s32 PS4_SYSV_ABI posix_munmap(void* addr, u64 len) {

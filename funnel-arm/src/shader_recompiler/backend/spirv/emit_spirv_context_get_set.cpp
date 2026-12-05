@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstdlib>
+
 #include "common/assert.h"
-#include "common/config.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_bounds.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_instructions.h"
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
@@ -17,6 +18,50 @@ namespace Shader::Backend::SPIRV {
 
 using PointerType = EmitContext::PointerType;
 using PointerSize = EmitContext::PointerSize;
+
+namespace {
+
+bool DiagnosticForceFragmentRawInput0() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("EXECUTOR_DIAGNOSTIC_FS_RAW_INPUT0");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled;
+}
+
+bool DiagnosticFragmentImageQuerySize() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("EXECUTOR_DIAGNOSTIC_FS_QUERY_SIZE");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled;
+}
+
+bool DiagnosticForceFragmentFragCoord() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("EXECUTOR_DIAGNOSTIC_FS_FRAGCOORD");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled;
+}
+
+bool DiagnosticForceFragmentFragCoordMonoX() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("EXECUTOR_DIAGNOSTIC_FS_FRAGCOORD_MONO_X");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled;
+}
+
+bool DiagnosticForceFragmentFragCoordMonoY() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("EXECUTOR_DIAGNOSTIC_FS_FRAGCOORD_MONO_Y");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled;
+}
+
+} // namespace
 
 static std::pair<Id, bool> OutputAttrComponentType(EmitContext& ctx, IR::Attribute attr) {
     if (IR::IsParam(attr)) {
@@ -60,7 +105,7 @@ Id EmitGetUserData(EmitContext& ctx, IR::ScalarReg reg) {
 
 Id EmitReadConst(EmitContext& ctx, IR::Inst* inst, Id addr, Id offset) {
     const u32 flatbuf_off_dw = inst->Flags<u32>();
-    if (!Config::directMemoryAccess()) {
+    if (!ctx.info.uses_dma) {
         return ctx.EmitFlatbufferLoad(ctx.ConstU32(flatbuf_off_dw));
     }
     if (flatbuf_off_dw == 0) {
@@ -228,10 +273,79 @@ void EmitSetAttribute(EmitContext& ctx, IR::Attribute attr, Id value, u32 elemen
     if (IR::IsMrt(attr)) {
         const u32 index{u32(attr) - u32(IR::Attribute::RenderTarget0)};
         const auto& info{ctx.frag_outputs.at(index)};
-        if (Libraries::GnmDriver::ExecutorReplayActive() &&
-            Libraries::GnmDriver::ExecutorReplayForcePsConst()) {
+        if (DiagnosticFragmentImageQuerySize()) {
+            const Id diagnostic_vector = GetDiagnosticFragmentImageQuerySize(ctx);
+            const Id diagnostic_value =
+                ctx.OpCompositeExtract(ctx.F32[1], diagnostic_vector, element);
+            const Id converted = info.is_integer
+                                     ? ctx.OpBitcast(info.component_type, diagnostic_value)
+                                     : diagnostic_value;
+            if (info.num_components == 1) {
+                ctx.OpStore(info.id, converted);
+            } else {
+                ctx.OpStore(ctx.OpAccessChain(info.pointer_type, info.id,
+                                              ctx.ConstU32(element)),
+                            converted);
+            }
+            return;
+        }
+        if (DiagnosticForceFragmentFragCoord() || DiagnosticForceFragmentFragCoordMonoX() ||
+            DiagnosticForceFragmentFragCoordMonoY()) {
+            Id diagnostic_value = element == 3 ? ctx.ConstF32(1.0f) : ctx.f32_zero_value;
+            const bool mono_x = DiagnosticForceFragmentFragCoordMonoX();
+            const bool mono_y = DiagnosticForceFragmentFragCoordMonoY();
+            if (((mono_x || mono_y) && element < 3) ||
+                (!mono_x && !mono_y && element < 2)) {
+                const u32 coordinate_component = mono_x ? 0u : (mono_y ? 1u : element);
+                const Id coordinate = ctx.OpCompositeExtract(ctx.F32[1], ctx.frag_coord_value,
+                                                              coordinate_component);
+                const float reciprocal_extent = coordinate_component == 0 ? (1.0f / 1920.0f)
+                                                                           : (1.0f / 1080.0f);
+                diagnostic_value = ctx.OpFMul(ctx.F32[1], coordinate,
+                                              ctx.ConstF32(reciprocal_extent));
+            }
+            const Id converted = info.is_integer
+                                     ? ctx.OpBitcast(info.component_type, diagnostic_value)
+                                     : diagnostic_value;
+            if (info.num_components == 1) {
+                ctx.OpStore(info.id, converted);
+            } else {
+                ctx.OpStore(ctx.OpAccessChain(info.pointer_type, info.id,
+                                              ctx.ConstU32(element)),
+                            converted);
+            }
+            return;
+        }
+        if (DiagnosticForceFragmentRawInput0() && !ctx.input_params.empty()) {
+            const auto& input = ctx.input_params.at(0);
+            Id diagnostic_value = element == 3 ? ctx.ConstF32(1.0f) : ctx.f32_zero_value;
+            if (!input.is_array && element < input.num_components) {
+                const Id loaded = input.num_components > 1
+                                      ? ctx.OpLoad(input.component_type,
+                                                   ctx.OpAccessChain(input.pointer_type, input.id,
+                                                                     ctx.ConstU32(element)))
+                                      : ctx.OpLoad(input.component_type, input.id);
+                diagnostic_value =
+                    input.is_integer ? ctx.OpBitcast(ctx.F32[1], loaded) : loaded;
+            }
+            const Id converted = info.is_integer
+                                     ? ctx.OpBitcast(info.component_type, diagnostic_value)
+                                     : diagnostic_value;
+            if (info.num_components == 1) {
+                ctx.OpStore(info.id, converted);
+            } else {
+                ctx.OpStore(ctx.OpAccessChain(info.pointer_type, info.id,
+                                              ctx.ConstU32(element)),
+                            converted);
+            }
+            return;
+        }
+        const bool replay_force = Libraries::GnmDriver::ExecutorReplayActive() &&
+                                  Libraries::GnmDriver::ExecutorReplayForcePsConst();
+        const bool solid_force = Libraries::GnmDriver::ExecutorDiagnosticForcePsConstSolid();
+        if (replay_force || solid_force) {
             Id cval = ctx.ConstF32(element == 1 ? 0.0f : 1.0f);
-            if (!ctx.input_params.empty()) {
+            if (!solid_force && !ctx.input_params.empty()) {
                 const auto& p = ctx.input_params.at(0);
                 if (!p.is_array && element < p.num_components) {
                     Id v = p.num_components > 1
@@ -292,8 +406,13 @@ void EmitSetAttributeVector(EmitContext& ctx, IR::Attribute attr,
     ASSERT(values.size() == info.num_components);
     ASSERT(values.size() > 1 && values.size() <= 4);
 
-    if (Libraries::GnmDriver::ExecutorReplayActive() &&
-        Libraries::GnmDriver::ExecutorReplayForcePsConst()) {
+    if (DiagnosticFragmentImageQuerySize() ||
+        DiagnosticForceFragmentFragCoord() || DiagnosticForceFragmentFragCoordMonoX() ||
+        DiagnosticForceFragmentFragCoordMonoY() ||
+        DiagnosticForceFragmentRawInput0() ||
+        (Libraries::GnmDriver::ExecutorReplayActive() &&
+         Libraries::GnmDriver::ExecutorReplayForcePsConst()) ||
+        Libraries::GnmDriver::ExecutorDiagnosticForcePsConstSolid()) {
         for (u32 component = 0; component < values.size(); ++component) {
             EmitSetAttribute(ctx, attr, values[component], component);
         }

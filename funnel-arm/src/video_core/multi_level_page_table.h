@@ -31,7 +31,13 @@ class MultiLevelPageTable final {
     using L1Page = std::array<Entry, NumEntriesPerL1Page>;
 
 public:
-    explicit MultiLevelPageTable() : first_level_map{1ULL << FirstLevelBits, nullptr} {}
+    explicit MultiLevelPageTable(const size_t page_pool_chunk_size = 8192)
+        : first_level_map{1ULL << FirstLevelBits, nullptr},
+          page_alloc{page_pool_chunk_size == 0
+                         ? 1
+                         : page_pool_chunk_size > (1ULL << FirstLevelBits)
+                               ? (1ULL << FirstLevelBits)
+                               : page_pool_chunk_size} {}
 
     ~MultiLevelPageTable() noexcept = default;
 

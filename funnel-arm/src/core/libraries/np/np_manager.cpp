@@ -3,11 +3,14 @@
 
 #include <map>
 #include <mutex>
+#include <type_traits>
 #include <variant>
+#include <vector>
 
 #include "common/config.h"
 #include "common/logging/log.h"
 #include "core/libraries/error_codes.h"
+#include "core/libraries/guest_callback.h"
 #include "core/libraries/libs.h"
 #include "core/libraries/np/np_error.h"
 #include "core/libraries/np/np_manager.h"
@@ -680,41 +683,6 @@ struct NpStateCallback {
 
 NpStateCallback NpStateCb;
 
-s32 PS4_SYSV_ABI sceNpCheckCallback() {
-    LOG_DEBUG(Lib_NpManager, "(STUBBED) called");
-
-    std::scoped_lock lk{g_np_callbacks_mutex};
-
-    for (auto i : g_np_callbacks) {
-        (i.second)();
-    }
-
-    return ORBIS_OK;
-}
-
-s32 PS4_SYSV_ABI sceNpCheckCallbackForLib() {
-    LOG_DEBUG(Lib_NpManager, "(STUBBED) called");
-    return ORBIS_OK;
-}
-
-s32 PS4_SYSV_ABI sceNpRegisterStateCallback(OrbisNpStateCallback callback, void* userdata) {
-    static s32 id = 0;
-    LOG_ERROR(Lib_NpManager, "(STUBBED) called, userdata = {}", userdata);
-    NpStateCb.func = callback;
-    NpStateCb.userdata = userdata;
-
-    return id;
-}
-
-s32 PS4_SYSV_ABI sceNpRegisterStateCallbackA(OrbisNpStateCallbackA callback, void* userdata) {
-    static s32 id = 0;
-    LOG_ERROR(Lib_NpManager, "(STUBBED) called, userdata = {}", userdata);
-    NpStateCb.func = callback;
-    NpStateCb.userdata = userdata;
-
-    return id;
-}
-
 struct NpReachabilityStateCallback {
     OrbisNpReachabilityStateCallback func;
     void* userdata;
@@ -722,12 +690,160 @@ struct NpReachabilityStateCallback {
 
 NpReachabilityStateCallback NpReachabilityCb;
 
+static std::mutex g_np_state_callbacks_mutex;
+static bool g_np_state_callback_pending = false;
+static bool g_np_toolkit_state_callback_pending = false;
+static bool g_np_reachability_callback_pending = false;
+
+static int RunNpGuestCallback(void* callback, const u64 arg0, const u64 arg1, const u64 arg2,
+                              const u64 arg3, const u32 arg_count, const char* reason) {
+    const int bridge = Libraries::RunGuestCallback4(callback, arg0, arg1, arg2, arg3, arg_count,
+                                                     nullptr, reason);
+    if (bridge < 0) {
+        LOG_ERROR(Lib_NpManager, "Guest NP callback failed: reason = {}, callback = {}, rc = {}",
+                  reason, callback, bridge);
+    }
+    return bridge;
+}
+
+static void DispatchPendingNpStateCallbacks() {
+    NpStateCallback state_callback{};
+    NpStateCallbackForNpToolkit toolkit_callback{};
+    NpReachabilityStateCallback reachability_callback{};
+    bool dispatch_state = false;
+    bool dispatch_toolkit = false;
+    bool dispatch_reachability = false;
+    {
+        std::scoped_lock lk{g_np_state_callbacks_mutex};
+        dispatch_state = g_np_state_callback_pending;
+        dispatch_toolkit = g_np_toolkit_state_callback_pending;
+        dispatch_reachability = g_np_reachability_callback_pending;
+        g_np_state_callback_pending = false;
+        g_np_toolkit_state_callback_pending = false;
+        g_np_reachability_callback_pending = false;
+        state_callback = NpStateCb;
+        toolkit_callback = NpStateCbForNp;
+        reachability_callback = NpReachabilityCb;
+    }
+
+    const auto user_id = Libraries::UserService::ORBIS_USER_SERVICE_DEFAULT_USER_ID;
+    const auto state = g_signed_in ? OrbisNpState::SignedIn : OrbisNpState::SignedOut;
+    OrbisNpId np_id{};
+    OrbisNpId* np_id_ptr = nullptr;
+    if (g_signed_in) {
+        strncpy(np_id.handle.data, Config::getUserName().c_str(), sizeof(np_id.handle.data));
+        np_id_ptr = &np_id;
+    }
+
+    if (dispatch_state) {
+        std::visit(
+            [&](const auto callback) {
+                if (callback == nullptr) {
+                    return;
+                }
+                using Callback = std::remove_cv_t<decltype(callback)>;
+                if constexpr (std::is_same_v<Callback, OrbisNpStateCallback>) {
+                    const int bridge = RunNpGuestCallback(
+                        reinterpret_cast<void*>(callback), static_cast<u64>(user_id),
+                        static_cast<u64>(state), reinterpret_cast<u64>(np_id_ptr),
+                        reinterpret_cast<u64>(state_callback.userdata), 4,
+                        "np_manager_initial_state");
+                    if (bridge == 0) {
+                        callback(user_id, state, np_id_ptr, state_callback.userdata);
+                    }
+                } else {
+                    const int bridge = RunNpGuestCallback(
+                        reinterpret_cast<void*>(callback), static_cast<u64>(user_id),
+                        static_cast<u64>(state), reinterpret_cast<u64>(state_callback.userdata), 0,
+                        3, "np_manager_initial_state_a");
+                    if (bridge == 0) {
+                        callback(user_id, state, state_callback.userdata);
+                    }
+                }
+            },
+            state_callback.func);
+    }
+
+    if (dispatch_toolkit && toolkit_callback.func != nullptr) {
+        const int bridge = RunNpGuestCallback(
+            reinterpret_cast<void*>(toolkit_callback.func), static_cast<u64>(user_id),
+            static_cast<u64>(state), reinterpret_cast<u64>(toolkit_callback.userdata), 0, 3,
+            "np_toolkit_initial_state");
+        if (bridge == 0) {
+            toolkit_callback.func(user_id, state, toolkit_callback.userdata);
+        }
+    }
+
+    if (dispatch_reachability && reachability_callback.func != nullptr) {
+        const auto reachability = g_signed_in ? OrbisNpReachabilityState::Reachable
+                                              : OrbisNpReachabilityState::Unavailable;
+        const int bridge = RunNpGuestCallback(
+            reinterpret_cast<void*>(reachability_callback.func), static_cast<u64>(user_id),
+            static_cast<u64>(reachability), reinterpret_cast<u64>(reachability_callback.userdata),
+            0, 3, "np_reachability_initial_state");
+        if (bridge == 0) {
+            reachability_callback.func(user_id, reachability, reachability_callback.userdata);
+        }
+    }
+}
+
+s32 PS4_SYSV_ABI sceNpCheckCallback() {
+    LOG_DEBUG(Lib_NpManager, "called");
+
+    DispatchPendingNpStateCallbacks();
+
+    std::vector<std::function<void()>> callbacks;
+    {
+        std::scoped_lock lk{g_np_callbacks_mutex};
+        callbacks.reserve(g_np_callbacks.size());
+        for (const auto& [key, callback] : g_np_callbacks) {
+            callbacks.emplace_back(callback);
+        }
+    }
+
+    for (auto& callback : callbacks) {
+        callback();
+    }
+
+    return ORBIS_OK;
+}
+
+s32 PS4_SYSV_ABI sceNpCheckCallbackForLib() {
+    LOG_DEBUG(Lib_NpManager, "called");
+    DispatchPendingNpStateCallbacks();
+    return ORBIS_OK;
+}
+
+s32 PS4_SYSV_ABI sceNpRegisterStateCallback(OrbisNpStateCallback callback, void* userdata) {
+    static s32 id = 0;
+    LOG_ERROR(Lib_NpManager, "(STUBBED) called, userdata = {}", userdata);
+    std::scoped_lock lk{g_np_state_callbacks_mutex};
+    NpStateCb.func = callback;
+    NpStateCb.userdata = userdata;
+    g_np_state_callback_pending = callback != nullptr;
+
+    return id;
+}
+
+s32 PS4_SYSV_ABI sceNpRegisterStateCallbackA(OrbisNpStateCallbackA callback, void* userdata) {
+    static s32 id = 0;
+    LOG_ERROR(Lib_NpManager, "(STUBBED) called, userdata = {}", userdata);
+    std::scoped_lock lk{g_np_state_callbacks_mutex};
+    NpStateCb.func = callback;
+    NpStateCb.userdata = userdata;
+    g_np_state_callback_pending = callback != nullptr;
+
+    return id;
+}
+
 s32 PS4_SYSV_ABI sceNpRegisterNpReachabilityStateCallback(OrbisNpReachabilityStateCallback callback,
                                                           void* userdata) {
     static s32 id = 0;
     LOG_ERROR(Lib_NpManager, "(STUBBED) called");
+    std::scoped_lock lk{g_np_state_callbacks_mutex};
     NpReachabilityCb.func = callback;
     NpReachabilityCb.userdata = userdata;
+    g_np_reachability_callback_pending = callback != nullptr;
     return id;
 }
 
@@ -735,8 +851,10 @@ s32 PS4_SYSV_ABI sceNpRegisterStateCallbackForToolkit(OrbisNpStateCallbackForNpT
                                                       void* userdata) {
     static s32 id = 0;
     LOG_ERROR(Lib_NpManager, "(STUBBED) called");
+    std::scoped_lock lk{g_np_state_callbacks_mutex};
     NpStateCbForNp.func = callback;
     NpStateCbForNp.userdata = userdata;
+    g_np_toolkit_state_callback_pending = callback != nullptr;
     return id;
 }
 

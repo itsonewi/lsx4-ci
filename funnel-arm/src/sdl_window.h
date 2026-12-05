@@ -59,10 +59,13 @@ class WindowSDL {
 public:
     explicit WindowSDL(s32 width, s32 height, Input::GameController* controller,
                        std::string_view window_title);
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     WindowSDL(s32 width, s32 height, void* native_window);
 #endif
     ~WindowSDL();
+#if defined(LSX4_APPLE_RUNTIME)
+    void SetNativeSurfaceSize(s32 width_, s32 height_) { width=width_;height=height_; }
+#endif
 
     s32 GetWidth() const {
         return width;

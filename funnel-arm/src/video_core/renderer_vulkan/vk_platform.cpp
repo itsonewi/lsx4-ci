@@ -21,16 +21,42 @@
 #include "common/path_util.h"
 #include "sdl_window.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
+#include "video_core/renderer_vulkan/vk_driver_axis.h"
 
 #if defined(ANDROID)
 #include <android/native_window.h>
+#include <unistd.h>
 #endif
 
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #endif
 
+#if defined(LSX4_APPLE_RUNTIME)
+// iOS links the signed MoltenVK archive into the app; no external ICD loader.
+extern "C" PFN_vkVoidFunction vkGetInstanceProcAddr(VkInstance, const char*);
+#endif
+
 namespace Vulkan {
+
+bool ObjectNamesEnabled() noexcept {
+#if defined(LSX4_APPLE_RUNTIME)
+    return Config::vkValidationEnabled() || Config::getVkHostMarkersEnabled() ||
+           Config::getVkGuestMarkersEnabled();
+#elif defined(ANDROID)
+    static const bool diagnostic_marker =
+        ::access("/data/data/app.lsx4.android/files/lsx4-home/"
+                 "run-diagnostic-vulkan-object-names",
+                 F_OK) == 0;
+    return Config::vkValidationEnabled() || Config::getVkHostMarkersEnabled() ||
+           Config::getVkGuestMarkersEnabled() || diagnostic_marker;
+#else
+    // Keep the existing desktop debugging experience. Android is the production
+    // hot path where object churn makes debug-name formatting and driver calls
+    // measurable even when no debugger consumes the names.
+    return true;
+#endif
+}
 
 static const char* const VALIDATION_LAYER_NAME = "VK_LAYER_KHRONOS_validation";
 static const char* const CRASH_DIAGNOSTIC_LAYER_NAME = "VK_LAYER_LUNARG_crash_diagnostic";
@@ -288,7 +314,7 @@ vk::UniqueInstance CreateInstance(Frontend::WindowSystemType window_type, bool e
                                   bool enable_crash_diagnostic) {
     LOG_INFO(Render_Vulkan, "Creating vulkan instance");
 
-#if defined(__APPLE__) && !defined(ENABLE_QT_GUI)
+#if defined(__APPLE__) && !defined(ENABLE_QT_GUI) && !defined(LSX4_APPLE_RUNTIME)
     static const auto icd_path = [] {
         char path[PATH_MAX];
         u32 length = PATH_MAX;
@@ -298,9 +324,15 @@ vk::UniqueInstance CreateInstance(Frontend::WindowSystemType window_type, bool e
     setenv("VK_DRIVER_FILES", icd_path.c_str(), true);
 #endif
 
+#if defined(LSX4_APPLE_RUNTIME)
+    const auto system_get_instance_proc_addr = &::vkGetInstanceProcAddr;
+#else
     static vk::detail::DynamicLoader dl;
+    const auto system_get_instance_proc_addr =
+        dl.getProcAddress<PFN_vkGetInstanceProcAddr>("vkGetInstanceProcAddr");
+#endif
     VULKAN_HPP_DEFAULT_DISPATCHER.init(
-        dl.getProcAddress<PFN_vkGetInstanceProcAddr>("vkGetInstanceProcAddr"));
+        DriverAxis::SelectGetInstanceProcAddr(system_get_instance_proc_addr));
 
     const auto [available_version_result, available_version] =
         VULKAN_HPP_DEFAULT_DISPATCHER.vkEnumerateInstanceVersion
@@ -308,7 +340,7 @@ vk::UniqueInstance CreateInstance(Frontend::WindowSystemType window_type, bool e
             : vk::ResultValue(vk::Result::eSuccess, VK_API_VERSION_1_0);
     ASSERT_MSG(available_version_result == vk::Result::eSuccess,
                "Failed to query Vulkan API version: {}", vk::to_string(available_version_result));
-#if defined(ANDROID)
+#if defined(ANDROID) || defined(LSX4_APPLE_RUNTIME)
     if (available_version < TargetVulkanApiVersion) {
         LOG_WARNING(Render_Vulkan,
                     "EXECUTOR_VULKAN_WSI phase=instance_api_compat "

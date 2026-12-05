@@ -57,7 +57,7 @@ bool FindVoLabelAliasLocked(uintptr_t address, u32 size, VoLabelAlias* out, uint
         const uintptr_t begin = alias.canonical_address;
         const uintptr_t end = begin + sizeof(u64);
         if (alias.port != nullptr && alias.buffer_index < MaxDisplayBuffers &&
-            canonical >= begin && size <= end - canonical) {
+            canonical >= begin && canonical <= end && size <= end - canonical) {
             if (out) {
                 *out = alias;
             }
@@ -254,6 +254,24 @@ s32 PS4_SYSV_ABI sceVideoOutRegisterBuffers(s32 handle, s32 startIndex, void* co
 s32 PS4_SYSV_ABI sceVideoOutSetFlipRate(s32 handle, s32 rate) {
     LOG_TRACE(Lib_VideoOut, "called");
 #ifdef __ANDROID__
+    // The guest calls this only when changing its VideoOut cadence. Keep one
+    // production-safe breadcrumb: rate=1 makes PresentThread consume a queued
+    // frame on every second 60 Hz vblank, which is otherwise indistinguishable
+    // from a renderer-side 2x slowdown in FPS-only captures.
+    static std::atomic<u64> last_logged_handle_rate{~u64{0}};
+    const u64 handle_rate = (static_cast<u64>(static_cast<u32>(handle)) << 32) |
+                            static_cast<u32>(rate);
+    if (last_logged_handle_rate.exchange(handle_rate, std::memory_order_relaxed) != handle_rate) {
+        __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
+                            "[EXECUTOR_VIDEOOUT_FLIP_RATE] handle=%d rate=%d "
+                            "effectiveHz=%.3f vblankHz=%u",
+                            handle, rate,
+                            rate >= 0
+                                ? static_cast<double>(Config::vblankFreq()) /
+                                      static_cast<double>(rate + 1)
+                                : 0.0,
+                            Config::vblankFreq());
+    }
     if (ExecutorTraceVideoOutLabels()) {
         __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
                             "[EXECUTOR_LIVE_VIDEOOUT_FLIP_RATE] handle=%d rate=%d", handle, rate);
@@ -728,7 +746,7 @@ s32 sceVideoOutSubmitEopFlip(s32 handle, u32 buf_id, u32 mode, s64 flip_arg, voi
             }
 #endif
             ASSERT_MSG(irq == Platform::InterruptId::GfxFlip, "An unexpected IRQ occured");
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             const u64 old_label = port->LoadVoLabel(effective_buf_id);
             if (old_label != 1) {
                 if (std::getenv("EXECUTOR_TRACE_PM4") != nullptr ||

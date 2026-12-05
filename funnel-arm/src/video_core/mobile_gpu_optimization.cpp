@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
+#include <cstring>
 #include <mutex>
 
 namespace VideoCore {
@@ -12,10 +14,13 @@ namespace {
 
 struct AtomicMobileGpuState {
     std::atomic_bool enabled{false};
+    std::atomic_bool fsr_enabled{true};
+    std::atomic_bool rcas_enabled{true};
     std::atomic_bool coarse_shading_available{false};
     std::atomic_bool physical_drs_available{false};
     std::atomic_bool physical_drs_resolution_floor{false};
     std::atomic<u32> scale_percent{100};
+    std::atomic<u32> forced_scale_percent{0};
     std::atomic<u32> overload_streak{0};
     std::atomic<u32> recovery_streak{0};
     std::atomic<u64> frame_interval_ema_ns{0};
@@ -37,12 +42,48 @@ struct AtomicMobileGpuState {
     std::atomic<u64> physical_pixels_saved{0};
     std::atomic<u64> shading_stats_epoch{1};
     std::atomic<u64> fsr_frames{0};
+    std::atomic<u64> rcas_frames{0};
     std::atomic<u64> source_smaller_than_output_frames{0};
+    std::atomic_bool fsr_active{false};
+    std::atomic_bool rcas_active{false};
+    std::atomic<u32> fsr_source_width{0};
+    std::atomic<u32> fsr_source_height{0};
+    std::atomic<u32> fsr_output_width{0};
+    std::atomic<u32> fsr_output_height{0};
     std::atomic<u64> exact_surface_reuses{0};
     std::atomic<u64> exact_surface_reuse_bytes{0};
     std::atomic<u64> surface_stats_epoch{1};
     std::atomic<u64> residency_gc_passes{0};
     std::atomic<u64> residency_gc_evictions{0};
+    std::atomic<u64> residency_gc_no_victim_skips{0};
+    std::atomic<u64> texture_gc_passes{0};
+    std::atomic<u64> texture_gc_evictions{0};
+    std::atomic<u64> texture_gc_no_victim_skips{0};
+    std::atomic<u64> texture_gc_forced_passes{0};
+    std::atomic<u64> texture_gc_audit_passes{0};
+    std::atomic<u64> buffer_gc_passes{0};
+    std::atomic<u64> buffer_gc_evictions{0};
+    std::atomic<u64> buffer_gc_no_victim_skips{0};
+    std::atomic<u64> buffer_gc_forced_passes{0};
+    std::atomic<u64> buffer_gc_audit_passes{0};
+    std::atomic<u32> android_memory_pressure_pending_level{0};
+    std::atomic<u64> android_memory_pressure_callbacks{0};
+    std::atomic<u64> android_memory_pressure_consumed{0};
+    std::atomic<u64> android_memory_pressure_max_level{0};
+    std::atomic<u64> android_memory_info_samples{0};
+    std::atomic<u64> android_memory_available_bytes{0};
+    std::atomic<u64> android_memory_threshold_bytes{0};
+    std::atomic<u64> android_memory_low_samples{0};
+    std::atomic<u64> android_process_memory_samples{0};
+    std::atomic<u64> android_process_total_pss_bytes{0};
+    std::atomic<u64> android_process_graphics_bytes{0};
+    std::atomic<u64> android_process_total_swap_bytes{0};
+    std::atomic<bool> android_memory_pressure_monitor_requested{false};
+    std::atomic<u32> upscaler_requested_mode{0};
+    std::atomic<u32> upscaler_effective_mode{0};
+    std::atomic<u64> upscaler_frames{0};
+    std::atomic<u32> upscaler_fallback_reason{0};
+    std::atomic_bool temporal_native_inputs{false};
 };
 
 AtomicMobileGpuState state;
@@ -105,6 +146,30 @@ u32 NextHigherScale(const u32 current) noexcept {
 
 } // namespace
 
+bool IsExecutorLiveQuiet() noexcept {
+#ifdef __ANDROID__
+    static const bool quiet = [] {
+        const char* value = std::getenv("EXECUTOR_LIVE_QUIET");
+        return value != nullptr && value[0] != '\0' &&
+               std::strcmp(value, "0") != 0;
+    }();
+    return quiet;
+#elif defined(LSX4_APPLE_RUNTIME)
+    // Same production/diagnostic separation as Android. Map the Apple launch
+    // verbosity switch; never read a marker or clock on a hot path.
+    static const bool verbose = [] {
+        const char* control = std::getenv("LSX4_APPLE_RENDER_DIAGNOSTICS");
+        if (control && (std::strcmp(control, "legacy") == 0 ||
+                        std::strcmp(control, "verbose") == 0)) return true;
+        const char* value = std::getenv("LSX4_RUNTIME_VERBOSE");
+        return value && value[0] != '\0' && std::strcmp(value, "0") != 0;
+    }();
+    return !verbose;
+#else
+    return false;
+#endif
+}
+
 void SetManagedMobileGpuOptimization(const bool enabled) noexcept {
     // Calls are also a per-launch controller reset. Temporarily unpublish the
     // policy even when its value is unchanged so a new title cannot inherit
@@ -115,6 +180,8 @@ void SetManagedMobileGpuOptimization(const bool enabled) noexcept {
     state.frame_interval_ema_ns.store(0, std::memory_order_relaxed);
     state.memory_used_bytes.store(0, std::memory_order_relaxed);
     state.memory_budget_bytes.store(0, std::memory_order_relaxed);
+    state.android_memory_pressure_pending_level.store(0,
+                                                      std::memory_order_relaxed);
     state.physical_drs_resolution_floor.store(false,
                                               std::memory_order_relaxed);
     state.submitted_ticks.store(0, std::memory_order_relaxed);
@@ -133,6 +200,22 @@ void SetManagedMobileGpuOptimization(const bool enabled) noexcept {
 
 bool IsManagedMobileGpuOptimization() noexcept {
     return state.enabled.load(std::memory_order_acquire);
+}
+
+void SetManagedMobileFsrEnabled(const bool enabled) noexcept {
+    state.fsr_enabled.store(enabled, std::memory_order_release);
+}
+
+bool IsManagedMobileFsrEnabled() noexcept {
+    return state.fsr_enabled.load(std::memory_order_acquire);
+}
+
+void SetManagedMobileRcasEnabled(const bool enabled) noexcept {
+    state.rcas_enabled.store(enabled, std::memory_order_release);
+}
+
+bool IsManagedMobileRcasEnabled() noexcept {
+    return state.rcas_enabled.load(std::memory_order_acquire);
 }
 
 void SetManagedMobileGpuOptimizationTransitionCallback(
@@ -261,22 +344,43 @@ void ObserveMobileGpuMemory(const u64 used_bytes, const u64 budget_bytes) noexce
     state.memory_budget_bytes.store(budget_bytes, std::memory_order_relaxed);
 }
 
+void SetMobileGpuForcedScalePercent(const u32 percent) noexcept {
+    state.forced_scale_percent.store(percent, std::memory_order_release);
+}
+
+u32 MobileGpuForcedScalePercent() noexcept {
+    return state.forced_scale_percent.load(std::memory_order_acquire);
+}
+
+namespace {
+u32 ActiveScalePercent() noexcept {
+    const u32 forced = state.forced_scale_percent.load(std::memory_order_acquire);
+    return forced != 0 ? forced
+                       : state.scale_percent.load(std::memory_order_acquire);
+}
+
+bool AdaptiveScalingSuppressedByResolutionFloor() noexcept {
+    return state.physical_drs_resolution_floor.load(std::memory_order_relaxed) &&
+           state.forced_scale_percent.load(std::memory_order_relaxed) == 0;
+}
+}
+
 u32 MobileGpuEffectiveScalePercent() noexcept {
-    return IsManagedMobileGpuOptimization()
-               ? state.scale_percent.load(std::memory_order_acquire)
-               : 100;
+    return IsManagedMobileGpuOptimization() ? ActiveScalePercent() : 100;
 }
 
 bool MobileGpuWantsCoarseShading() noexcept {
     return IsManagedMobileGpuOptimization() &&
+           !AdaptiveScalingSuppressedByResolutionFloor() &&
            state.coarse_shading_available.load(std::memory_order_acquire) &&
-           state.scale_percent.load(std::memory_order_acquire) <= 50;
+           ActiveScalePercent() <= 50;
 }
 
 bool MobileGpuWantsPhysicalDrs() noexcept {
     return IsManagedMobileGpuOptimization() &&
+           !AdaptiveScalingSuppressedByResolutionFloor() &&
            state.physical_drs_available.load(std::memory_order_acquire) &&
-           state.scale_percent.load(std::memory_order_acquire) < 100;
+           ActiveScalePercent() < 100;
 }
 
 bool MobileGpuWantsFsr(const u32 source_width, const u32 source_height,
@@ -284,17 +388,50 @@ bool MobileGpuWantsFsr(const u32 source_width, const u32 source_height,
     if (!IsManagedMobileGpuOptimization()) {
         return false;
     }
-    const bool upscale =
-        source_width < output_width && source_height < output_height;
-    if (upscale) {
+    return source_width < output_width && source_height < output_height;
+}
+
+void RecordMobileGpuFsrDecision(const bool active, const bool rcas,
+                                const u32 source_width, const u32 source_height,
+                                const u32 output_width, const u32 output_height) noexcept {
+    state.fsr_source_width.store(source_width, std::memory_order_relaxed);
+    state.fsr_source_height.store(source_height, std::memory_order_relaxed);
+    state.fsr_output_width.store(output_width, std::memory_order_relaxed);
+    state.fsr_output_height.store(output_height, std::memory_order_relaxed);
+    state.fsr_active.store(active, std::memory_order_release);
+    state.rcas_active.store(active && rcas, std::memory_order_release);
+    if (source_width < output_width && source_height < output_height) {
         state.source_smaller_than_output_frames.fetch_add(1, std::memory_order_relaxed);
-        state.fsr_frames.fetch_add(1, std::memory_order_relaxed);
     }
-    return upscale;
+    if (!active) {
+        return;
+    }
+    state.fsr_frames.fetch_add(1, std::memory_order_relaxed);
+    if (rcas) {
+        state.rcas_frames.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void RecordMobileGpuUpscalerDecision(const u32 requested_mode,
+                                     const u32 effective_mode,
+                                     const bool active,
+                                     const u32 fallback_reason,
+                                     const bool temporal_native_inputs) noexcept {
+    state.upscaler_requested_mode.store(requested_mode, std::memory_order_relaxed);
+    state.upscaler_effective_mode.store(active ? effective_mode : 0,
+                                        std::memory_order_release);
+    state.upscaler_fallback_reason.store(fallback_reason,
+                                         std::memory_order_relaxed);
+    state.temporal_native_inputs.store(active && temporal_native_inputs,
+                                       std::memory_order_relaxed);
+    if (active) {
+        state.upscaler_frames.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 void RecordMobileGpuShadingDecision(const bool coarse) noexcept {
-    if (!state.enabled.load(std::memory_order_relaxed)) {
+    if (!state.enabled.load(std::memory_order_relaxed) ||
+        AdaptiveScalingSuppressedByResolutionFloor()) {
         return;
     }
     // This is a per-draw hot path. Keep the common operation thread-local and
@@ -351,7 +488,8 @@ void RecordMobileGpuPhysicalDrsResolve() noexcept {
 }
 
 void RecordMobileGpuSurfaceReuse(const u64 bytes) noexcept {
-    if (!state.enabled.load(std::memory_order_relaxed)) {
+    if (!state.enabled.load(std::memory_order_relaxed) ||
+        AdaptiveScalingSuppressedByResolutionFloor()) {
         return;
     }
     // FindImage can hit this path many times per draw. Batch both counters just
@@ -388,6 +526,143 @@ void RecordMobileGpuResidencyGc(const u64 evictions) noexcept {
     state.residency_gc_evictions.fetch_add(evictions, std::memory_order_relaxed);
 }
 
+void RecordMobileGpuTextureResidencyGc(const u64 evictions,
+                                       const bool forced,
+                                       const bool audit) noexcept {
+    if (!IsManagedMobileGpuOptimization()) {
+        return;
+    }
+    state.residency_gc_passes.fetch_add(1, std::memory_order_relaxed);
+    state.residency_gc_evictions.fetch_add(evictions, std::memory_order_relaxed);
+    state.texture_gc_passes.fetch_add(1, std::memory_order_relaxed);
+    state.texture_gc_evictions.fetch_add(evictions, std::memory_order_relaxed);
+    state.texture_gc_forced_passes.fetch_add(forced ? 1u : 0u,
+                                             std::memory_order_relaxed);
+    state.texture_gc_audit_passes.fetch_add(audit ? 1u : 0u,
+                                            std::memory_order_relaxed);
+}
+
+void RecordMobileGpuTextureResidencyGcNoVictimSkip() noexcept {
+    if (!IsManagedMobileGpuOptimization()) {
+        return;
+    }
+    state.residency_gc_no_victim_skips.fetch_add(1, std::memory_order_relaxed);
+    state.texture_gc_no_victim_skips.fetch_add(1, std::memory_order_relaxed);
+}
+
+void RecordMobileGpuBufferResidencyGc(const u64 evictions,
+                                      const bool forced,
+                                      const bool audit) noexcept {
+    if (!IsManagedMobileGpuOptimization()) {
+        return;
+    }
+    state.residency_gc_passes.fetch_add(1, std::memory_order_relaxed);
+    state.residency_gc_evictions.fetch_add(evictions, std::memory_order_relaxed);
+    state.buffer_gc_passes.fetch_add(1, std::memory_order_relaxed);
+    state.buffer_gc_evictions.fetch_add(evictions, std::memory_order_relaxed);
+    state.buffer_gc_forced_passes.fetch_add(forced ? 1u : 0u,
+                                            std::memory_order_relaxed);
+    state.buffer_gc_audit_passes.fetch_add(audit ? 1u : 0u,
+                                           std::memory_order_relaxed);
+}
+
+void RecordMobileGpuBufferResidencyGcNoVictimSkip() noexcept {
+    if (!IsManagedMobileGpuOptimization()) {
+        return;
+    }
+    state.residency_gc_no_victim_skips.fetch_add(1, std::memory_order_relaxed);
+    state.buffer_gc_no_victim_skips.fetch_add(1, std::memory_order_relaxed);
+}
+
+void ReportAndroidMemoryPressure(const u32 level) noexcept {
+    if (level == 0) {
+        return;
+    }
+    state.android_memory_pressure_callbacks.fetch_add(1,
+                                                       std::memory_order_relaxed);
+    UpdateMaximum(state.android_memory_pressure_max_level,
+                  static_cast<u64>(level));
+    u32 current = state.android_memory_pressure_pending_level.load(
+        std::memory_order_relaxed);
+    while (current < level &&
+           !state.android_memory_pressure_pending_level.compare_exchange_weak(
+               current, level, std::memory_order_release,
+               std::memory_order_relaxed)) {
+    }
+}
+
+void ReportAndroidMemoryInfo(const u32 level, const u64 available_bytes,
+                             const u64 threshold_bytes,
+                             const bool low_memory) noexcept {
+    state.android_memory_info_samples.fetch_add(1, std::memory_order_relaxed);
+    state.android_memory_available_bytes.store(available_bytes,
+                                                std::memory_order_relaxed);
+    state.android_memory_threshold_bytes.store(threshold_bytes,
+                                                std::memory_order_relaxed);
+    if (low_memory) {
+        state.android_memory_low_samples.fetch_add(1,
+                                                    std::memory_order_relaxed);
+    }
+    if (level != 0) {
+        ReportAndroidMemoryPressure(level);
+    }
+}
+
+void ReportAndroidProcessMemoryInfo(const u64 total_pss_bytes,
+                                    const u64 graphics_bytes,
+                                    const u64 total_swap_bytes) noexcept {
+    state.android_process_total_pss_bytes.store(total_pss_bytes,
+                                                 std::memory_order_relaxed);
+    state.android_process_graphics_bytes.store(graphics_bytes,
+                                                std::memory_order_relaxed);
+    state.android_process_total_swap_bytes.store(total_swap_bytes,
+                                                  std::memory_order_relaxed);
+    // Publish the serial last. A render-thread acquire that observes it also
+    // observes the three values above, without putting a mutex on either the
+    // Java monitor thread or the draw path.
+    state.android_process_memory_samples.fetch_add(1,
+                                                    std::memory_order_release);
+}
+
+u64 AndroidProcessMemorySampleSerial() noexcept {
+    return state.android_process_memory_samples.load(std::memory_order_acquire);
+}
+
+AndroidProcessMemoryStats GetAndroidProcessMemoryStats() noexcept {
+    const u64 sample_serial = AndroidProcessMemorySampleSerial();
+    return {
+        .sample_serial = sample_serial,
+        .total_pss_bytes = state.android_process_total_pss_bytes.load(
+            std::memory_order_relaxed),
+        .graphics_bytes = state.android_process_graphics_bytes.load(
+            std::memory_order_relaxed),
+        .total_swap_bytes = state.android_process_total_swap_bytes.load(
+            std::memory_order_relaxed),
+        .available_memory_bytes = state.android_memory_available_bytes.load(
+            std::memory_order_relaxed),
+    };
+}
+
+u32 ConsumeAndroidMemoryPressure() noexcept {
+    const u32 level = state.android_memory_pressure_pending_level.exchange(
+        0, std::memory_order_acq_rel);
+    if (level != 0) {
+        state.android_memory_pressure_consumed.fetch_add(
+            1, std::memory_order_relaxed);
+    }
+    return level;
+}
+
+void SetAndroidMemoryPressureMonitorRequested(const bool requested) noexcept {
+    state.android_memory_pressure_monitor_requested.store(
+        requested, std::memory_order_release);
+}
+
+bool IsAndroidMemoryPressureMonitorRequested() noexcept {
+    return state.android_memory_pressure_monitor_requested.load(
+        std::memory_order_acquire);
+}
+
 MobileGpuOptimizationStats GetMobileGpuOptimizationStats() noexcept {
     return {
         .enabled = IsManagedMobileGpuOptimization() ? 1ULL : 0ULL,
@@ -419,8 +694,15 @@ MobileGpuOptimizationStats GetMobileGpuOptimizationStats() noexcept {
         .physical_pixels_saved =
             state.physical_pixels_saved.load(std::memory_order_relaxed),
         .fsr_frames = state.fsr_frames.load(std::memory_order_relaxed),
+        .rcas_frames = state.rcas_frames.load(std::memory_order_relaxed),
         .source_smaller_than_output_frames =
             state.source_smaller_than_output_frames.load(std::memory_order_relaxed),
+        .fsr_active = state.fsr_active.load(std::memory_order_acquire) ? 1ULL : 0ULL,
+        .rcas_active = state.rcas_active.load(std::memory_order_acquire) ? 1ULL : 0ULL,
+        .fsr_source_width = state.fsr_source_width.load(std::memory_order_relaxed),
+        .fsr_source_height = state.fsr_source_height.load(std::memory_order_relaxed),
+        .fsr_output_width = state.fsr_output_width.load(std::memory_order_relaxed),
+        .fsr_output_height = state.fsr_output_height.load(std::memory_order_relaxed),
         .exact_surface_reuses =
             state.exact_surface_reuses.load(std::memory_order_relaxed),
         .exact_surface_reuse_bytes =
@@ -429,6 +711,62 @@ MobileGpuOptimizationStats GetMobileGpuOptimizationStats() noexcept {
             state.residency_gc_passes.load(std::memory_order_relaxed),
         .residency_gc_evictions =
             state.residency_gc_evictions.load(std::memory_order_relaxed),
+        .residency_gc_no_victim_skips =
+            state.residency_gc_no_victim_skips.load(std::memory_order_relaxed),
+        .texture_gc_passes =
+            state.texture_gc_passes.load(std::memory_order_relaxed),
+        .texture_gc_evictions =
+            state.texture_gc_evictions.load(std::memory_order_relaxed),
+        .texture_gc_no_victim_skips =
+            state.texture_gc_no_victim_skips.load(std::memory_order_relaxed),
+        .texture_gc_forced_passes =
+            state.texture_gc_forced_passes.load(std::memory_order_relaxed),
+        .texture_gc_audit_passes =
+            state.texture_gc_audit_passes.load(std::memory_order_relaxed),
+        .buffer_gc_passes =
+            state.buffer_gc_passes.load(std::memory_order_relaxed),
+        .buffer_gc_evictions =
+            state.buffer_gc_evictions.load(std::memory_order_relaxed),
+        .buffer_gc_no_victim_skips =
+            state.buffer_gc_no_victim_skips.load(std::memory_order_relaxed),
+        .buffer_gc_forced_passes =
+            state.buffer_gc_forced_passes.load(std::memory_order_relaxed),
+        .buffer_gc_audit_passes =
+            state.buffer_gc_audit_passes.load(std::memory_order_relaxed),
+        .android_memory_pressure_callbacks =
+            state.android_memory_pressure_callbacks.load(
+                std::memory_order_relaxed),
+        .android_memory_pressure_consumed =
+            state.android_memory_pressure_consumed.load(
+                std::memory_order_relaxed),
+        .android_memory_pressure_max_level =
+            state.android_memory_pressure_max_level.load(
+                std::memory_order_relaxed),
+        .android_memory_info_samples =
+            state.android_memory_info_samples.load(std::memory_order_relaxed),
+        .android_memory_available_bytes =
+            state.android_memory_available_bytes.load(std::memory_order_relaxed),
+        .android_memory_threshold_bytes =
+            state.android_memory_threshold_bytes.load(std::memory_order_relaxed),
+        .android_memory_low_samples =
+            state.android_memory_low_samples.load(std::memory_order_relaxed),
+        .android_process_memory_samples =
+            state.android_process_memory_samples.load(std::memory_order_acquire),
+        .android_process_total_pss_bytes =
+            state.android_process_total_pss_bytes.load(std::memory_order_relaxed),
+        .android_process_graphics_bytes =
+            state.android_process_graphics_bytes.load(std::memory_order_relaxed),
+        .android_process_total_swap_bytes =
+            state.android_process_total_swap_bytes.load(std::memory_order_relaxed),
+        .upscaler_requested_mode =
+            state.upscaler_requested_mode.load(std::memory_order_relaxed),
+        .upscaler_effective_mode =
+            state.upscaler_effective_mode.load(std::memory_order_acquire),
+        .upscaler_frames = state.upscaler_frames.load(std::memory_order_relaxed),
+        .upscaler_fallback_reason =
+            state.upscaler_fallback_reason.load(std::memory_order_relaxed),
+        .temporal_native_inputs =
+            state.temporal_native_inputs.load(std::memory_order_relaxed) ? 1ULL : 0ULL,
     };
 }
 
@@ -454,11 +792,50 @@ void ResetMobileGpuOptimizationStats() noexcept {
     state.physical_resolve_blits.store(0, std::memory_order_relaxed);
     state.physical_pixels_saved.store(0, std::memory_order_relaxed);
     state.fsr_frames.store(0, std::memory_order_relaxed);
+    state.rcas_frames.store(0, std::memory_order_relaxed);
     state.source_smaller_than_output_frames.store(0, std::memory_order_relaxed);
+    state.fsr_active.store(false, std::memory_order_relaxed);
+    state.rcas_active.store(false, std::memory_order_relaxed);
+    state.fsr_source_width.store(0, std::memory_order_relaxed);
+    state.fsr_source_height.store(0, std::memory_order_relaxed);
+    state.fsr_output_width.store(0, std::memory_order_relaxed);
+    state.fsr_output_height.store(0, std::memory_order_relaxed);
+    state.upscaler_requested_mode.store(0, std::memory_order_relaxed);
+    state.upscaler_effective_mode.store(0, std::memory_order_relaxed);
+    state.upscaler_frames.store(0, std::memory_order_relaxed);
+    state.upscaler_fallback_reason.store(0, std::memory_order_relaxed);
+    state.temporal_native_inputs.store(false, std::memory_order_relaxed);
     state.exact_surface_reuses.store(0, std::memory_order_relaxed);
     state.exact_surface_reuse_bytes.store(0, std::memory_order_relaxed);
     state.residency_gc_passes.store(0, std::memory_order_relaxed);
     state.residency_gc_evictions.store(0, std::memory_order_relaxed);
+    state.residency_gc_no_victim_skips.store(0, std::memory_order_relaxed);
+    state.texture_gc_passes.store(0, std::memory_order_relaxed);
+    state.texture_gc_evictions.store(0, std::memory_order_relaxed);
+    state.texture_gc_no_victim_skips.store(0, std::memory_order_relaxed);
+    state.texture_gc_forced_passes.store(0, std::memory_order_relaxed);
+    state.texture_gc_audit_passes.store(0, std::memory_order_relaxed);
+    state.buffer_gc_passes.store(0, std::memory_order_relaxed);
+    state.buffer_gc_evictions.store(0, std::memory_order_relaxed);
+    state.buffer_gc_no_victim_skips.store(0, std::memory_order_relaxed);
+    state.buffer_gc_forced_passes.store(0, std::memory_order_relaxed);
+    state.buffer_gc_audit_passes.store(0, std::memory_order_relaxed);
+    state.android_memory_pressure_callbacks.store(0,
+                                                   std::memory_order_relaxed);
+    state.android_memory_pressure_consumed.store(0,
+                                                  std::memory_order_relaxed);
+    state.android_memory_pressure_max_level.store(0,
+                                                   std::memory_order_relaxed);
+    state.android_memory_info_samples.store(0, std::memory_order_relaxed);
+    state.android_memory_available_bytes.store(0, std::memory_order_relaxed);
+    state.android_memory_threshold_bytes.store(0, std::memory_order_relaxed);
+    state.android_memory_low_samples.store(0, std::memory_order_relaxed);
+    state.android_process_memory_samples.store(0, std::memory_order_relaxed);
+    state.android_process_total_pss_bytes.store(0, std::memory_order_relaxed);
+    state.android_process_graphics_bytes.store(0, std::memory_order_relaxed);
+    state.android_process_total_swap_bytes.store(0, std::memory_order_relaxed);
+    state.android_memory_pressure_pending_level.store(0,
+                                                       std::memory_order_relaxed);
 }
 
 } // namespace VideoCore

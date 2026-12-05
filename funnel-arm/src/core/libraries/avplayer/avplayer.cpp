@@ -245,7 +245,7 @@ s32 PS4_SYSV_ABI sceAvPlayerStreamCount(AvPlayerHandle handle) {
     return handle->GetStreamCount();
 }
 
-s32 PS4_SYSV_ABI sceAvPlayerVprintf(const char* format, va_list args) {
+s32 PS4_SYSV_ABI sceAvPlayerVprintf(const char* format, AvPlayerGuestVaList args) {
     LOG_ERROR(Lib_AvPlayer, "(STUBBED) called");
     return ORBIS_OK;
 }

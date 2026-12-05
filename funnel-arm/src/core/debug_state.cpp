@@ -49,7 +49,11 @@ static void ResumeThread(ThreadID id) {
 }
 
 void DebugStateImpl::AddCurrentThreadToGuestList() {
-    std::lock_guard lock{guest_threads_mutex};
+    std::unique_lock lock{guest_threads_mutex};
+    // A child can begin between its parent's pthread_create and the pause
+    // snapshot. Do not let that new guest escape the paused epoch, and do not
+    // add it to the signalled set until it can actually execute.
+    guest_threads_resumed.wait(lock, [this] { return !is_guest_threads_paused; });
     const ThreadID id = ThisThreadID();
     guest_threads.push_back(id);
 }
@@ -61,10 +65,19 @@ void DebugStateImpl::RemoveCurrentThreadFromGuestList() {
 }
 
 void DebugStateImpl::PauseGuestThreads() {
+    (void)TryPauseGuestThreads();
+}
+
+bool DebugStateImpl::TryPauseGuestThreads() {
+#ifndef _WIN32
+    if (!Core::HasSleepSignalHandler()) {
+        return false;
+    }
+#endif
     using namespace Libraries::MsgDialog;
     std::unique_lock lock{guest_threads_mutex};
     if (is_guest_threads_paused) {
-        return;
+        return true;
     }
     if (ShouldPauseInSubmit()) {
         waiting_submit_pause = false;
@@ -85,6 +98,7 @@ void DebugStateImpl::PauseGuestThreads() {
     if (self_guest) {
         PauseThread(self_id);
     }
+    return true;
 }
 
 void DebugStateImpl::ResumeGuestThreads() {
@@ -99,6 +113,7 @@ void DebugStateImpl::ResumeGuestThreads() {
         ResumeThread(id);
     }
     is_guest_threads_paused = false;
+    guest_threads_resumed.notify_all();
 }
 
 void DebugStateImpl::RequestFrameDump(s32 count) {

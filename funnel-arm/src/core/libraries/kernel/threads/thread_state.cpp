@@ -33,13 +33,17 @@ static bool ExecutorHostThreadBindDisabled() {
 #endif
 
 Pthread* CurrentOrFallbackPthread() {
-    if (g_curthread != nullptr) {
+    // Android implements C++ TLS through __emutls_get_address. Keep one local
+    // result so a normal getspecific call doesn't resolve g_curthread three
+    // times before doing any useful guest work.
+    Pthread* const current_thread = g_curthread;
+    if (current_thread != nullptr) {
 #ifdef __ANDROID__
         if (!ExecutorHostThreadBindDisabled()) {
-            g_host_bound_thread = g_curthread;
+            g_host_bound_thread = current_thread;
         }
 #endif
-        return g_curthread;
+        return current_thread;
     }
 #ifdef __ANDROID__
     if (!ExecutorHostThreadBindDisabled() && g_host_bound_thread != nullptr &&

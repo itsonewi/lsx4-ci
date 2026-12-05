@@ -80,7 +80,7 @@ struct OrbisKernelAppInfo {
 
 void RegisterLib(Core::Loader::SymbolsResolver* sym);
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 u64* GetStackChkGuardExportStorage();
 #endif
 

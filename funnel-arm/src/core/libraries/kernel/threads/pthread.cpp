@@ -1,3 +1,4 @@
+#include "executor/optional_host_import.h"
 // SPDX-FileCopyrightText: Copyright 2025-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -12,7 +13,7 @@
 #include "core/libraries/libs.h"
 #include "core/memory.h"
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 #include <android/log.h>
 #include <cstdlib>
 #else
@@ -28,11 +29,14 @@
 #endif
 
 #include <cstring>
+#include <bit>
 #include <atomic>
 #include <algorithm>
+#include <chrono>
+#include <thread>
 #include <vector>
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 
 static constexpr const char* ExecutorAndroidLogTag = "LSX4Native";
 
@@ -54,47 +58,58 @@ static size_t ExecutorAndroidGuestThreadMinStack() {
 extern "C" bool executor_lsx4_android_should_suppress_guest_thread(void* start_routine,
                                                                        void* arg,
                                                                        const char* name)
-    __attribute__((weak));
+    LSX4_OPTIONAL_HOST_IMPORT;
 extern "C" void executor_lsx4_android_note_suppressed_guest_thread(void* thread,
                                                                        void* start_routine,
                                                                        void* arg,
                                                                        const char* name)
-    __attribute__((weak));
+    LSX4_OPTIONAL_HOST_IMPORT;
 extern "C" bool executor_lsx4_android_should_fail_guest_thread_create(void* start_routine,
                                                                          void* arg,
                                                                          const char* name)
-    __attribute__((weak));
+    LSX4_OPTIONAL_HOST_IMPORT;
 extern "C" void executor_lsx4_android_note_guest_thread_create(void* thread,
                                                                   void* start_routine,
                                                                   void* arg,
                                                                   const char* name)
-    __attribute__((weak));
+    LSX4_OPTIONAL_HOST_IMPORT;
+extern "C" void executor_lsx4_android_note_guest_thread_exit(void* thread,
+                                                                 const char* name)
+    LSX4_OPTIONAL_HOST_IMPORT;
+extern "C" void executor_lsx4_android_wait_guest_worker_slot(void* thread,
+                                                                const char* name)
+    LSX4_OPTIONAL_HOST_IMPORT;
+extern "C" uint32_t executor_lsx4_android_guest_thread_delay_us(const char* name)
+    LSX4_OPTIONAL_HOST_IMPORT;
 extern "C" void* executor_lsx4_android_run_guest_thread(void* thread,
                                                            void* start_routine,
                                                            void* arg,
                                                            const char* name)
-    __attribute__((weak));
-extern "C" int executor_lsx4_android_runtime_jit_active() __attribute__((weak));
-extern "C" void executor_live_note_unity_gfx_worker(void* worker) __attribute__((weak));
+    LSX4_OPTIONAL_HOST_IMPORT;
+extern "C" int executor_lsx4_android_release_guest_thread(
+    void* thread, std::uintptr_t pthread_handle) LSX4_OPTIONAL_HOST_IMPORT;
+extern "C" int executor_lsx4_android_runtime_jit_active() LSX4_OPTIONAL_HOST_IMPORT;
+extern "C" int executor_lsx4_android_fault_signal_owner() LSX4_OPTIONAL_HOST_IMPORT;
+extern "C" void executor_live_note_unity_gfx_worker(void* worker) LSX4_OPTIONAL_HOST_IMPORT;
 extern "C" bool executor_lsx4_android_should_suppress_guest_once(void* once_control,
                                                                      void* init_routine)
-    __attribute__((weak));
+    LSX4_OPTIONAL_HOST_IMPORT;
 extern "C" void executor_lsx4_android_note_suppressed_guest_once(void* once_control,
                                                                      void* init_routine)
-    __attribute__((weak));
+    LSX4_OPTIONAL_HOST_IMPORT;
 extern "C" int executor_lsx4_android_run_guest_once(void* once_control, void* init_routine)
-    __attribute__((weak));
+    LSX4_OPTIONAL_HOST_IMPORT;
 extern "C" bool executor_lsx4_android_should_join_guest_thread(void* start_routine)
-    __attribute__((weak));
+    LSX4_OPTIONAL_HOST_IMPORT;
 extern "C" bool executor_lsx4_android_should_join_guest_thread_named(void* start_routine,
                                                                         void* arg,
                                                                         const char* name)
-    __attribute__((weak));
+    LSX4_OPTIONAL_HOST_IMPORT;
 extern "C" void executor_live_hle_flight_record_external(
     const char* phase, const char* name, const char* symbol_name, std::uint64_t native_function,
     std::uint64_t result, std::uint64_t arg0, std::uint64_t arg1, std::uint64_t arg2,
     std::uint64_t arg3, std::uint64_t arg4, std::uint64_t arg5, std::uint64_t guest_rsp)
-    __attribute__((weak));
+    LSX4_OPTIONAL_HOST_IMPORT;
 
 static bool ExecutorLightOraclePthreadTrace() {
     return std::getenv("EXECUTOR_LIGHT_ORACLE") != nullptr;
@@ -552,7 +567,7 @@ static void ClearGuestThreadSignalMask(const char* phase, const char* name) {
     sigset_t emptyset{};
     sigemptyset(&emptyset);
     const int rc = pthread_sigmask(SIG_SETMASK, &emptyset, &oldset);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     static std::atomic_uint32_t signal_mask_log_count{0};
     if (rc != 0 || signal_mask_log_count.fetch_add(1, std::memory_order_relaxed) < 4) {
         __android_log_print(rc == 0 ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR,
@@ -571,7 +586,7 @@ namespace Libraries::Kernel {
 
 extern PthreadAttr PthreadAttrDefault;
 
-#ifndef __ANDROID__
+#if !defined(__ANDROID__) && !defined(LSX4_APPLE_RUNTIME)
 static bool PcOracleMonoSyncEnabled() {
     const char* value = std::getenv("EXECUTOR_PC_ORACLE_MONO_SYNC");
     return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
@@ -968,7 +983,7 @@ static void PcOracleThreadStartLog(const Pthread* thread, const char* phase) {
 }
 #endif
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 static const char* ExecutorThreadName(Pthread* thread) {
     return thread ? thread->name.c_str() : "<null>";
 }
@@ -991,7 +1006,7 @@ static void WaitForInitialResume(Pthread* curthread, const char* runner) {
         if (!still_suspended) {
             break;
         }
-        curthread->wake_sema.acquire();
+        curthread->WaitWake();
     }
     __android_log_print(ANDROID_LOG_WARN, ExecutorAndroidLogTag,
                         "[EXECUTOR_PTHREAD_INITIAL_SUSPEND_RUN] runner=%s thread=%p name=%s",
@@ -1014,8 +1029,7 @@ static int ResumeThread(PthreadT thread, const char* api_name) {
     thread->lock.unlock();
     if (was_suspended) {
         thread->wake_release_count.fetch_add(1, std::memory_order_relaxed);
-        thread->last_wake_site = api_name ? api_name : "resume";
-        thread->wake_sema.release();
+        thread->PostWake(api_name ? api_name : "resume");
     }
 
     __android_log_print(ANDROID_LOG_WARN, ExecutorAndroidLogTag,
@@ -1062,7 +1076,7 @@ static void RunRegisteredThreadDtors() {
     if (ThreadDtors == nullptr) {
         return;
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     RunPthreadCleanupCallback(reinterpret_cast<PthreadCleanupFunc>(ThreadDtors), nullptr,
                               "pthread_thread_dtors");
 #else
@@ -1101,6 +1115,37 @@ static Pthread* FinalizeThreadState() {
         _thread_cleanupspecific();
     }
 
+    bool quarantine_fex_identity = false;
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    const auto pthread_handle = static_cast<std::uintptr_t>(
+        curthread->native_thr.GetHandle());
+    if (executor_lsx4_android_note_guest_thread_exit != nullptr) {
+        executor_lsx4_android_note_guest_thread_exit(
+            curthread, ExecutorThreadNameOrUnknown(curthread));
+    }
+    int fex_release_status = 0;
+    if (executor_lsx4_android_release_guest_thread != nullptr) {
+        fex_release_status = executor_lsx4_android_release_guest_thread(
+            curthread, pthread_handle);
+    } else if (executor_lsx4_android_fault_signal_owner != nullptr &&
+               executor_lsx4_android_fault_signal_owner() == 2) {
+        // An active FEX owner without the lifecycle bridge is an integration
+        // failure. Keep the identity out of the Pthread allocator below.
+        fex_release_status = -4;
+    }
+    if (fex_release_status != 0) {
+        quarantine_fex_identity = true;
+        __android_log_print(
+            ANDROID_LOG_ERROR, ExecutorAndroidLogTag,
+            "[EXECUTOR_FEX_THREAD_RELEASE] result=quarantined status=%d "
+            "guest=%p pthread=0x%zx tid=%d name=%s "
+            "action=retain_identity_no_recycle",
+            fex_release_status, curthread, static_cast<std::size_t>(pthread_handle),
+            curthread->tid.load(std::memory_order_relaxed),
+            ExecutorThreadNameOrUnknown(curthread));
+    }
+#endif
+
     auto* thread_state = ThrState::Instance();
     ASSERT(thread_state->active_threads.fetch_sub(1) != 1);
 
@@ -1108,7 +1153,16 @@ static Pthread* FinalizeThreadState() {
     curthread->state = PthreadState::Dead;
     ASSERT(False(curthread->flags & ThreadFlags::NeedSuspend));
 
-    curthread->refcount--;
+    if (quarantine_fex_identity) {
+        // Preserve one uncollectable reference on a release failure. Joiners
+        // still observe Dead/TidTerminated, but neither TryCollect nor a later
+        // detach can recycle an address still owned by the FEX adapter. The
+        // native release export is idempotent, so this identity remains safe
+        // for a diagnostic retry.
+        curthread->refcount = std::max(curthread->refcount, 1);
+    } else {
+        curthread->refcount--;
+    }
     thread_state->TryCollect(curthread);
 
     curthread->tid.store(TidTerminated);
@@ -1124,7 +1178,7 @@ static void ExitThread() {
     UNREACHABLE();
 }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 static void FinishThreadAndReturn() {
     Pthread* curthread = g_curthread;
     ExecutorTracePthreadLifecycle("finish_return_begin", curthread, nullptr,
@@ -1157,7 +1211,7 @@ static void posix_pthread_exit_returning(void* status) {
 
 void PS4_SYSV_ABI posix_pthread_exit(void* status) {
     Pthread* curthread = g_curthread;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorTracePthreadLifecycle("pthread_exit", curthread, nullptr,
                                   curthread != nullptr
                                       ? reinterpret_cast<void*>(curthread->start_routine)
@@ -1209,10 +1263,34 @@ static int JoinThread(PthreadT pthread, void** thread_return, const OrbisKernelT
 
 
     const s32 tid = pthread->tid;
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    static std::atomic<u64> join_wait_count{};
+    const u64 join_ticket = join_wait_count.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (join_ticket <= 64 || std::has_single_bit(join_ticket)) {
+        __android_log_print(
+            ANDROID_LOG_INFO, ExecutorAndroidLogTag,
+            "[EXECUTOR_PTHREAD_JOIN] phase=wait count=%llu caller=%p callerName=\"%s\" "
+            "target=%p targetName=\"%s\" targetTid=%d abstime=%p",
+            static_cast<unsigned long long>(join_ticket), static_cast<void*>(curthread),
+            curthread != nullptr ? curthread->name.c_str() : "<none>", static_cast<void*>(pthread),
+            pthread->name.c_str(), tid, static_cast<const void*>(abstime));
+    }
+#endif
     while (pthread->tid.load() != TidTerminated) {
         ASSERT(abstime == nullptr);
         pthread->tid.wait(tid);
     }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    if (join_ticket <= 64 || std::has_single_bit(join_ticket)) {
+        __android_log_print(
+            ANDROID_LOG_INFO, ExecutorAndroidLogTag,
+            "[EXECUTOR_PTHREAD_JOIN] phase=done count=%llu caller=%p callerName=\"%s\" "
+            "target=%p targetName=\"%s\" targetTid=%d",
+            static_cast<unsigned long long>(join_ticket), static_cast<void*>(curthread),
+            curthread != nullptr ? curthread->name.c_str() : "<none>", static_cast<void*>(pthread),
+            pthread->name.c_str(), pthread->tid.load(std::memory_order_relaxed));
+    }
+#endif
 
     curthread->cleanup.pop_front();
 
@@ -1270,7 +1348,7 @@ int PS4_SYSV_ABI posix_pthread_detach(PthreadT pthread) {
 static void RunThread(void* arg) {
     auto* curthread = static_cast<Pthread*>(arg);
     g_curthread = curthread;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorTracePthreadLifecycle("native_begin", curthread, nullptr,
                                   reinterpret_cast<void*>(curthread->start_routine),
                                   curthread->arg);
@@ -1281,20 +1359,33 @@ static void RunThread(void* arg) {
 
     curthread->native_thr.Initialize();
     ClearGuestThreadSignalMask("RunThread", curthread->name.c_str());
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     WaitForInitialResume(curthread, "RunThread");
+    if (executor_lsx4_android_wait_guest_worker_slot != nullptr) {
+        executor_lsx4_android_wait_guest_worker_slot(
+            curthread, curthread->name.c_str());
+    }
+    if (executor_lsx4_android_guest_thread_delay_us != nullptr) {
+        const uint32_t delay_us =
+            executor_lsx4_android_guest_thread_delay_us(curthread->name.c_str());
+        if (delay_us != 0) {
+            std::this_thread::sleep_for(std::chrono::microseconds(delay_us));
+        }
+    }
 #endif
 
+#if !defined(__ANDROID__) && !defined(LSX4_APPLE_RUNTIME)
     if (False(g_curthread->attr.flags & PthreadAttrFlags::StackUser)) {
         ClearStack();
     }
+#endif
 
-#ifndef __ANDROID__
+#if !defined(__ANDROID__) && !defined(LSX4_APPLE_RUNTIME)
     PcOracleThreadStartLog(curthread, "native_entry");
 #endif
 
     void* ret = curthread->start_routine(curthread->arg);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorTracePthreadLifecycle("native_return", curthread, nullptr,
                                   reinterpret_cast<void*>(curthread->start_routine),
                                   curthread->arg, ret);
@@ -1304,7 +1395,7 @@ static void RunThread(void* arg) {
     posix_pthread_exit(ret);
 }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 static void RunAndroidMappedGuestThread(void* arg) {
     auto* curthread = static_cast<Pthread*>(arg);
     const bool jit = ExecutorAndroidJitActive();
@@ -1335,6 +1426,17 @@ static void RunAndroidMappedGuestThread(void* arg) {
     curthread->native_thr.Initialize();
     ClearGuestThreadSignalMask(runner_name, curthread->name.c_str());
     WaitForInitialResume(curthread, runner_name);
+    if (executor_lsx4_android_wait_guest_worker_slot != nullptr) {
+        executor_lsx4_android_wait_guest_worker_slot(
+            curthread, curthread->name.c_str());
+    }
+    if (executor_lsx4_android_guest_thread_delay_us != nullptr) {
+        const uint32_t delay_us =
+            executor_lsx4_android_guest_thread_delay_us(curthread->name.c_str());
+        if (delay_us != 0) {
+            std::this_thread::sleep_for(std::chrono::microseconds(delay_us));
+        }
+    }
 
     if (False(curthread->attr.flags & PthreadAttrFlags::StackUser) &&
         curthread->attr.stackaddr_attr != nullptr && curthread->attr.stacksize_attr != 0) {
@@ -1377,7 +1479,6 @@ static void RunAndroidMappedGuestThread(void* arg) {
             curthread, reinterpret_cast<void*>(curthread->start_routine), curthread->arg,
             curthread->name.c_str());
     }
-
     if (trace_guest_thread) {
         __android_log_print(ANDROID_LOG_INFO, ExecutorAndroidLogTag,
                             "[EXECUTOR_GUEST_THREAD_NATIVE] mapped_return thread=%p name=%s ret=%p",
@@ -1403,15 +1504,6 @@ static void RunAndroidMappedGuestThread(void* arg) {
 int PS4_SYSV_ABI posix_pthread_create_name_np(PthreadT* thread, const PthreadAttrT* attr,
                                               PthreadEntryFunc start_routine, void* arg,
                                               const char* name) {
-#ifdef __ANDROID__
-    std::atomic_thread_fence(std::memory_order_acquire);
-    if (executor_lsx4_android_should_fail_guest_thread_create != nullptr &&
-        executor_lsx4_android_should_fail_guest_thread_create(
-            reinterpret_cast<void*>(start_routine), arg, name)) {
-        return POSIX_EAGAIN;
-    }
-#endif
-
     Pthread* curthread = g_curthread;
     auto* thread_state = ThrState::Instance();
     Pthread* new_thread = thread_state->Alloc(curthread);
@@ -1440,12 +1532,12 @@ int PS4_SYSV_ABI posix_pthread_create_name_np(PthreadT* thread, const PthreadAtt
 
     const bool jit = ExecutorAndroidJitActive();
     const bool force_unique_android_mapped_guest_stack =
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         true;
 #else
         false;
 #endif
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     static std::atomic<std::uint32_t> mapped_stack_trace_count{0};
     const bool trace_mapped_stack =
         force_unique_android_mapped_guest_stack &&
@@ -1453,7 +1545,7 @@ int PS4_SYSV_ABI posix_pthread_create_name_np(PthreadT* thread, const PthreadAtt
 #endif
 
     static constexpr size_t AdditionalStack = 128_KB;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (force_unique_android_mapped_guest_stack) {
         if (trace_mapped_stack) {
             LOG_INFO(Kernel_Pthread,
@@ -1490,7 +1582,7 @@ int PS4_SYSV_ABI posix_pthread_create_name_np(PthreadT* thread, const PthreadAtt
         return POSIX_EAGAIN;
     }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (force_unique_android_mapped_guest_stack) {
         if (trace_mapped_stack) {
             LOG_INFO(Kernel_Pthread,
@@ -1522,17 +1614,32 @@ int PS4_SYSV_ABI posix_pthread_create_name_np(PthreadT* thread, const PthreadAtt
         new_thread->name = fmt::format("Thread{}", new_thread->tid.load());
     }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    // Admission runs after the name is copied and the guest stack exists, so
+    // a limited worker can be rejected without racing an unsafe guest string
+    // or leaking a worker-slot reservation on an earlier allocation failure.
+    std::atomic_thread_fence(std::memory_order_acquire);
+    if (executor_lsx4_android_should_fail_guest_thread_create != nullptr &&
+        executor_lsx4_android_should_fail_guest_thread_create(
+            reinterpret_cast<void*>(start_routine), arg,
+            new_thread->name.c_str())) {
+        thread_state->FreeStack(&new_thread->attr);
+        thread_state->Free(curthread, new_thread);
+        return POSIX_EAGAIN;
+    }
+#endif
+
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorTracePthreadLifecycle("create_ready", new_thread, new_thread->name.c_str(),
                                   reinterpret_cast<void*>(start_routine), arg, curthread);
 #endif
 
-#ifndef __ANDROID__
+#if !defined(__ANDROID__) && !defined(LSX4_APPLE_RUNTIME)
     PcOracleThreadCreateLog(curthread, new_thread, start_routine, arg,
                             __builtin_return_address(0));
 #endif
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (executor_lsx4_android_note_guest_thread_create != nullptr) {
         executor_lsx4_android_note_guest_thread_create(
             new_thread, reinterpret_cast<void*>(start_routine), arg, new_thread->name.c_str());
@@ -1546,7 +1653,7 @@ int PS4_SYSV_ABI posix_pthread_create_name_np(PthreadT* thread, const PthreadAtt
     }
     if (new_thread->attr.suspend != 0) {
         new_thread->flags |= ThreadFlags::Suspended | ThreadFlags::NeedSuspend;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         __android_log_print(ANDROID_LOG_WARN, ExecutorAndroidLogTag,
                             "[EXECUTOR_PTHREAD_CREATE_SUSPENDED] thread=%p name=%s start=%p "
                             "arg=%p suspend=%d",
@@ -1557,7 +1664,7 @@ int PS4_SYSV_ABI posix_pthread_create_name_np(PthreadT* thread, const PthreadAtt
 
     new_thread->refcount = 1;
     thread_state->Link(curthread, new_thread);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorTracePthreadLifecycle("linked", new_thread, new_thread->name.c_str(),
                                   reinterpret_cast<void*>(start_routine), arg, curthread);
     ExecutorTraceAndroidThreadArg("linked", new_thread, reinterpret_cast<void*>(start_routine),
@@ -1566,7 +1673,7 @@ int PS4_SYSV_ABI posix_pthread_create_name_np(PthreadT* thread, const PthreadAtt
 
     (*thread) = new_thread;
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (executor_lsx4_android_should_suppress_guest_thread != nullptr &&
         executor_lsx4_android_should_suppress_guest_thread(
             reinterpret_cast<void*>(start_routine), arg, new_thread->name.c_str())) {
@@ -1610,7 +1717,7 @@ int PS4_SYSV_ABI posix_pthread_create_name_np(PthreadT* thread, const PthreadAtt
                                     reinterpret_cast<void*>(start_routine),
                                     join_by_name ? "name" : "start");
                 pthread_join(
-                    static_cast<pthread_t>(new_thread->native_thr.GetHandle()), nullptr);
+                    (pthread_t)(new_thread->native_thr.GetHandle()), nullptr);
                 __android_log_print(ANDROID_LOG_WARN, "LSX4Native",
                                     "[EXECUTOR_GUEST_THREAD_JOIN] done thread=%p name=%s",
                                     new_thread, new_thread->name.c_str());
@@ -1630,18 +1737,32 @@ int PS4_SYSV_ABI posix_pthread_create_name_np(PthreadT* thread, const PthreadAtt
             executor_lsx4_android_note_suppressed_guest_thread(
                 new_thread, reinterpret_cast<void*>(start_routine), arg, new_thread->name.c_str());
         }
+        if (executor_lsx4_android_note_guest_thread_exit != nullptr) {
+            executor_lsx4_android_note_guest_thread_exit(
+                new_thread, new_thread->name.c_str());
+        }
         return 0;
     }
 #endif
 
     new_thread->native_thr = Core::NativeThread();
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     std::atomic_thread_fence(std::memory_order_release);
 #endif
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    // RunThread is the native host-callback route. Keep bionic's internal
+    // pthread descriptor on a host-owned stack: the guest stack is recycled as
+    // soon as the emulated join completes, before any host pthread_join could
+    // remove that descriptor from bionic's global thread list. A detached host
+    // thread lets bionic retire its descriptor at exit while guest join
+    // semantics continue to be handled by Pthread/ThrState.
+    int ret = new_thread->native_thr.CreateDetachedDefaultStack(RunThread, new_thread);
+#else
     int ret = new_thread->native_thr.Create(RunThread, new_thread, &new_thread->attr);
+#endif
 
     ASSERT_MSG(ret == 0, "Failed to create thread with error {}", ret);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorTracePthreadLifecycle("native_create_ret", new_thread, new_thread->name.c_str(),
                                   reinterpret_cast<void*>(start_routine), arg, nullptr, ret);
 #endif
@@ -1713,7 +1834,7 @@ int PS4_SYSV_ABI posix_getpid() {
 
 int PS4_SYSV_ABI posix_pthread_once(PthreadOnce* once_control,
                                     void PS4_SYSV_ABI (*init_routine)()) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     {
         static std::atomic_int once_log_budget{256};
         const int ticket = once_log_budget.fetch_sub(1, std::memory_order_relaxed);
@@ -1732,7 +1853,7 @@ int PS4_SYSV_ABI posix_pthread_once(PthreadOnce* once_control,
     for (;;) {
         auto state = once_control->state.load();
         if (state == PthreadOnceState::Done) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             static std::atomic_int done_log_budget{128};
             if (done_log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
                 const char* thread_name = g_curthread ? g_curthread->name.c_str() : "<no-curthread>";
@@ -1762,7 +1883,7 @@ int PS4_SYSV_ABI posix_pthread_once(PthreadOnce* once_control,
         }
     }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (executor_lsx4_android_should_suppress_guest_once != nullptr &&
         executor_lsx4_android_should_suppress_guest_once(
             once_control, reinterpret_cast<void*>(init_routine))) {
@@ -1856,7 +1977,7 @@ int PS4_SYSV_ABI posix_pthread_rename_np(PthreadT thread, const char* name) {
     auto* memory = Core::Memory::Instance();
 
     if (thread == g_curthread) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         ExecutorTracePthreadLifecycle("rename_before", thread, thread->name.c_str(),
                                       reinterpret_cast<void*>(thread->start_routine), thread->arg,
                                       name);
@@ -1868,7 +1989,7 @@ int PS4_SYSV_ABI posix_pthread_rename_np(PthreadT thread, const char* name) {
             const VAddr stack_addr = std::bit_cast<VAddr>(thread->attr.stackaddr_attr);
             memory->NameVirtualRange(stack_addr, thread->attr.stacksize_attr, name);
         }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         ExecutorTracePthreadLifecycle("rename_after", thread, thread->name.c_str(),
                                       reinterpret_cast<void*>(thread->start_routine), thread->arg,
                                       name);
@@ -1882,7 +2003,7 @@ int PS4_SYSV_ABI posix_pthread_rename_np(PthreadT thread, const char* name) {
 
     thread->lock.lock();
     if (thread->state != PthreadState::Dead) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         ExecutorTracePthreadLifecycle("rename_before", thread, thread->name.c_str(),
                                       reinterpret_cast<void*>(thread->start_routine), thread->arg,
                                       name);
@@ -1894,7 +2015,7 @@ int PS4_SYSV_ABI posix_pthread_rename_np(PthreadT thread, const char* name) {
             const VAddr stack_addr = std::bit_cast<VAddr>(thread->attr.stackaddr_attr);
             memory->NameVirtualRange(stack_addr, thread->attr.stacksize_attr, name);
         }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         ExecutorTracePthreadLifecycle("rename_after", thread, thread->name.c_str(),
                                       reinterpret_cast<void*>(thread->start_routine), thread->arg,
                                       name);
@@ -2105,7 +2226,7 @@ int PS4_SYSV_ABI scePthreadSetaffinity(PthreadT thread, const u64 mask) {
 }
 
 int PS4_SYSV_ABI posix_pthread_resume_np(PthreadT thread) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     return ResumeThread(thread, "pthread_resume_np");
 #else
     return POSIX_ENOTSUP;
@@ -2113,7 +2234,7 @@ int PS4_SYSV_ABI posix_pthread_resume_np(PthreadT thread) {
 }
 
 int PS4_SYSV_ABI posix_pthread_suspend_np(PthreadT thread) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     return SuspendThread(thread, "pthread_suspend_np");
 #else
     return POSIX_ENOTSUP;
@@ -2121,7 +2242,7 @@ int PS4_SYSV_ABI posix_pthread_suspend_np(PthreadT thread) {
 }
 
 int PS4_SYSV_ABI posix_pthread_resume_all_np() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     auto* thread_state = ThrState::Instance();
     std::vector<Pthread*> snapshot;
     {
@@ -2143,7 +2264,7 @@ int PS4_SYSV_ABI posix_pthread_resume_all_np() {
 }
 
 int PS4_SYSV_ABI posix_pthread_suspend_all_np() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     auto* thread_state = ThrState::Instance();
     std::vector<Pthread*> snapshot;
     {

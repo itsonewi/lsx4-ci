@@ -23,7 +23,12 @@ using IllegalInstructionHandler = bool (*)(void* context);
 void SignalHandler(int sig, siginfo_t* info, void* raw_context);
 #endif
 
-#ifdef __ANDROID__
+// DebugState may only send SIGSLEEP after the process has installed the
+// cooperative sleep handler. This is intentionally queried at the transition
+// boundary instead of being assumed from the selected translator backend.
+bool HasSleepSignalHandler();
+
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 extern std::atomic<int> g_executor_render_tid;
 #endif
 

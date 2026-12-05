@@ -5,15 +5,20 @@
 
 #include "common/recursive_lock.h"
 #include "common/shared_first_mutex.h"
+#include "video_core/invalidation_overlap_trace.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/page_manager.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/texture_cache/texture_cache.h"
 
+#include <atomic>
 #include <list>
 #include <memory>
 #include <mutex>
 #include <condition_variable>
+#include <boost/container/small_vector.hpp>
+#include <span>
+#include <utility>
 #include <vector>
 
 namespace AmdGpu {
@@ -39,6 +44,8 @@ public:
     [[nodiscard]] Scheduler& GetScheduler() noexcept {
         return scheduler;
     }
+
+    [[nodiscard]] u32 MaximumDeferredGuestSubmitBoundaries() const noexcept;
 
     [[nodiscard]] bool IsDeviceTerminal() const noexcept;
     void MarkDeviceTerminal(vk::Result result, const char* where) noexcept;
@@ -70,19 +77,59 @@ public:
     void FlushPendingGnmDmaTransfers();
     u32 ReadDataFromGds(u32 gsd_offset);
     bool InvalidateMemory(VAddr addr, u64 size);
-    bool ReadMemory(VAddr addr, u64 size);
+    [[nodiscard]] VideoCore::CpuOwnedWritePublishResult
+    TryPublishHleCpuOwnedWrite(VAddr addr, u64 size);
+    [[nodiscard]] bool BeginHleCleanBufferWrite(VAddr addr,
+                                                u64 size) noexcept;
+    void EndHleCleanBufferWrite(VAddr addr, u64 size) noexcept;
+    void PublishCapturedGuestBufferWritePages(
+        std::span<const VAddr> pages,
+        bool texture_cache_lock_held = false);
+    bool ReadMemory(VAddr addr, u64 size, VAddr completion_addr = 0,
+                    u64 completion_size = 0);
+    using GuestInvalidationValidator = bool (*)(void*, VAddr, u64,
+                                                u64) noexcept;
     bool InvalidateMemoryFromGuestThread(VAddr addr, u64 size);
-    bool ReadMemoryFromGuestThread(VAddr addr, u64 size);
+    bool InvalidateMemoryFromGuestThread(
+        VAddr addr, u64 size, GuestInvalidationValidator validator,
+        void* validator_context, u64 validation_token);
+    bool InvalidateMemoryBeforeGuestWriteFromGuestThread(VAddr addr, u64 size);
+    bool InvalidateMemoryBeforeGuestWriteFromGuestThread(
+        VAddr addr, u64 size, GuestInvalidationValidator validator,
+        void* validator_context, u64 validation_token);
+    bool InvalidateMemoryBatchFromGuestThread(
+        std::span<const std::pair<VAddr, u64>> ranges);
+    bool InvalidateMemoryBatchBeforeGuestWriteFromGuestThread(
+        std::span<const std::pair<VAddr, u64>> ranges);
+    void EnqueueMemoryInvalidationBatchFromGuestThread(
+        std::span<const std::pair<VAddr, u64>> ranges);
+    [[nodiscard]] bool IsGpuThread() const noexcept;
+    bool ReadMemoryFromGuestThread(VAddr addr, u64 size,
+                                   VAddr completion_addr = 0,
+                                   u64 completion_size = 0);
     void TrackPendingCompletionRead(VAddr addr, u64 size);
     void UntrackPendingCompletionRead(VAddr addr, u64 size);
     void TrackMemoryWaitWrite(VAddr addr, u64 size);
     void UntrackMemoryWaitWrite(VAddr addr, u64 size);
     [[nodiscard]] bool ConsumeMemoryWaitWriteFault(VAddr addr);
+    void TrackJitPollWrite(VAddr addr, u64 size);
+    void UntrackJitPollWrite(VAddr addr, u64 size);
+    [[nodiscard]] bool ConsumeJitPollWriteFault(VAddr addr);
+    void SetJitPollWritePublishCallback(
+        VideoCore::JitPollWritePublishCallback callback) noexcept;
     bool IsMemoryGpuModified(VAddr addr, u64 size);
     void ProcessDownloadImages();
     bool IsMapped(VAddr addr, u64 size);
-    void MapMemory(VAddr addr, u64 size);
+    void MapMemory(VAddr addr, u64 size,
+                   Core::MemoryPermission host_permissions,
+                   bool guest_cpu_read, bool guest_cpu_write);
     void UnmapMemory(VAddr addr, u64 size);
+    void DisableFexDeferredWriteEpochsForPhysicalAliasing() noexcept;
+    [[nodiscard]] bool BeginGuestProtectionUpdate(VAddr addr, u64 size);
+    void EndGuestProtectionUpdate(bool active) noexcept;
+    [[nodiscard]] bool UpdateGuestProtection(
+        VAddr addr, u64 size, Core::MemoryPermission host_permissions,
+        bool guest_cpu_read, bool guest_cpu_write);
 
     void CpSync();
     void CompletionWaitBarrier(u64 dependency_tick);
@@ -90,7 +137,7 @@ public:
     void Finish();
     void OnSubmit();
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     /// Returns the most recently resolved physically-scaled color target when
     /// it is the image being scanned out.  The returned view is transitioned
     /// for sampling so the presenter can feed it directly to FSR instead of
@@ -107,25 +154,45 @@ public:
     template <typename Func>
     void ForEachMappedRangeInRange(VAddr addr, u64 size, Func&& func) {
         const auto range = decltype(mapped_ranges)::interval_type::right_open(addr, addr + size);
-        Common::RecursiveSharedLock lock{mapped_ranges_mutex};
+        std::shared_lock lock{mapped_ranges_mutex};
         for (const auto& mapped_range : (mapped_ranges & range)) {
             func(mapped_range);
         }
     }
 
 private:
+    bool InvalidateMemoryFromGuestThreadImpl(
+        VAddr addr, u64 size, GuestInvalidationValidator validator,
+        void* validator_context, u64 validation_token,
+        bool publish_gpu_images);
+    bool InvalidateMemoryBeforeGuestWrite(VAddr addr, u64 size);
+    bool InvalidateMemoryBatchOnGpuThread(
+        std::span<const std::pair<VAddr, u64>> ranges,
+        bool publish_gpu_images = false);
+
     struct GuestInvalidationRequest {
         VAddr addr{};
         u64 size{};
+        VideoCore::InvalidationOverlapTrace::RequestTokenV2 overlap_trace_v2{};
         bool complete{};
+        bool retry{};
         bool result{};
-        std::condition_variable completion_cv;
+        bool publish_gpu_images{};
+        GuestInvalidationValidator validator{};
+        void* validator_context{};
+        u64 validation_token{};
     };
 
+    // Requires guest_invalidation_mutex. A terminal renderer can reject the
+    // queued GpuComm drain, so stack-backed producers must be released here
+    // instead of waiting for a callback which can no longer run.
+    bool FailPendingGuestInvalidationsIfTerminalLocked() noexcept;
     void DrainGuestInvalidations();
+    void DrainGuestInvalidationsImpl();
 
     void PrepareRenderState(const GraphicsPipeline* pipeline);
     RenderState BeginRendering(const GraphicsPipeline* pipeline);
+    void UpdateAttachmentlessRenderArea(RenderState& state) const;
     void Resolve();
     void DepthStencilCopy(bool is_depth, bool is_stencil);
     void EliminateFastClear();
@@ -144,7 +211,7 @@ private:
     void BindBuffers(const Shader::Info& stage, Shader::Backend::Bindings& binding,
                      Shader::PushData& push_data);
     void BindTextures(const Shader::Info& stage, Shader::Backend::Bindings& binding);
-    bool BindResources(const Pipeline* pipeline);
+    bool BindResources(const Pipeline* pipeline, u32 compute_diagnostic_id = 0);
 
     void ResetBindings() {
         for (auto& image_id : bound_images) {
@@ -157,7 +224,7 @@ private:
     bool IsComputeImageCopy(const Pipeline* pipeline);
     bool IsComputeImageClear(const Pipeline* pipeline);
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     struct ExecutorPhysicalDrsSurface;
     struct ExecutorPhysicalDrsDepthSurface;
     struct ExecutorPhysicalDrsCleanupControl;
@@ -170,7 +237,7 @@ private:
                                           vk::CommandBuffer cmdbuf);
     void ExecutorPreparePhysicalDrsDraw(const GraphicsPipeline* pipeline);
     bool ExecutorBeginPhysicalDrs(const GraphicsPipeline* pipeline, RenderState& state);
-    void ExecutorResolvePhysicalDrs(const char* reason);
+    bool ExecutorResolvePhysicalDrs(const char* reason);
     void ExecutorTransitionPhysicalDrsSurface(vk::ImageLayout layout,
                                               vk::AccessFlags2 access,
                                               vk::PipelineStageFlags2 stage);
@@ -251,31 +318,54 @@ private:
     AmdGpu::Liverpool* liverpool;
     Core::MemoryManager* memory;
     boost::icl::interval_set<VAddr> mapped_ranges;
-    Common::SharedFirstMutex mapped_ranges_mutex;
+    Common::RecursiveSharedFirstMutex mapped_ranges_mutex;
     PipelineCache pipeline_cache;
     std::mutex guest_invalidation_mutex;
-    std::vector<GuestInvalidationRequest*> pending_guest_invalidations;
+    std::condition_variable guest_invalidation_completion_cv;
+    boost::container::small_vector<GuestInvalidationRequest*, 16>
+        pending_guest_invalidations;
     bool guest_invalidation_drain_queued{};
+    // Protected by guest_invalidation_mutex. When true, retained late
+    // arrivals need one non-Gpu waiter to enqueue their next immutable drain
+    // snapshot without first completing and republishing every stack request.
+    bool guest_invalidation_handoff_pending{};
 
     using RenderTargetInfo = std::pair<VideoCore::ImageId, VideoCore::TextureCache::ImageDesc>;
     std::array<RenderTargetInfo, AmdGpu::NUM_COLOR_BUFFERS> cb_descs;
+    std::array<u64, AmdGpu::NUM_COLOR_BUFFERS> cb_image_uids{};
     std::pair<VideoCore::ImageId, VideoCore::TextureCache::ImageDesc> db_desc;
     boost::container::static_vector<vk::DescriptorImageInfo, Shader::NUM_IMAGES> image_infos;
     boost::container::static_vector<vk::DescriptorBufferInfo, Shader::NUM_BUFFERS> buffer_infos;
     boost::container::static_vector<VideoCore::ImageId, Shader::NUM_IMAGES> bound_images;
-
     Pipeline::DescriptorWrites set_writes;
     Pipeline::BufferBarriers buffer_barriers;
     Shader::PushData push_data;
 
     using BufferBindingInfo = std::tuple<VideoCore::BufferId, AmdGpu::Buffer, u64>;
     boost::container::static_vector<BufferBindingInfo, Shader::NUM_BUFFERS> buffer_bindings;
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    struct ExactReadOnlyBufferBinding {
+        VAddr guest_address{};
+        u64 size{};
+        vk::DescriptorBufferInfo descriptor{};
+        u32 push_offset{};
+        bool add_push_offset{};
+        bool is_storage{};
+    };
+    boost::container::small_vector<ExactReadOnlyBufferBinding, 16>
+        exact_read_only_buffer_bindings;
+#endif
     using ImageBindingInfo = std::pair<VideoCore::ImageId, VideoCore::TextureCache::ImageDesc>;
     boost::container::static_vector<ImageBindingInfo, Shader::NUM_IMAGES> image_bindings;
     struct ExecutorGpuProbeBinding {
         VideoCore::ImageId image_id{};
         u32 stage{};
         u64 stage_hash{};
+        VideoCore::ImageViewInfo view_info{};
+        vk::Format image_format{};
+        vk::Format effective_view_format{};
+        vk::ImageAspectFlags image_aspect{};
+        u64 image_view_handle{};
     };
     boost::container::static_vector<ExecutorGpuProbeBinding, Shader::NUM_IMAGES>
         executor_gpu_probe_sampled_images;
@@ -286,11 +376,25 @@ private:
     u64 memory_budget_submit_counter{};
     size_t cached_device_memory_usage{};
     bool memory_budget_sample_valid{};
-#ifdef __ANDROID__
+    u64 executor_a750_aggregate_gc_high_water_usage{};
+    u64 executor_a750_aggregate_gc_pressure_epoch_count{};
+    u64 executor_a750_aggregate_gc_suppressed_count{};
+    u64 executor_a750_aggregate_last_sustained_gc_ns{};
+    bool executor_a750_aggregate_gc_latched{};
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    u64 executor_residency_gc_guest_flip_count{};
+    u64 executor_residency_gc_last_run_ns{};
+    bool executor_residency_gc_guest_flip_count_valid{};
+    u64 executor_a750_aggregate_last_drain_usage{};
+    u64 executor_a750_aggregate_last_drain_ns{};
+    bool executor_a750_aggregate_drain_latched{};
+    u64 executor_a750_loading_cache_peak_bytes{};
+    bool executor_a750_loading_transition_drained{};
     ExecutorGpuLatePassProbeState executor_gpu_late_pass_probe{};
     vk::CommandBuffer executor_guest_graphics_cmdbuf{};
     u64 executor_guest_graphics_pipeline_identity{};
     u64 executor_guest_graphics_recording_tick{};
+    u64 executor_guest_graphics_rendering_epoch{};
     u64 executor_guest_graphics_pipeline_epoch{};
     bool executor_guest_graphics_pipeline_valid{};
     vk::CommandBuffer executor_guest_compute_cmdbuf{};
@@ -308,6 +412,10 @@ private:
     u64 executor_completion_barrier_emitted{};
     u64 executor_completion_barrier_elided{};
     bool executor_completion_barrier_valid{};
+    // PFP_SYNC_ME only needs the legacy global compute->indirect barrier when
+    // this command buffer actually recorded compute work since the preceding
+    // sync packet. Indirect consumers also carry exact per-buffer hazards.
+    bool executor_compute_work_since_cp_sync{};
 
     struct ExecutorPhysicalDrsSurface {
         VideoCore::UniqueImage image{};
@@ -370,6 +478,10 @@ private:
     u64 executor_physical_drs_gc_passes{};
     u64 executor_physical_drs_gc_evictions{};
     u64 executor_physical_drs_gc_blocked{};
+    // False is a lock-free proof that the OFF path has no scratch residency
+    // to collect. Surface publication sets this before a later draw can
+    // observe it; GC clears it only while owning the DRS transaction lock.
+    std::atomic<bool> executor_physical_drs_has_residency{false};
     bool executor_physical_drs_building{};
     bool executor_physical_drs_off_cleanup_scheduled{};
     bool executor_physical_drs_shutting_down{};
@@ -378,6 +490,32 @@ private:
     std::recursive_mutex executor_physical_drs_mutex;
     std::shared_ptr<ExecutorPhysicalDrsCleanupControl>
         executor_physical_drs_cleanup_control;
+
+    struct ExecutorDmaCleanEpochDiagnosticState {
+        std::atomic<bool> enabled{false};
+        std::atomic<u64> mapping_serial{1};
+        u64 attempts{};
+        u64 would_skip{};
+        u64 reject_no_baseline{};
+        u64 reject_cpu_publication_changed{};
+        u64 reject_mapping_changed{};
+        u64 reject_topology_changed{};
+        u64 reject_transfer_serial_changed{};
+        u64 reject_pending_transfers{};
+        u64 reject_fex_writer_activity{};
+        u64 reject_prior_sync_failed{};
+        u64 unstable_sweeps{};
+        u64 transfer_serial_changes{};
+        u64 full_sync_failures{};
+        u64 stable_sweeps{};
+        u64 next_log_attempt{64};
+        u64 baseline_cpu_publication_serial{};
+        u64 baseline_mapping_serial{};
+        u64 baseline_topology_serial{};
+        u64 baseline_transfer_serial{};
+        bool baseline_valid{};
+        bool prior_sync_failed{};
+    } executor_dma_clean_epoch_diag;
 #endif
     bool fault_process_pending{};
     bool attachment_feedback_loop{};

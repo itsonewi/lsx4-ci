@@ -1,3 +1,12 @@
+#include "executor/optional_host_import.h"
+#if defined(LSX4_APPLE_RUNTIME)
+#define LSX4_CURRENT_HOST_TID() static_cast<long>(Lsx4::Apple::HostThreadId())
+#else
+#define LSX4_CURRENT_HOST_TID() static_cast<long>(syscall(SYS_gettid))
+#endif
+#if defined(LSX4_APPLE_RUNTIME)
+#include "AppleHostServices.h"
+#endif
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -10,8 +19,10 @@
 #include "core/libraries/kernel/threads/thread_state.h"
 #include "core/libraries/libs.h"
 #include "core/signals.h"
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 #include "executor/dynamic_translation/live_state_port.h"
+#include "executor/fex_backend_abi_v3.h"
+#include "executor/guest_context_snapshot_abi.h"
 #endif
 
 #include <cerrno>
@@ -20,58 +31,77 @@
 #include <cstdint>
 #include <cstring>
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 #include <android/log.h>
 #include <atomic>
 #include <fcntl.h>
 #include <unistd.h>
+#if !defined(__APPLE__)
 #include <sys/syscall.h>
+#endif
 
 extern "C" int executor_lsx4_android_run_guest_signal_handler(std::uint64_t handler,
                                                                   std::uint64_t arg0,
                                                                   std::uint64_t arg1,
                                                                   std::uint64_t arg2,
                                                                   std::uint64_t* guest_result)
-    __attribute__((weak));
+    LSX4_OPTIONAL_HOST_IMPORT;
 extern "C" int executor_lsx4_android_get_current_guest_regs(void* out, std::size_t out_size)
-    __attribute__((weak));
+    LSX4_OPTIONAL_HOST_IMPORT;
 extern "C" int executor_lsx4_android_set_current_guest_regs(const void* regs,
                                                                std::size_t regs_size)
-    __attribute__((weak));
+    LSX4_OPTIONAL_HOST_IMPORT;
 extern "C" void executor_lsx4_android_publish_guest_gc_register_roots(
-    const void* regs, std::size_t regs_size) __attribute__((weak));
+    const void* regs, std::size_t regs_size) LSX4_OPTIONAL_HOST_IMPORT;
 extern "C" int executor_lsx4_android_register_guest_signal_handler(int signum,
                                                                        std::uint64_t handler,
                                                                        int flags)
-    __attribute__((weak));
+    LSX4_OPTIONAL_HOST_IMPORT;
+extern "C" int executor_lsx4_android_register_guest_signal_action_v3(
+    int signum, std::uint64_t handler, int flags, std::uint64_t restorer,
+    std::uint64_t mask_low, std::uint64_t mask_high) LSX4_OPTIONAL_HOST_IMPORT;
 extern "C" int executor_lsx4_android_queue_guest_signal(std::uintptr_t pthread_handle,
                                                            int signum)
-    __attribute__((weak));
+    LSX4_OPTIONAL_HOST_IMPORT;
 extern "C" int executor_lsx4_android_queue_guest_signal_for_thread(
-    void* guest_thread, std::uintptr_t pthread_handle, int signum) __attribute__((weak));
+    void* guest_thread, std::uintptr_t pthread_handle, int signum) LSX4_OPTIONAL_HOST_IMPORT;
+extern "C" int executor_lsx4_android_queue_guest_signal_for_thread_flags(
+    void* guest_thread, std::uintptr_t pthread_handle, int signum,
+    std::uint32_t delivery_flags) LSX4_OPTIONAL_HOST_IMPORT;
 extern "C" int executor_lsx4_android_queue_guest_signal_for_thread_context(
     void* guest_thread, std::uintptr_t pthread_handle, int signum, std::uint64_t rip,
-    std::uint64_t rsp) __attribute__((weak));
+    std::uint64_t rsp) LSX4_OPTIONAL_HOST_IMPORT;
 extern "C" void executor_live_mono_mark_pending_sigusr1_for_thread(void* guest_thread)
-    __attribute__((weak));
+    LSX4_OPTIONAL_HOST_IMPORT;
+extern "C" int executor_live_mono_try_mark_pending_sigusr1_for_fex_hle_thread(
+    void* guest_thread) LSX4_OPTIONAL_HOST_IMPORT;
 extern "C" int executor_live_mono_synthetic_suspend_ack(void* guest_thread, const char* reason)
-    __attribute__((weak));
-extern "C" bool executor_lsx4_android_jit_active() __attribute__((weak));
+    LSX4_OPTIONAL_HOST_IMPORT;
+extern "C" bool executor_lsx4_android_jit_active() LSX4_OPTIONAL_HOST_IMPORT;
+extern "C" int executor_lsx4_android_fault_signal_owner() LSX4_OPTIONAL_HOST_IMPORT;
+extern "C" int executor_lsx4_android_fex_signal_api_active() LSX4_OPTIONAL_HOST_IMPORT;
 
-struct ExecutorBox64GuestRegs {
-    std::uint64_t regs[16];
-    std::uint64_t rip;
-    std::uint64_t old_ip;
-    std::uint64_t fsbase;
-    std::uint64_t gsbase;
-    int quit;
-    int exit;
-    int error;
-};
+using ExecutorBox64GuestRegs = Lsx4GuestContextLegacyPrefix;
+using ExecutorGuestContextSnapshot = Lsx4GuestContextSnapshotV2;
+
+static bool HasExtendedGuestContext(const ExecutorGuestContextSnapshot& snapshot,
+                                    const std::uint32_t required_flags = 0) {
+    constexpr std::uint32_t KnownFlags =
+        LSX4_GUEST_CONTEXT_GPR_VALID |
+        LSX4_GUEST_CONTEXT_XMM_VALID |
+        LSX4_GUEST_CONTEXT_FLAGS_VALID |
+        LSX4_GUEST_CONTEXT_TLS_VALID;
+    return snapshot.struct_size == sizeof(snapshot) &&
+           snapshot.magic == LSX4_GUEST_CONTEXT_SNAPSHOT_MAGIC &&
+           snapshot.version == LSX4_GUEST_CONTEXT_SNAPSHOT_VERSION &&
+           snapshot.reserved == 0 &&
+           (snapshot.context_flags & ~KnownFlags) == 0 &&
+           (snapshot.context_flags & required_flags) == required_flags;
+}
 
 static struct sigaction g_executor_mono_sigsegv_previous {};
 static std::atomic<int> g_executor_mono_sigsegv_installed{0};
-static thread_local ExecutorBox64GuestRegs g_executor_raise_regs {};
+static thread_local ExecutorGuestContextSnapshot g_executor_raise_regs {};
 static thread_local bool g_executor_have_raise_regs = false;
 
 static void RecordJitSignalDispatchFailure(const char* stage, s32 orbis_sig,
@@ -109,6 +139,13 @@ static bool ExecutorJitSignalParityActive() {
            executor_lsx4_android_jit_active();
 }
 
+static bool ExecutorFexSignalApiActive() {
+    return executor_lsx4_android_fault_signal_owner != nullptr &&
+           executor_lsx4_android_fault_signal_owner() == 2 &&
+           executor_lsx4_android_fex_signal_api_active != nullptr &&
+           executor_lsx4_android_fex_signal_api_active() != 0;
+}
+
 static bool ExecutorIsAsyncDeliveredSegv(const siginfo_t* info) {
     if (!info) {
         return false;
@@ -137,7 +174,7 @@ static bool ExecutorIsHleUnsafeMonoThread(const Libraries::Kernel::PthreadT thre
 
 static void ExecutorMonoExplicitSigsegvHandler(int signum, siginfo_t* info, void* raw_context) {
     if (signum == SIGSEGV && ExecutorIsAsyncDeliveredSegv(info)) {
-#if defined(__aarch64__)
+#if defined(__aarch64__) && !defined(__APPLE__)
         void* pc = raw_context ? reinterpret_cast<void*>(
                                      static_cast<ucontext_t*>(raw_context)->uc_mcontext.pc)
                                : nullptr;
@@ -148,7 +185,7 @@ static void ExecutorMonoExplicitSigsegvHandler(int signum, siginfo_t* info, void
                             "[EXECUTOR_MONO_EXPLICIT_SIGSEGV_IGNORED] code=%d pid=%d uid=%d "
                             "tid=%ld pc=%p",
                             info ? info->si_code : 0, info ? info->si_pid : 0,
-                            info ? info->si_uid : 0, static_cast<long>(syscall(SYS_gettid)), pc);
+                            info ? info->si_uid : 0, LSX4_CURRENT_HOST_TID(), pc);
         return;
     }
 
@@ -199,13 +236,13 @@ extern "C" int executor_lsx4_android_install_mono_explicit_sigsegv_guard() {
 
 namespace Libraries::Kernel {
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 bool ExecutorSignalKernelSemaByNameForLiveMono(const char* name, s32 signal_count);
 extern "C" int executor_live_signal_pending_mono_posix_sems(int max_posts)
-    __attribute__((weak));
+    LSX4_OPTIONAL_HOST_IMPORT;
 #endif
 
-#ifndef __ANDROID__
+#if !defined(__ANDROID__) && !defined(LSX4_APPLE_RUNTIME)
 static bool PcOracleMonoSyncEnabled() {
     const char* value = std::getenv("EXECUTOR_PC_ORACLE_MONO_SYNC");
     return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
@@ -387,32 +424,37 @@ s32 OrbisToNativeSignal(s32 s) {
 
 #endif
 
-#ifdef __APPLE__
-#define sigisemptyset(x) (*(x) == 0)
-#elif !defined(_WIN32)
-static bool sigisemptyset(const sigset_t* set) {
-    for (int signum = 1; signum < NSIG; signum++) {
-        if (sigismember(set, signum) == 1) {
-            return false;
-        }
-    }
-    return true;
-}
-#endif
-
 std::array<OrbisKernelExceptionHandler, 130> Handlers{};
 std::array<int, 130> HandlerFlags{};
 std::array<std::uint8_t, 130> HandlerKinds{};
+std::array<Sigset, 130> HandlerMasks{};
 Sigset g_sigintr{};
 
-#ifdef __ANDROID__
+static std::uint8_t GuestSignalHandlerKind(const OrbisKernelExceptionHandler handler,
+                                           const int flags) {
+    if (handler == nullptr) {
+        return 0;
+    }
+    return (flags & POSIX_SA_SIGINFO) != 0 ? std::uint8_t{2} : std::uint8_t{1};
+}
+
+static void CommitGuestSignalAction(const s32 sig, const Sigaction& action) {
+    const auto handler = reinterpret_cast<OrbisKernelExceptionHandler>(
+        action.__sigaction_handler.sigaction);
+    Handlers[sig] = handler;
+    HandlerFlags[sig] = action.sa_flags;
+    HandlerKinds[sig] = GuestSignalHandlerKind(handler, action.sa_flags);
+    HandlerMasks[sig] = action.sa_mask;
+}
+
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 static const char* CurrentThreadNameForSignalTrace() {
     return g_curthread ? g_curthread->name.c_str() : "<no-gcurthread>";
 }
 
 static long CurrentKernelTidForSignalTrace() {
 #ifdef SYS_gettid
-    return static_cast<long>(syscall(SYS_gettid));
+    return LSX4_CURRENT_HOST_TID();
 #else
     return -1;
 #endif
@@ -463,7 +505,7 @@ static void RecordJitSignalProbeEntry(const s32 orbis_signal,
                                                std::memory_order_relaxed);
     g_jit_signal_probe_guest_rip.store(state.ResumeAddress(),
                                              std::memory_order_relaxed);
-#if defined(__aarch64__)
+#if defined(__aarch64__) && !defined(__APPLE__)
     g_jit_signal_probe_host_pc.store(
         raw_context != nullptr
             ? static_cast<std::uintptr_t>(raw_context->uc_mcontext.pc)
@@ -571,10 +613,12 @@ static void TraceLightOraclePthreadKill(const char* stage, PthreadT target, s32 
     if (budget.fetch_sub(1, std::memory_order_relaxed) <= 0) {
         return;
     }
-    ExecutorBox64GuestRegs regs{};
+    ExecutorGuestContextSnapshot snapshot{};
     const bool have_regs = executor_lsx4_android_get_current_guest_regs != nullptr &&
-                           executor_lsx4_android_get_current_guest_regs(&regs, sizeof(regs)) ==
+                           executor_lsx4_android_get_current_guest_regs(
+                               &snapshot, sizeof(snapshot)) ==
                                0;
+    const auto& regs = snapshot.legacy;
     __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
                         "[EXECUTOR_LIGHT_SIGNAL_CALL] stage=%s curThread=%s tid=%ld "
                         "target=%p targetName=%s targetNative=0x%zx sig=%d native=%d "
@@ -766,28 +810,36 @@ static bool ApplyGuestUcontextToBackend(s32 orbis_sig, s32 native_sig,
         return false;
     }
 
-    ExecutorBox64GuestRegs regs{};
-    regs.regs[0] = ctx.uc_mcontext.mc_rax;
-    regs.regs[1] = ctx.uc_mcontext.mc_rcx;
-    regs.regs[2] = ctx.uc_mcontext.mc_rdx;
-    regs.regs[3] = ctx.uc_mcontext.mc_rbx;
-    regs.regs[4] = ctx.uc_mcontext.mc_rsp;
-    regs.regs[5] = ctx.uc_mcontext.mc_rbp;
-    regs.regs[6] = ctx.uc_mcontext.mc_rsi;
-    regs.regs[7] = ctx.uc_mcontext.mc_rdi;
-    regs.regs[8] = ctx.uc_mcontext.mc_r8;
-    regs.regs[9] = ctx.uc_mcontext.mc_r9;
-    regs.regs[10] = ctx.uc_mcontext.mc_r10;
-    regs.regs[11] = ctx.uc_mcontext.mc_r11;
-    regs.regs[12] = ctx.uc_mcontext.mc_r12;
-    regs.regs[13] = ctx.uc_mcontext.mc_r13;
-    regs.regs[14] = ctx.uc_mcontext.mc_r14;
-    regs.regs[15] = ctx.uc_mcontext.mc_r15;
-    regs.rip = ctx.uc_mcontext.mc_rip;
-    regs.fsbase = ctx.uc_mcontext.mc_fsbase != 0 ? ctx.uc_mcontext.mc_fsbase
+    ExecutorGuestContextSnapshot regs{};
+    regs.struct_size = sizeof(regs);
+    regs.magic = LSX4_GUEST_CONTEXT_SNAPSHOT_MAGIC;
+    regs.version = LSX4_GUEST_CONTEXT_SNAPSHOT_VERSION;
+    regs.context_flags = LSX4_GUEST_CONTEXT_GPR_VALID |
+                         LSX4_GUEST_CONTEXT_FLAGS_VALID |
+                         LSX4_GUEST_CONTEXT_TLS_VALID;
+    auto& legacy = regs.legacy;
+    legacy.regs[0] = ctx.uc_mcontext.mc_rax;
+    legacy.regs[1] = ctx.uc_mcontext.mc_rcx;
+    legacy.regs[2] = ctx.uc_mcontext.mc_rdx;
+    legacy.regs[3] = ctx.uc_mcontext.mc_rbx;
+    legacy.regs[4] = ctx.uc_mcontext.mc_rsp;
+    legacy.regs[5] = ctx.uc_mcontext.mc_rbp;
+    legacy.regs[6] = ctx.uc_mcontext.mc_rsi;
+    legacy.regs[7] = ctx.uc_mcontext.mc_rdi;
+    legacy.regs[8] = ctx.uc_mcontext.mc_r8;
+    legacy.regs[9] = ctx.uc_mcontext.mc_r9;
+    legacy.regs[10] = ctx.uc_mcontext.mc_r10;
+    legacy.regs[11] = ctx.uc_mcontext.mc_r11;
+    legacy.regs[12] = ctx.uc_mcontext.mc_r12;
+    legacy.regs[13] = ctx.uc_mcontext.mc_r13;
+    legacy.regs[14] = ctx.uc_mcontext.mc_r14;
+    legacy.regs[15] = ctx.uc_mcontext.mc_r15;
+    legacy.rip = ctx.uc_mcontext.mc_rip;
+    legacy.fsbase = ctx.uc_mcontext.mc_fsbase != 0 ? ctx.uc_mcontext.mc_fsbase
                                                 : ctx.uc_mcontext.mc_fs;
-    regs.gsbase = ctx.uc_mcontext.mc_gsbase != 0 ? ctx.uc_mcontext.mc_gsbase
+    legacy.gsbase = ctx.uc_mcontext.mc_gsbase != 0 ? ctx.uc_mcontext.mc_gsbase
                                                 : ctx.uc_mcontext.mc_gs;
+    regs.rflags = ctx.uc_mcontext.mc_rflags;
 
     const int rc = executor_lsx4_android_set_current_guest_regs(&regs, sizeof(regs));
     TraceLiveSignal("handler_guest_ucontext_apply", orbis_sig, native_sig, handler, nullptr, rc,
@@ -822,18 +874,28 @@ struct JitDeferredSignalMetadata {
 static bool DispatchGuestSignal(int native_signum, siginfo_t* inf, ucontext_t* raw_context,
                                 const JitDeferredSignalMetadata* deferred = nullptr) {
     const auto orbis_sig = NativeToOrbisSignal(native_signum);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     const bool jit_parity = ExecutorJitSignalParityActive();
     RecordJitSignalProbeEntry(orbis_sig, native_signum, raw_context);
 #endif
     const auto handler = Handlers[orbis_sig];
     if (handler) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         TraceLiveSignal("handler_enter", orbis_sig, native_signum, handler, nullptr, 0,
                         HandlerFlags[orbis_sig], inf ? inf->si_addr : nullptr);
 #endif
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         if (!jit_parity) {
+#endif
+#if defined(LSX4_APPLE_RUNTIME)
+            // A repeated unhandled guest fault must not fill storage or turn
+            // exception diagnostics into a hot-path benchmark workload.
+            static std::atomic<u32> signal_handler_log_count{0};
+            static_assert(std::atomic<u32>::is_always_lock_free);
+            const bool emit_signal_log =
+                signal_handler_log_count.load(std::memory_order_relaxed) < 16 &&
+                signal_handler_log_count.fetch_add(1, std::memory_order_relaxed) < 16;
+            if (emit_signal_log) {
 #endif
             std::fprintf(
                 stderr,
@@ -841,11 +903,14 @@ static bool DispatchGuestSignal(int native_signum, siginfo_t* inf, ucontext_t* r
                 orbis_sig, native_signum, reinterpret_cast<void*>(handler),
                 inf ? inf->si_addr : nullptr);
             std::fflush(stderr);
-#ifdef __ANDROID__
+#if defined(LSX4_APPLE_RUNTIME)
+            }
+#endif
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         }
 #endif
         auto ctx = Ucontext{};
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         if (jit_parity && g_curthread != nullptr) {
             ctx.uc_sigmask.bits[0] = g_curthread->sigmask;
             ctx.uc_sigmask.bits[1] = 0;
@@ -858,7 +923,19 @@ static bool DispatchGuestSignal(int native_signum, siginfo_t* inf, ucontext_t* r
         siginfo._si_pid = inf ? inf->si_pid : 0;
         siginfo._si_uid = inf ? inf->si_uid : 0;
         siginfo._si_addr = inf ? inf->si_addr : nullptr;
-#ifdef __APPLE__
+#if defined(LSX4_APPLE_RUNTIME)
+        if (!jit_parity || !CaptureJitGuestUcontext(ctx)) {
+            RecordJitSignalDispatchFailure("guest_ucontext_capture", orbis_sig,
+                native_signum, handler, -1, inf ? inf->si_addr : nullptr);
+            return false;
+        }
+        ctx.uc_mcontext.mc_addr = reinterpret_cast<uint64_t>(inf ? inf->si_addr : nullptr);
+        if (deferred != nullptr) {
+            ctx.uc_mcontext.mc_rip = deferred->guest_rip;
+            ctx.uc_mcontext.mc_trapno = native_signum == SIGILL ? 6 : 14;
+            ctx.uc_mcontext.mc_err = deferred->is_write ? 2u : 0u;
+        }
+#elif defined(__APPLE__)
         const auto& regs = raw_context->uc_mcontext->__ss;
         ctx.uc_mcontext.mc_r8 = regs.__r8;
         ctx.uc_mcontext.mc_r9 = regs.__r9;
@@ -901,10 +978,12 @@ static bool DispatchGuestSignal(int native_signum, siginfo_t* inf, ucontext_t* r
         ctx.uc_mcontext.mc_rip = raw_context->uc_mcontext.pc;
         ctx.uc_mcontext.mc_addr = reinterpret_cast<uint64_t>(inf->si_addr);
         if (executor_lsx4_android_get_current_guest_regs) {
-            ExecutorBox64GuestRegs guest_regs{};
+            ExecutorGuestContextSnapshot guest_context{};
             const int guest_regs_rc =
-                executor_lsx4_android_get_current_guest_regs(&guest_regs, sizeof(guest_regs));
+                executor_lsx4_android_get_current_guest_regs(
+                    &guest_context, sizeof(guest_context));
             if (guest_regs_rc == 0) {
+                const auto& guest_regs = guest_context.legacy;
                 if (executor_lsx4_android_publish_guest_gc_register_roots) {
                     executor_lsx4_android_publish_guest_gc_register_roots(&guest_regs,
                                                                              sizeof(guest_regs));
@@ -930,6 +1009,10 @@ static bool DispatchGuestSignal(int native_signum, siginfo_t* inf, ucontext_t* r
                 ctx.uc_mcontext.mc_gs = static_cast<uint16_t>(guest_regs.gsbase & 0xffffu);
                 ctx.uc_mcontext.mc_fsbase = guest_regs.fsbase;
                 ctx.uc_mcontext.mc_gsbase = guest_regs.gsbase;
+                if (HasExtendedGuestContext(
+                        guest_context, LSX4_GUEST_CONTEXT_FLAGS_VALID)) {
+                    ctx.uc_mcontext.mc_rflags = guest_context.rflags;
+                }
                 TraceLiveSignal("handler_guest_ucontext", orbis_sig, native_signum, handler,
                                 nullptr, guest_regs_rc, 0, inf ? inf->si_addr : nullptr);
             } else {
@@ -973,7 +1056,7 @@ static bool DispatchGuestSignal(int native_signum, siginfo_t* inf, ucontext_t* r
         ctx.uc_mcontext.mc_addr = reinterpret_cast<uint64_t>(inf->si_addr);
 #endif
         NormalizeGuestUcontext(ctx, inf ? inf->si_addr : nullptr);
-#if defined(__ANDROID__) && defined(__aarch64__)
+#if (defined(__ANDROID__) && defined(__aarch64__)) || defined(LSX4_APPLE_RUNTIME)
         if (!RunGuestSignalHandlerThroughBox64(orbis_sig, native_signum, handler, &siginfo, &ctx)) {
             TraceLiveSignal("handler_box64_failed_no_direct_guest_call", orbis_sig, native_signum,
                             handler, nullptr, -1, HandlerFlags[orbis_sig],
@@ -1011,18 +1094,18 @@ static bool DispatchGuestSignal(int native_signum, siginfo_t* inf, ucontext_t* r
             handler(orbis_sig, &ctx);
         }
 #endif
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         TraceLiveSignal("handler_return", orbis_sig, native_signum, handler, nullptr, 0,
                         HandlerFlags[orbis_sig], inf ? inf->si_addr : nullptr);
 #endif
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         if (!jit_parity) {
 #endif
             std::fprintf(stderr,
                          "[EXECUTOR_SIGNAL_HANDLER_RETURNED] sig=%d native=%d handler=%p\n",
                          orbis_sig, native_signum, reinterpret_cast<void*>(handler));
             std::fflush(stderr);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         }
 #endif
         return true;
@@ -1031,6 +1114,19 @@ static bool DispatchGuestSignal(int native_signum, siginfo_t* inf, ucontext_t* r
     }
 }
 
+#if defined(LSX4_APPLE_RUNTIME)
+extern "C" int executor_lsx4_apple_dispatch_pending_kernel_sigusr1() {
+    if (!ExecutorJitSignalParityActive() || HandlerKinds[POSIX_SIGUSR1] != 3) return -1;
+    siginfo_t info{};
+    info.si_signo = SIGUSR1;
+    info.si_pid = getpid();
+    info.si_uid = getuid();
+    // Already at a published Current boundary, outside native signal context.
+    // Reuse the full ucontext bridge, including guest register modifications.
+    return DispatchGuestSignal(SIGUSR1, &info, nullptr) ? 0 : -1;
+}
+#endif
+
 void SigactionHandler(int native_signum, siginfo_t* inf, ucontext_t* raw_context) {
     const bool dispatched = DispatchGuestSignal(native_signum, inf, raw_context);
     if (!dispatched && !Handlers[NativeToOrbisSignal(native_signum)]) {
@@ -1038,7 +1134,7 @@ void SigactionHandler(int native_signum, siginfo_t* inf, ucontext_t* raw_context
     }
 }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 extern "C" __attribute__((visibility("default"), used)) int
 executor_lsx4_android_dispatch_deferred_guest_signal(
     const std::int32_t native_sig, const std::int32_t si_code,
@@ -1069,7 +1165,7 @@ executor_lsx4_android_dispatch_deferred_guest_signal(
     info.si_uid = source_uid;
     info.si_addr = reinterpret_cast<void*>(fault_addr);
     ucontext_t raw_context{};
-#if defined(__aarch64__)
+#if defined(__aarch64__) && !defined(__APPLE__)
     raw_context.uc_mcontext.pc = guest_rip;
 #endif
     const JitDeferredSignalMetadata deferred{guest_rip, is_write != 0};
@@ -1165,29 +1261,35 @@ s32 PS4_SYSV_ABI posix_sigaction(s32 sig, Sigaction* act, Sigaction* oact) {
         *__Error() = POSIX_EINVAL;
         return ORBIS_FAIL;
     }
-#ifdef __ANDROID__
-    const s32 native_sig = OrbisToNativeSignal(sig);
-    if (ExecutorJitSignalParityActive()) {
-        const auto previous_handler = Handlers[sig];
-        const std::uint8_t previous_kind = HandlerKinds[sig];
-        if (oact != nullptr) {
+    const auto previous_handler = Handlers[sig];
+    const int previous_flags = HandlerFlags[sig];
+    const std::uint8_t previous_kind = HandlerKinds[sig];
+    const Sigset previous_mask = HandlerMasks[sig];
+    if (oact != nullptr) {
+        *oact = {};
+        if (previous_kind == 2 || previous_kind == 3) {
             oact->__sigaction_handler.sigaction =
                 reinterpret_cast<decltype(oact->__sigaction_handler.sigaction)>(
                     previous_handler);
-            oact->sa_flags = previous_kind == 2 ? POSIX_SA_SIGINFO : 0;
-            std::memset(reinterpret_cast<std::uint8_t*>(oact) + 0x0c, 0, 0x10);
+        } else {
+            oact->__sigaction_handler.handler =
+                reinterpret_cast<decltype(oact->__sigaction_handler.handler)>(
+                    previous_handler);
         }
-
-        if (act != nullptr) {
-            const auto next_handler = reinterpret_cast<OrbisKernelExceptionHandler>(
-                act->__sigaction_handler.sigaction);
-            Handlers[sig] = next_handler;
-            HandlerKinds[sig] =
-                (act->sa_flags & POSIX_SA_SIGINFO) != 0 ? std::uint8_t{2} : std::uint8_t{1};
-            HandlerFlags[sig] = act->sa_flags;
-            TraceLiveSignal("jit_sigaction_register", sig, native_sig, next_handler,
-                            nullptr, 0, HandlerKinds[sig], static_cast<void*>(act));
-        }
+        oact->sa_flags = previous_flags;
+        oact->sa_mask = previous_mask;
+    }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    const s32 native_sig = OrbisToNativeSignal(sig);
+    if (act == nullptr) {
+        return ORBIS_OK;
+    }
+    if (ExecutorJitSignalParityActive()) {
+        const auto next_handler = reinterpret_cast<OrbisKernelExceptionHandler>(
+            act->__sigaction_handler.sigaction);
+        CommitGuestSignalAction(sig, *act);
+        TraceLiveSignal("jit_sigaction_register", sig, native_sig, next_handler,
+                        nullptr, 0, HandlerKinds[sig], static_cast<void*>(act));
 
         if (native_sig == SIGSEGV || native_sig == SIGBUS || native_sig == SIGILL) {
             return ORBIS_OK;
@@ -1199,30 +1301,27 @@ s32 PS4_SYSV_ABI posix_sigaction(s32 sig, Sigaction* act, Sigaction* oact) {
 
         struct sigaction native_act {};
         struct sigaction native_oact {};
-        struct sigaction* native_act_ptr = nullptr;
-        if (act != nullptr) {
-            native_act.sa_sigaction =
-                reinterpret_cast<decltype(native_act.sa_sigaction)>(SigactionHandler);
-            native_act.sa_flags = SA_SIGINFO | SA_ONSTACK;
+        struct sigaction* native_act_ptr = &native_act;
+        native_act.sa_sigaction =
+            reinterpret_cast<decltype(native_act.sa_sigaction)>(SigactionHandler);
+        native_act.sa_flags = SA_SIGINFO | SA_ONSTACK;
 #ifdef SA_RESTART
-            if ((act->sa_flags & POSIX_SA_RESTART) != 0) native_act.sa_flags |= SA_RESTART;
+        if ((act->sa_flags & POSIX_SA_RESTART) != 0) native_act.sa_flags |= SA_RESTART;
 #endif
 #ifdef SA_NODEFER
-            if ((act->sa_flags & POSIX_SA_NODEFER) != 0) native_act.sa_flags |= SA_NODEFER;
+        if ((act->sa_flags & POSIX_SA_NODEFER) != 0) native_act.sa_flags |= SA_NODEFER;
 #endif
 #ifdef SA_RESETHAND
-            if ((act->sa_flags & POSIX_SA_RESETHAND) != 0) native_act.sa_flags |= SA_RESETHAND;
+        if ((act->sa_flags & POSIX_SA_RESETHAND) != 0) native_act.sa_flags |= SA_RESETHAND;
 #endif
-            sigemptyset(&native_act.sa_mask);
-            for (s32 guest_mask_sig = 1; guest_mask_sig < 128; ++guest_mask_sig) {
-                if ((act->sa_mask.bits[guest_mask_sig >> 6] &
-                     (std::uint64_t{1} << (guest_mask_sig & 63))) == 0) {
-                    continue;
-                }
-                const s32 mapped = OrbisToNativeSignal(guest_mask_sig);
-                if (mapped > 0 && mapped < NSIG) sigaddset(&native_act.sa_mask, mapped);
+        sigemptyset(&native_act.sa_mask);
+        for (s32 guest_mask_sig = 1; guest_mask_sig < 128; ++guest_mask_sig) {
+            if ((act->sa_mask.bits[guest_mask_sig >> 6] &
+                 (std::uint64_t{1} << (guest_mask_sig & 63))) == 0) {
+                continue;
             }
-            native_act_ptr = &native_act;
+            const s32 mapped = OrbisToNativeSignal(guest_mask_sig);
+            if (mapped > 0 && mapped < NSIG) sigaddset(&native_act.sa_mask, mapped);
         }
 
         errno = 0;
@@ -1237,25 +1336,17 @@ s32 PS4_SYSV_ABI posix_sigaction(s32 sig, Sigaction* act, Sigaction* oact) {
         }
         return ORBIS_OK;
     }
-    const auto prev_handler = Handlers[sig];
-    if (oact) {
-        std::memset(oact, 0, sizeof(*oact));
-        oact->__sigaction_handler.sigaction =
-            reinterpret_cast<decltype(oact->__sigaction_handler.sigaction)>(prev_handler);
-    }
     const auto next_handler = reinterpret_cast<OrbisKernelExceptionHandler>(
-        act ? act->__sigaction_handler.sigaction : nullptr);
-    Handlers[sig] = next_handler;
-    HandlerFlags[sig] = act ? act->sa_flags : 0;
+        act->__sigaction_handler.sigaction);
+    const int next_flags = act->sa_flags;
     TraceLiveSignal("sigaction_register", sig, native_sig, next_handler, nullptr, 0,
-                    HandlerFlags[sig],
-                    static_cast<void*>(act));
+                    next_flags, static_cast<void*>(act));
     std::fprintf(stderr,
                  "[EXECUTOR_SIGNAL_REGISTRATION] sig=%d native=%d handler=%p old=%p act=%p "
                  "oact=%p flags=0x%x\n",
                  sig, native_sig, reinterpret_cast<void*>(next_handler),
-                 reinterpret_cast<void*>(prev_handler), static_cast<void*>(act),
-                 static_cast<void*>(oact), act ? act->sa_flags : 0);
+                 reinterpret_cast<void*>(previous_handler), static_cast<void*>(act),
+                 static_cast<void*>(oact), next_flags);
     std::fflush(stderr);
 
     struct sigaction native_act {};
@@ -1265,33 +1356,84 @@ s32 PS4_SYSV_ABI posix_sigaction(s32 sig, Sigaction* act, Sigaction* oact) {
         sig == POSIX_SIGUSR1 && std::getenv("EXECUTOR_LIVE_MONO_SIGNAL_DELIVER") != nullptr;
     const bool backend_owns_host_fault_signal =
         native_sig == SIGSEGV || native_sig == SIGBUS || native_sig == SIGILL;
+    const bool fault_owner_api_available =
+        executor_lsx4_android_fault_signal_owner != nullptr;
+    const int fault_signal_owner = fault_owner_api_available
+                                       ? executor_lsx4_android_fault_signal_owner()
+                                       : 0;
+    const bool fex_owns_fault_signals = fault_owner_api_available
+                                            ? fault_signal_owner == 2
+                                            : std::getenv(
+                                                  "EXECUTOR_FEX_OWNS_FAULT_SIGNALS") !=
+                                                  nullptr;
+    const bool current_owns_fault_signals = fault_owner_api_available
+                                                ? fault_signal_owner == 1
+                                                : !fex_owns_fault_signals;
     const bool route_faults_via_shadps4 =
-        backend_owns_host_fault_signal &&
-        std::getenv("EXECUTOR_FEX_OWNS_FAULT_SIGNALS") == nullptr;
+        backend_owns_host_fault_signal && current_owns_fault_signals;
+    const bool fex_signal_owner_active =
+        fault_owner_api_available && fault_signal_owner == 2;
+    const bool fex_signal_api_active = ExecutorFexSignalApiActive();
+    const bool legacy_signal_registration_available =
+        executor_lsx4_android_register_guest_signal_handler != nullptr;
+    const bool backend_signal_registration_available =
+        fex_signal_owner_active || legacy_signal_registration_available;
     const bool backend_owns_live_mono_signal =
-        sig == POSIX_SIGUSR1 && executor_lsx4_android_register_guest_signal_handler &&
+        sig == POSIX_SIGUSR1 && backend_signal_registration_available &&
         !route_live_mono_sigusr1_via_shadps4;
-    const int backend_signal = backend_owns_live_mono_signal ? sig : native_sig;
-    if (can_install && executor_lsx4_android_register_guest_signal_handler &&
-        !route_live_mono_sigusr1_via_shadps4 && !route_faults_via_shadps4) {
-        const int box64_rc = executor_lsx4_android_register_guest_signal_handler(
-            backend_signal, reinterpret_cast<std::uint64_t>(next_handler), HandlerFlags[sig]);
-        TraceLiveSignal(box64_rc == 0 ? "box64_signal_register_ok"
-                                      : "box64_signal_register_failed",
-                        sig, native_sig, next_handler, nullptr, box64_rc, HandlerFlags[sig],
-                        static_cast<void*>(act));
-        if (box64_rc == 0 && backend_owns_host_fault_signal) {
+    const int legacy_backend_signal = backend_owns_live_mono_signal ? sig : native_sig;
+    bool backend_registered = false;
+    int backend_rc = 0;
+    if (!route_live_mono_sigusr1_via_shadps4 && !route_faults_via_shadps4) {
+        if (fex_signal_owner_active) {
+            if (!fex_signal_api_active ||
+                executor_lsx4_android_register_guest_signal_action_v3 == nullptr) {
+                TraceLiveSignal("fex_signal_register_unavailable", sig, native_sig,
+                                next_handler, nullptr, -1, next_flags,
+                                static_cast<void*>(act));
+                *__Error() = POSIX_EIO;
+                return ORBIS_FAIL;
+            }
+            backend_rc = executor_lsx4_android_register_guest_signal_action_v3(
+                sig, reinterpret_cast<std::uint64_t>(next_handler), next_flags, 0,
+                act->sa_mask.bits[0], act->sa_mask.bits[1]);
+            TraceLiveSignal(backend_rc == 0 ? "fex_signal_register_ok"
+                                            : "fex_signal_register_failed",
+                            sig, native_sig, next_handler, nullptr, backend_rc, next_flags,
+                            static_cast<void*>(act));
+            if (backend_rc != 0) {
+                *__Error() = POSIX_EIO;
+                return ORBIS_FAIL;
+            }
+            backend_registered = true;
+        } else if (can_install && legacy_signal_registration_available) {
+            backend_rc = executor_lsx4_android_register_guest_signal_handler(
+                legacy_backend_signal, reinterpret_cast<std::uint64_t>(next_handler),
+                next_flags);
+            TraceLiveSignal(backend_rc == 0 ? "legacy_signal_register_ok"
+                                            : "legacy_signal_register_failed",
+                            sig, native_sig, next_handler, nullptr, backend_rc, next_flags,
+                            static_cast<void*>(act));
+            backend_registered = backend_rc == 0;
+        }
+    }
+
+    // The FEX action table and the Funnel mirrors form one logical update.  In
+    // particular, never expose the new local action after a failed V3 call.
+    CommitGuestSignalAction(sig, *act);
+    if (backend_registered) {
+        if (backend_owns_host_fault_signal) {
             return ORBIS_OK;
         }
-        if (box64_rc == 0 && backend_owns_live_mono_signal) {
+        if (backend_owns_live_mono_signal) {
             TraceLiveSignal("backend_owns_live_mono_signal", sig, native_sig, next_handler,
-                            nullptr, box64_rc, HandlerFlags[sig], static_cast<void*>(act));
+                            nullptr, backend_rc, next_flags, static_cast<void*>(act));
             return ORBIS_OK;
         }
     }
     if (can_install && route_faults_via_shadps4) {
         TraceLiveSignal("core_owns_fault_signal", sig, native_sig, next_handler, nullptr, 0,
-                        HandlerFlags[sig], static_cast<void*>(act));
+                        next_flags, static_cast<void*>(act));
         std::fprintf(stderr,
                      "[EXECUTOR_SIGNAL_CORE_FAULT_OWNER] sig=%d native=%d handler=%p "
                      "reason=pc_oracle_shadps4_signal_dispatch\n",
@@ -1343,10 +1485,11 @@ s32 PS4_SYSV_ABI posix_sigaction(s32 sig, Sigaction* act, Sigaction* oact) {
     }
     return ORBIS_OK;
 #elif defined(_WIN32)
+    if (act == nullptr) {
+        return ORBIS_OK;
+    }
     LOG_ERROR(Lib_Kernel, "(STUBBED) called, sig: {}", sig);
-    Handlers[sig] = reinterpret_cast<OrbisKernelExceptionHandler>(
-        act ? act->__sigaction_handler.sigaction : nullptr);
-    HandlerFlags[sig] = act ? act->sa_flags : 0;
+    CommitGuestSignalAction(sig, *act);
 #else
     s32 native_sig = OrbisToNativeSignal(sig);
     if (native_sig == SIGVTALRM) {
@@ -1368,20 +1511,18 @@ s32 PS4_SYSV_ABI posix_sigaction(s32 sig, Sigaction* act, Sigaction* oact) {
                   sig);
     }
 #endif
+    if (act == nullptr) {
+        return ORBIS_OK;
+    }
     LOG_INFO(Lib_Kernel, "called, sig: {}, native sig: {}", sig, native_sig);
     struct sigaction native_act{};
-    if (act) {
-        native_act.sa_flags = act->sa_flags;
-        native_act.sa_sigaction =
-            reinterpret_cast<decltype(native_act.sa_sigaction)>(SigactionHandler);
-        if (!posix_sigisemptyset(&act->sa_mask)) {
-            LOG_ERROR(Lib_Kernel, "Unhandled sa_mask: {:x}", act->sa_mask.bits[0]);
-        }
+    native_act.sa_flags = act->sa_flags;
+    native_act.sa_sigaction =
+        reinterpret_cast<decltype(native_act.sa_sigaction)>(SigactionHandler);
+    if (!posix_sigisemptyset(&act->sa_mask)) {
+        LOG_ERROR(Lib_Kernel, "Unhandled sa_mask: {:x}", act->sa_mask.bits[0]);
     }
-    auto const prev_handler = Handlers[sig];
-    Handlers[sig] = reinterpret_cast<OrbisKernelExceptionHandler>(
-        act ? act->__sigaction_handler.sigaction : nullptr);
-    HandlerFlags[sig] = act ? act->sa_flags : 0;
+    CommitGuestSignalAction(sig, *act);
 
     if (native_sig == SIGSEGV || native_sig == SIGBUS || native_sig == SIGILL) {
         return ORBIS_OK;
@@ -1390,16 +1531,7 @@ s32 PS4_SYSV_ABI posix_sigaction(s32 sig, Sigaction* act, Sigaction* oact) {
         LOG_WARNING(Lib_Kernel, "We can't install a handler for native signal {}!", native_sig);
         return ORBIS_OK;
     }
-    struct sigaction native_oact{};
-    s32 ret = sigaction(native_sig, act ? &native_act : nullptr, oact ? &native_oact : nullptr);
-    if (oact) {
-        oact->sa_flags = native_oact.sa_flags;
-        oact->__sigaction_handler.sigaction =
-            reinterpret_cast<decltype(oact->__sigaction_handler.sigaction)>(prev_handler);
-        if (!sigisemptyset(&native_oact.sa_mask)) {
-            LOG_ERROR(Lib_Kernel, "Unhandled sa_mask");
-        }
-    }
+    s32 ret = sigaction(native_sig, &native_act, nullptr);
     if (ret < 0) {
         LOG_ERROR(Lib_Kernel, "sigaction failed: {}", strerror(errno));
         *__Error() = ErrnoToSceKernelError(errno);
@@ -1431,12 +1563,22 @@ s32 PS4_SYSV_ABI posix_pthread_kill(PthreadT thread, s32 sig) {
         return POSIX_EINVAL;
     }
     int const native_signum = OrbisToNativeSignal(sig);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (ExecutorJitSignalParityActive()) {
         if (thread == nullptr) {
             return POSIX_EINVAL;
         }
-        const auto pthr = static_cast<pthread_t>(thread->native_thr.GetHandle());
+#if defined(LSX4_APPLE_RUNTIME)
+        if (sig == POSIX_SIGUSR1 && HandlerKinds[sig] == 3 &&
+            executor_live_mono_try_mark_pending_sigusr1_for_fex_hle_thread != nullptr) {
+            // Current must not run guest Mono code from a native signal frame:
+            // the interrupted thread may own compiler/HLE locks or resident GPRs.
+            // Use the same coalesced, target-owned pending signal as Android/FEX.
+            return executor_live_mono_try_mark_pending_sigusr1_for_fex_hle_thread(thread) == 1
+                       ? ORBIS_OK : POSIX_EINVAL;
+        }
+#endif
+        const auto pthr = (pthread_t)(thread->native_thr.GetHandle());
         TraceLiveSignal("jit_pthread_kill_enter", sig, native_signum, Handlers[sig],
                         thread, 0, HandlerKinds[sig], nullptr);
         const int ret = pthread_kill(pthr, native_signum);
@@ -1471,6 +1613,26 @@ s32 PS4_SYSV_ABI posix_pthread_kill(PthreadT thread, s32 sig) {
                                 thread->name.c_str());
             return ORBIS_OK;
         }
+    }
+    const bool committed_fex_mono_kernel_pending =
+        live_mono_sigusr1 && HandlerKinds[sig] == 3 && ExecutorFexSignalApiActive() &&
+        executor_live_mono_try_mark_pending_sigusr1_for_fex_hle_thread != nullptr &&
+        executor_live_mono_try_mark_pending_sigusr1_for_fex_hle_thread(thread) == 1;
+    if (committed_fex_mono_kernel_pending) {
+        // Keep the PS4 Mono kernel SIGUSR1 locally owned across both guest and
+        // native HLE execution.  The target consumes it at its next first HLE
+        // entry, from an alertable HLE wait, or at final HLE leave.  This route
+        // deliberately precedes both synthetic ACK and backend enqueue paths,
+        // so this request cannot be delivered by two independent owners.
+        TraceLiveSignal("mark_pending_fex_mono_kernel_safe_point", sig, native_signum,
+                        Handlers[sig], thread, 0, HandlerFlags[sig], nullptr);
+        __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
+                            "[EXECUTOR_MONO_SIGNAL_DELIVER] thread=%s sig=%d "
+                            "reason=committed-fex-mono-kernel-pending-safe-point",
+                            thread->name.c_str(), sig);
+        TraceLightOraclePthreadKill("return_mark_pending_fex_mono_kernel", thread, sig,
+                                    native_signum, ORBIS_OK, 0);
+        return ORBIS_OK;
     }
     const bool allow_synthetic_mono_ack =
         std::getenv("EXECUTOR_LIVE_MONO_SYNTHETIC_ACK") != nullptr &&
@@ -1529,24 +1691,34 @@ s32 PS4_SYSV_ABI posix_pthread_kill(PthreadT thread, s32 sig) {
         return ORBIS_OK;
     }
     if (live_mono_sigusr1 && !deliver_mono_sigusr1 &&
-        (executor_lsx4_android_queue_guest_signal_for_thread ||
+        (executor_lsx4_android_queue_guest_signal_for_thread_flags ||
+         executor_lsx4_android_queue_guest_signal_for_thread ||
          executor_lsx4_android_queue_guest_signal_for_thread_context ||
          executor_lsx4_android_queue_guest_signal)) {
         __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
                             "[EXECUTOR_MONO_SIGNAL_DELIVER] thread=%s sig=%d "
                             "reason=target-thread-fex-bridge",
                             thread->name.c_str(), sig);
-        const auto pthr = static_cast<pthread_t>(thread->native_thr.GetHandle());
+        const auto pthr = (pthread_t)(thread->native_thr.GetHandle());
         TraceLiveSignal("queue_guest_signal_enter", sig, native_signum, Handlers[sig], thread, 0,
                         0, nullptr);
         const int backend_signal = sig == POSIX_SIGUSR1 ? sig : native_signum;
         int queue_rc = -1;
-        if (executor_lsx4_android_queue_guest_signal_for_thread) {
+        const bool kernel_exception_context_arg1 =
+            ExecutorFexSignalApiActive() && HandlerKinds[sig] == 3;
+        if (kernel_exception_context_arg1 &&
+            executor_lsx4_android_queue_guest_signal_for_thread_flags) {
+            queue_rc = executor_lsx4_android_queue_guest_signal_for_thread_flags(
+                thread, (std::uintptr_t)(pthr), backend_signal,
+                LSX4_FEX_SIGNAL_CONTEXT_ARG1);
+        } else if (!kernel_exception_context_arg1 &&
+                   executor_lsx4_android_queue_guest_signal_for_thread) {
             queue_rc = executor_lsx4_android_queue_guest_signal_for_thread(
-                thread, static_cast<std::uintptr_t>(pthr), backend_signal);
-        } else {
+                thread, (std::uintptr_t)(pthr), backend_signal);
+        } else if (!kernel_exception_context_arg1 &&
+                   executor_lsx4_android_queue_guest_signal) {
             queue_rc = executor_lsx4_android_queue_guest_signal(
-                static_cast<std::uintptr_t>(pthr), backend_signal);
+                (std::uintptr_t)(pthr), backend_signal);
         }
         TraceLiveSignal("queue_guest_signal_return", sig, native_signum, Handlers[sig], thread,
                         queue_rc, errno, nullptr);
@@ -1601,8 +1773,8 @@ s32 PS4_SYSV_ABI posix_pthread_kill(PthreadT thread, s32 sig) {
 #endif
     LOG_WARNING(Lib_Kernel, "Raising signal {} on thread '{}'", sig, thread->name);
 #ifndef _WIN64
-#ifdef __ANDROID__
-    const auto pthr = static_cast<pthread_t>(thread->native_thr.GetHandle());
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    const auto pthr = (pthread_t)(thread->native_thr.GetHandle());
     TraceLiveSignal("pthread_kill_enter", sig, native_signum, Handlers[sig], thread, 0, 0,
                     nullptr);
 #else
@@ -1610,7 +1782,7 @@ s32 PS4_SYSV_ABI posix_pthread_kill(PthreadT thread, s32 sig) {
     PcOracleSignalLog("pthread_kill_enter", thread, sig, native_signum, Handlers[sig], 0, 0);
 #endif
     const auto ret = pthread_kill(pthr, native_signum);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     TraceLiveSignal("pthread_kill_return", sig, native_signum, Handlers[sig], thread, ret, errno,
                     nullptr);
     TraceLightOraclePthreadKill("return_host_pthread_kill", thread, sig, native_signum, ret,
@@ -1660,10 +1832,19 @@ int PS4_SYSV_ABI sceKernelInstallExceptionHandler(s32 signum, OrbisKernelExcepti
                   strerror(*__Error()));
         return ErrnoToSceKernelError(*__Error());
     }
-#ifdef __ANDROID__
-    if (ExecutorJitSignalParityActive()) {
-        HandlerKinds[signum] = 3;
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    // sceKernelInstallExceptionHandler uses the PS4 kernel-exception calling
+    // convention.  Keep that semantic in the local action mirror for both JIT
+    // and FEX; the FEX queue route consumes it only for the proven Mono
+    // SIGUSR1 path and carries the distinction as an explicit delivery flag.
+    HandlerKinds[signum] = 3;
+#if defined(LSX4_APPLE_RUNTIME)
+    if (signum == POSIX_SIGUSR1 && ExecutorJitSignalParityActive() &&
+        executor_lsx4_android_register_guest_signal_handler != nullptr) {
+        executor_lsx4_android_register_guest_signal_handler(
+            signum, reinterpret_cast<u64>(handler), act.sa_flags);
     }
+#endif
 #endif
     return ORBIS_OK;
 }
@@ -1672,10 +1853,6 @@ int PS4_SYSV_ABI sceKernelRemoveExceptionHandler(s32 signum) {
     if (!orbis_allowed_signals.contains(signum)) {
         return ORBIS_KERNEL_ERROR_EINVAL;
     }
-    int const native_signum = OrbisToNativeSignal(signum);
-    Handlers[signum] = nullptr;
-    HandlerFlags[signum] = 0;
-    HandlerKinds[signum] = 0;
     Sigaction act = {};
     act.sa_flags = POSIX_SA_SIGINFO;
     act.__sigaction_handler.sigaction = nullptr;
@@ -1690,26 +1867,28 @@ int PS4_SYSV_ABI sceKernelRemoveExceptionHandler(s32 signum) {
 }
 
 int PS4_SYSV_ABI sceKernelRaiseException(PthreadT thread, int signum) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     static std::atomic_int trace_budget{8};
     const bool trace_call = trace_budget.fetch_sub(1, std::memory_order_relaxed) > 0;
-    ExecutorBox64GuestRegs raise_regs{};
+    ExecutorGuestContextSnapshot raise_regs{};
     const bool have_raise_regs =
         executor_lsx4_android_get_current_guest_regs != nullptr &&
-        executor_lsx4_android_get_current_guest_regs(&raise_regs, sizeof(raise_regs)) == 0;
+        executor_lsx4_android_get_current_guest_regs(
+            &raise_regs, sizeof(raise_regs)) == 0;
+    const auto& raise_legacy = raise_regs.legacy;
     if (trace_call) {
         __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
                             "[EXECUTOR_LIVE_RAISE_EXCEPTION_CALL] thread=%p targetName=%s signum=%d "
                             "guestRip=0x%llx guestRsp=0x%llx fs=0x%llx regs=%u",
                             thread, thread ? thread->name.c_str() : "<null>", signum,
-                            static_cast<unsigned long long>(have_raise_regs ? raise_regs.rip : 0),
-                            static_cast<unsigned long long>(have_raise_regs ? raise_regs.regs[4] : 0),
-                            static_cast<unsigned long long>(have_raise_regs ? raise_regs.fsbase : 0),
+                            static_cast<unsigned long long>(have_raise_regs ? raise_legacy.rip : 0),
+                            static_cast<unsigned long long>(have_raise_regs ? raise_legacy.regs[4] : 0),
+                            static_cast<unsigned long long>(have_raise_regs ? raise_legacy.fsbase : 0),
                             static_cast<unsigned>(have_raise_regs));
     }
 #endif
     if (signum != POSIX_SIGUSR1) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
                             "[EXECUTOR_LIVE_RAISE_EXCEPTION] thread=%p signum=%d ret=0x%x "
                             "reason=invalid_signal",
@@ -1717,21 +1896,21 @@ int PS4_SYSV_ABI sceKernelRaiseException(PthreadT thread, int signum) {
 #endif
         return ORBIS_KERNEL_ERROR_EINVAL;
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (have_raise_regs && executor_lsx4_android_publish_guest_gc_register_roots) {
-        executor_lsx4_android_publish_guest_gc_register_roots(&raise_regs,
-                                                                 sizeof(raise_regs));
+        executor_lsx4_android_publish_guest_gc_register_roots(
+            &raise_regs.legacy, sizeof(raise_regs.legacy));
     }
     g_executor_raise_regs = raise_regs;
     g_executor_have_raise_regs = have_raise_regs;
 #endif
     s32 ret = posix_pthread_kill(thread, signum);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     g_executor_have_raise_regs = false;
     g_executor_raise_regs = {};
 #endif
     if (ret != 0) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
                             "[EXECUTOR_LIVE_RAISE_EXCEPTION] thread=%p signum=%d nativeRet=%d "
                             "ret=0x%x reason=kill_error",
@@ -1739,7 +1918,7 @@ int PS4_SYSV_ABI sceKernelRaiseException(PthreadT thread, int signum) {
 #endif
         return ErrnoToSceKernelError(ret);
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (trace_call) {
         __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
                             "[EXECUTOR_LIVE_RAISE_EXCEPTION] thread=%p targetName=%s native=0x%zx "
@@ -1757,7 +1936,7 @@ s32 PS4_SYSV_ABI sceKernelDebugRaiseException(s32 error, s64 unk) {
     if (unk != 0) {
         return ORBIS_KERNEL_ERROR_EINVAL;
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     std::fprintf(stderr,
                  "[EXECUTOR_ANDROID_SIGNAL] sceKernelDebugRaiseException error=0x%x "
                  "suppressed return=0\n",
@@ -1773,7 +1952,7 @@ s32 PS4_SYSV_ABI sceKernelDebugRaiseExceptionOnReleaseMode(s32 error, s64 unk) {
     if (unk != 0) {
         return ORBIS_KERNEL_ERROR_EINVAL;
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     std::fprintf(stderr,
                  "[EXECUTOR_ANDROID_SIGNAL] sceKernelDebugRaiseExceptionOnReleaseMode error=0x%x "
                  "suppressed return=0\n",

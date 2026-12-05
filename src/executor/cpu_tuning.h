@@ -21,8 +21,8 @@
 
 namespace Executor::CpuTuning {
 
-
-
+// Values are deliberately fixed-width: this profile is copied into the FEX
+// adapter ABI before the process-global translator is activated.
 enum class Preset : std::uint32_t { Compatibility, Balanced, Performance, Extreme, Custom };
 enum class ExecutionMode : std::uint32_t { Jit, IrJit, CachedInterpreter, Interpreter };
 enum class FastMemoryMode : std::uint32_t { Safe, Fast, Unsafe };
@@ -58,8 +58,8 @@ struct ProfileV1 {
     Aggressiveness idle_loop_skip{Aggressiveness::Safe};
     Aggressiveness wait_loop_detection{Aggressiveness::Safe};
     Aggressiveness spin_loop_detection{Aggressiveness::Safe};
-
-
+    // Zero is Auto in the persisted/UI profile. It is resolved once, before
+    // guest threads are created, and never changes while a game is running.
     std::uint32_t max_guest_workers{0};
     std::uint32_t fast_event_timing{1};
     BlockSizeMode jit_block_size{BlockSizeMode::Mega};
@@ -87,8 +87,8 @@ struct ProfileV1 {
     std::uint32_t hle_fast_timers{1};
     std::uint32_t per_game_profile{2};
     std::uint32_t auto_game_db{1};
-
-
+    // Occupies the natural alignment slot before identity. Keeping it explicit
+    // prevents profile hashes from ever depending on indeterminate padding.
     std::uint32_t reserved0{};
     std::uint64_t identity{};
 };
@@ -273,21 +273,21 @@ inline void Normalize(ProfileV1& profile) {
     tri(profile.hle_fast_timers);
     tri(profile.per_game_profile);
     bit(profile.auto_game_db);
-
-
+    // Unsafe memory is the only mode allowed to suppress a fault. Keeping the
+    // two switches coupled prevents a stale preference from weakening Safe.
     if (profile.fast_memory != FastMemoryMode::Unsafe ||
         profile.memory_manager != MemoryManagerMode::HostMappedUnsafe) {
         profile.ignore_bad_accesses = 0;
     }
-
-
-
+    // Exact fault replay is implemented by the LSX4 IR decoder/interpreter.
+    // FEX cannot safely skip an arbitrary AArch64 fault without reconstructing
+    // all guest-visible effects of the x86 instruction.
     if (profile.ignore_bad_accesses != 0) {
         profile.execution_mode = ExecutionMode::IrJit;
     }
-
-
-
+    // The embedded FEX backend is a host-mapped translator. Checked/software
+    // address translation is implemented by the LSX4 IR core, so requesting
+    // either safe memory contract must select the engine that can enforce it.
     if (profile.execution_mode == ExecutionMode::Jit &&
         (profile.fast_memory == FastMemoryMode::Safe ||
          profile.memory_manager == MemoryManagerMode::Software ||
@@ -325,11 +325,22 @@ inline std::uint32_t EffectiveJitDisableMask(const ProfileV1& profile) noexcept 
     return 0;
 }
 
-inline void ResolveAutomaticRuntimePolicy(ProfileV1& profile) {
-    const std::uint32_t logical = std::max(1U, std::thread::hardware_concurrency());
+inline void ResolveAutomaticRuntimePolicy(
+    ProfileV1& profile,
+    const std::uint32_t logical_processors = std::thread::hardware_concurrency()) {
+    const std::uint32_t logical = std::max(1U, logical_processors);
     if (profile.max_guest_workers == 0) {
+#if defined(LSX4_APPLE_RUNTIME)
+        // Admission is a lifetime progress budget, not a CPU affinity count.
+        // Four persistent Unity workers can all sleep while the loader workers
+        // wait outside this gate. Preserve the six-slot Android auto budget on
+        // six-core iPhones; placement below still uses the actual host cores.
+        // Explicit GameDB and Custom limits bypass this automatic branch.
+        profile.max_guest_workers = 6;
+#else
         profile.max_guest_workers = std::clamp(logical > 4 ? logical - 2 : logical,
                                                2U, 6U);
+#endif
     }
     if (profile.preferred_heavy_threads == 0) {
         profile.preferred_heavy_threads = std::clamp((logical + 1) / 2, 1U, 4U);
@@ -356,7 +367,7 @@ inline std::uint64_t TranslationCacheIdentity(ProfileV1 profile) noexcept {
     if (profile.persistent_cache == PersistentCacheMode::Rebuild) {
         profile.persistent_cache = PersistentCacheMode::On;
     }
-
+    // These fields choose where values come from, not generated code.
     profile.preset = Preset::Custom;
     profile.per_game_profile = 0;
     profile.auto_game_db = 0;
@@ -372,12 +383,6 @@ inline bool ParseUnsigned(const std::string_view text, std::uint32_t& value) {
     }
     value = parsed;
     return true;
-}
-
-template <auto Member>
-inline void AssignProfileEnum(ProfileV1& profile, const std::uint32_t value) noexcept {
-    using Value = std::remove_reference_t<decltype(profile.*Member)>;
-    profile.*Member = static_cast<Value>(value);
 }
 
 inline bool LoadFromFile(const std::filesystem::path& path, ProfileV1& output,
@@ -411,41 +416,32 @@ inline bool LoadFromFile(const std::filesystem::path& path, ProfileV1& output,
         {"per_game_profile", &output.per_game_profile},
         {"auto_game_db", &output.auto_game_db},
     };
-    struct EnumField {
-        std::string_view name;
-        void (*assign)(ProfileV1&, std::uint32_t) noexcept;
-    };
-    static constexpr std::array enum_fields{
-        EnumField{"preset", AssignProfileEnum<&ProfileV1::preset>},
-        EnumField{"execution_mode", AssignProfileEnum<&ProfileV1::execution_mode>},
-        EnumField{"fast_memory", AssignProfileEnum<&ProfileV1::fast_memory>},
-        EnumField{"memory_manager", AssignProfileEnum<&ProfileV1::memory_manager>},
-        EnumField{"persistent_cache", AssignProfileEnum<&ProfileV1::persistent_cache>},
-        EnumField{"function_replacements", AssignProfileEnum<&ProfileV1::function_replacements>},
-        EnumField{"cycle_skip", AssignProfileEnum<&ProfileV1::cycle_skip>},
-        EnumField{"idle_loop_skip", AssignProfileEnum<&ProfileV1::idle_loop_skip>},
-        EnumField{"wait_loop_detection", AssignProfileEnum<&ProfileV1::wait_loop_detection>},
-        EnumField{"spin_loop_detection", AssignProfileEnum<&ProfileV1::spin_loop_detection>},
-        EnumField{"jit_block_size", AssignProfileEnum<&ProfileV1::jit_block_size>},
-        EnumField{"fp_accuracy", AssignProfileEnum<&ProfileV1::fp_accuracy>},
-        EnumField{"atomics", AssignProfileEnum<&ProfileV1::atomics>},
-        EnumField{"jit_feature_mask", AssignProfileEnum<&ProfileV1::jit_feature_mask>},
-        EnumField{"scheduler", AssignProfileEnum<&ProfileV1::scheduler>},
-        EnumField{"cpu_gpu_sync", AssignProfileEnum<&ProfileV1::cpu_gpu_sync>},
-        EnumField{"hle_mode", AssignProfileEnum<&ProfileV1::hle_mode>},
-    };
-    auto assign_enum = [&](const std::string_view key, const std::uint32_t value) {
-        const auto field = std::find_if(enum_fields.begin(), enum_fields.end(),
-            [&](const EnumField& candidate) { return candidate.name == key; });
-        if (field == enum_fields.end()) return false;
-        field->assign(output, value);
+    auto assign_enum = [&](const std::string& key, const std::uint32_t value) {
+        if (key == "preset") output.preset = static_cast<Preset>(value);
+        else if (key == "execution_mode") output.execution_mode = static_cast<ExecutionMode>(value);
+        else if (key == "fast_memory") output.fast_memory = static_cast<FastMemoryMode>(value);
+        else if (key == "memory_manager") output.memory_manager = static_cast<MemoryManagerMode>(value);
+        else if (key == "persistent_cache") output.persistent_cache = static_cast<PersistentCacheMode>(value);
+        else if (key == "function_replacements") output.function_replacements = static_cast<Aggressiveness>(value);
+        else if (key == "cycle_skip") output.cycle_skip = static_cast<CycleSkipMode>(value);
+        else if (key == "idle_loop_skip") output.idle_loop_skip = static_cast<Aggressiveness>(value);
+        else if (key == "wait_loop_detection") output.wait_loop_detection = static_cast<Aggressiveness>(value);
+        else if (key == "spin_loop_detection") output.spin_loop_detection = static_cast<Aggressiveness>(value);
+        else if (key == "jit_block_size") output.jit_block_size = static_cast<BlockSizeMode>(value);
+        else if (key == "fp_accuracy") output.fp_accuracy = static_cast<FpAccuracyMode>(value);
+        else if (key == "atomics") output.atomics = static_cast<AtomicMode>(value);
+        else if (key == "jit_feature_mask") output.jit_feature_mask = static_cast<FeatureMaskMode>(value);
+        else if (key == "scheduler") output.scheduler = static_cast<SchedulerMode>(value);
+        else if (key == "cpu_gpu_sync") output.cpu_gpu_sync = static_cast<CpuGpuSyncMode>(value);
+        else if (key == "hle_mode") output.hle_mode = static_cast<HleMode>(value);
+        else return false;
         return true;
     };
     std::string line;
     std::uint32_t line_number{};
     while (std::getline(input, line)) {
         ++line_number;
-        if (line.empty() || std::string_view{"#;["}.find(line.front()) != std::string_view::npos) continue;
+        if (line.empty() || line[0] == '#' || line[0] == ';' || line[0] == '[') continue;
         const auto separator = line.find('=');
         if (separator == std::string::npos) continue;
         const std::string key = line.substr(0, separator);
@@ -484,9 +480,9 @@ inline ProfileV1 Get() noexcept {
     return MutableProfile();
 }
 
-
-
-
+// The Android launcher publishes the process profile before any guest thread or
+// translator worker is started. Hot instruction helpers may use this immutable
+// view; configuration and SetForTesting must never race guest execution.
 inline const ProfileV1& Frozen() noexcept {
     return MutableProfile();
 }
@@ -507,4 +503,4 @@ inline std::uint32_t CycleSkipDivisor(const ProfileV1& profile) noexcept {
     return 0;
 }
 
-}
+} // namespace Executor::CpuTuning

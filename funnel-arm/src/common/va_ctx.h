@@ -2,6 +2,10 @@
 //  SPDX-License-Identifier: GPL-2.0-or-later
 #pragma once
 
+#include <cstddef>
+#include <cstring>
+#include <limits>
+
 #include "common/arch.h"
 #include "common/types.h"
 
@@ -48,43 +52,73 @@ using VaFpReg = u128;
 
 namespace Common {
 
+using VaOverflowReader = bool (*)(u64 address, void* destination, std::size_t size);
 
 struct VaList {
     u32 gp_offset;
     u32 fp_offset;
     void* overflow_arg_area;
     void* reg_save_area;
+    VaOverflowReader overflow_reader{};
+    bool overflow_read_failed{};
 };
 
-struct VaRegSave {
+struct alignas(16) VaRegSave {
     u64 gp[6];
     VaFpReg fp[8];
 };
 
-struct VaCtx {
+struct alignas(16) VaCtx {
     VaRegSave reg_save_area;
     VaList va_list;
 };
 
 template <class T, uint32_t Size>
 T vaArgRegSaveAreaGp(VaList* l) {
-    auto* addr = reinterpret_cast<T*>(static_cast<u8*>(l->reg_save_area) + l->gp_offset);
+    static_assert(sizeof(T) <= Size);
+    T value{};
+    std::memcpy(&value, static_cast<u8*>(l->reg_save_area) + l->gp_offset, sizeof(value));
     l->gp_offset += Size;
-    return *addr;
+    return value;
 }
 template <class T, u64 Align, u64 Size>
 T vaArgOverflowArgArea(VaList* l) {
-    auto ptr = ((reinterpret_cast<u64>(l->overflow_arg_area) + (Align - 1)) & ~(Align - 1));
-    auto* addr = reinterpret_cast<T*>(ptr);
+    static_assert(Align != 0 && (Align & (Align - 1)) == 0);
+    static_assert(Size >= sizeof(T));
+    if (l->overflow_read_failed) {
+        return {};
+    }
+    const u64 unaligned = reinterpret_cast<u64>(l->overflow_arg_area);
+    if (unaligned > std::numeric_limits<u64>::max() - (Align - 1)) {
+        l->overflow_read_failed = true;
+        return {};
+    }
+    const u64 ptr = (unaligned + (Align - 1)) & ~(Align - 1);
+    if (ptr > std::numeric_limits<u64>::max() - Size) {
+        l->overflow_read_failed = true;
+        return {};
+    }
     l->overflow_arg_area = reinterpret_cast<void*>(ptr + Size);
-    return *addr;
+    if (l->overflow_reader != nullptr) {
+        T value{};
+        if (!l->overflow_reader(ptr, &value, sizeof(value))) {
+            l->overflow_read_failed = true;
+            return {};
+        }
+        return value;
+    }
+    T value{};
+    std::memcpy(&value, reinterpret_cast<const void*>(ptr), sizeof(value));
+    return value;
 }
 
 template <class T, uint32_t Size>
 T vaArgRegSaveAreaFp(VaList* l) {
-    auto* addr = reinterpret_cast<T*>(static_cast<u8*>(l->reg_save_area) + l->fp_offset);
+    static_assert(sizeof(T) <= Size);
+    T value{};
+    std::memcpy(&value, static_cast<u8*>(l->reg_save_area) + l->fp_offset, sizeof(value));
     l->fp_offset += Size;
-    return *addr;
+    return value;
 }
 
 inline int vaArgInteger(VaList* l) {
@@ -100,11 +134,19 @@ inline long long vaArgLongLong(VaList* l) {
     }
     return vaArgOverflowArgArea<long long, 1, 8>(l);
 }
-inline long vaArgLong(VaList* l) {
+// The guest follows AMD64 SysV LP64 even when the host is Windows LLP64.
+inline s64 vaArgLong(VaList* l) {
     if (l->gp_offset <= 40) {
-        return vaArgRegSaveAreaGp<long, 8>(l);
+        return vaArgRegSaveAreaGp<s64, 8>(l);
     }
-    return vaArgOverflowArgArea<long, 1, 8>(l);
+    return vaArgOverflowArgArea<s64, 1, 8>(l);
+}
+
+inline u64 vaArgULong(VaList* l) {
+    if (l->gp_offset <= 40) {
+        return vaArgRegSaveAreaGp<u64, 8>(l);
+    }
+    return vaArgOverflowArgArea<u64, 1, 8>(l);
 }
 
 inline double vaArgDouble(VaList* l) {

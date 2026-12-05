@@ -1,10 +1,11 @@
+#if defined(LSX4_APPLE_RUNTIME)
+#include "core/libraries/videodec/videodec.h"
+#endif
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "common/config.h"
-#ifndef EXECUTOR_ANDROID_NATIVE_CORE_PROBE_NO_DESKTOP_MEDIA_USB
 #include "core/libraries/ajm/ajm.h"
-#endif
 #include "core/libraries/app_content/app_content.h"
 #include "core/libraries/audio/audioin.h"
 #include "core/libraries/audio/audioout.h"
@@ -72,8 +73,8 @@
 #include "core/libraries/system/userservice.h"
 #include "core/libraries/system_gesture/system_gesture.h"
 #include "core/libraries/ulobjmgr/ulobjmgr.h"
-#ifndef EXECUTOR_ANDROID_NATIVE_CORE_PROBE_NO_DESKTOP_MEDIA_USB
 #include "core/libraries/usbd/usbd.h"
+#ifndef EXECUTOR_ANDROID_NATIVE_CORE_PROBE_NO_DESKTOP_MEDIA_USB
 #include "core/libraries/videodec/videodec.h"
 #include "core/libraries/videodec/videodec2.h"
 #endif
@@ -128,20 +129,19 @@ void InitHLELibs(Core::Loader::SymbolsResolver* sym) {
     Libraries::PlayGo::RegisterLib(sym);
     Libraries::PlayGo::Dialog::RegisterLib(sym);
     Libraries::Random::RegisterLib(sym);
-    #ifndef EXECUTOR_ANDROID_NATIVE_CORE_PROBE_NO_DESKTOP_MEDIA_USB
     Libraries::Usbd::RegisterLib(sym);
-    #endif
     Libraries::Pad::RegisterLib(sym);
     Libraries::Piglet::RegisterLib(sym);
     Libraries::SystemGesture::RegisterLib(sym);
-    #ifndef EXECUTOR_ANDROID_NATIVE_CORE_PROBE_NO_DESKTOP_MEDIA_USB
     Libraries::Ajm::RegisterLib(sym);
-    #endif
     Libraries::ErrorDialog::RegisterLib(sym);
     Libraries::ImeDialog::RegisterLib(sym);
     #if !defined(EXECUTOR_ANDROID_NATIVE_CORE_PROBE_NO_DESKTOP_MEDIA_USB) || \
         defined(EXECUTOR_ANDROID_NATIVE_CORE_PROBE_ENABLE_AVPLAYER)
     Libraries::AvPlayer::RegisterLib(sym);
+#if defined(LSX4_APPLE_RUNTIME)
+    Libraries::Videodec::RegisterLib(sym);
+#endif
     #endif
     #ifndef EXECUTOR_ANDROID_NATIVE_CORE_PROBE_NO_DESKTOP_MEDIA_USB
     Libraries::Videodec::RegisterLib(sym);

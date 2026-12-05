@@ -4,7 +4,7 @@
 #include "core/libraries/kernel/threads/pthread.h"
 #include "core/libraries/libs.h"
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 #include <android/log.h>
 
 static constexpr const char* ExecutorAndroidLogTag = "LSX4Native";
@@ -21,7 +21,7 @@ void RunPthreadCleanupCallback(PthreadCleanupFunc routine, void* arg, const char
     if (routine == nullptr) {
         return;
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (executor_lsx4_android_run_guest_callback != nullptr) {
         const int rc = executor_lsx4_android_run_guest_callback(
             reinterpret_cast<void*>(routine), arg, reason ? reason : "pthread_cleanup");

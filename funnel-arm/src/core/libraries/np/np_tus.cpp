@@ -3,6 +3,7 @@
 
 #include <fstream>
 #include <future>
+#include <type_traits>
 
 #include "common/logging/log.h"
 #include "core/libraries/error_codes.h"
@@ -15,6 +16,17 @@
 #include "core/libraries/system/userservice.h"
 
 namespace Libraries::Np::NpTus {
+
+#ifdef __ANDROID__
+static_assert(sizeof(Libraries::Rtc::OrbisRtcTick) == sizeof(u64));
+static_assert(alignof(Libraries::Rtc::OrbisRtcTick) == alignof(u64));
+static_assert(std::is_trivially_copyable_v<Libraries::Rtc::OrbisRtcTick>);
+static_assert(
+    Core::AeroLib::HleAbiDetail::TypeAbi<Libraries::Rtc::OrbisRtcTick>::supported);
+static_assert(
+    Core::AeroLib::HleAbiDetail::TypeAbi<Libraries::Rtc::OrbisRtcTick>::classes[0] ==
+    Core::AeroLib::AndroidX64SysVClass::Integer);
+#endif
 
 int PackReqId(int libCtxId, int reqId) {
     return ((libCtxId & 0xFFFF) << 16) | (reqId & 0xFFFF);

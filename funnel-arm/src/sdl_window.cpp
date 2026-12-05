@@ -352,10 +352,14 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, Input::GameController* controller_
     }
 }
 
-#if defined(__ANDROID__)
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 WindowSDL::WindowSDL(s32 width_, s32 height_, void* native_window)
     : width{width_}, height{height_}, controller{nullptr} {
+#if defined(LSX4_APPLE_RUNTIME)
+    window_info.type = WindowSystemType::Metal;
+#else
     window_info.type = WindowSystemType::Android;
+#endif
     window_info.render_surface = native_window;
     window_info.render_surface_scale = 1.0f;
     is_shown = native_window != nullptr;

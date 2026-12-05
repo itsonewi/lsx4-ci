@@ -5,6 +5,7 @@
 #include "shader_recompiler/resource.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_pipeline_common.h"
 #include "video_core/texture_cache/image.h"
 #include "video_core/texture_cache/image_view.h"
 
@@ -131,6 +132,15 @@ ImageView::ImageView(const Vulkan::Instance& instance, const ImageViewInfo& info
     ASSERT_MSG(view_result == vk::Result::eSuccess, "Failed to create image view: {}",
                vk::to_string(view_result));
     image_view = std::move(view);
+#ifdef __ANDROID__
+    if (instance.GetCapabilityProfile().diagnostic_a750_image_topology) {
+        Vulkan::RecordRendererImageViewTopology(
+            image_view_ci.format != image.backing->image.image_ci.format,
+            info.is_storage,
+            static_cast<u32>(image.backing->image.image_ci.format),
+            static_cast<u32>(image_view_ci.format));
+    }
+#endif
 
     const auto view_aspect = aspect & vk::ImageAspectFlagBits::eDepth     ? "Depth"
                              : aspect & vk::ImageAspectFlagBits::eStencil ? "Stencil"

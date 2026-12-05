@@ -28,8 +28,8 @@ int executor_lsx4_fex_hle_integration_dispatch(
 std::uint64_t executor_lsx4_fex_hle_integration_make_stub(
     std::uint64_t native_function, const char* name);
 
-
-
+// Test seam for exercising the production low/NID reservation route without
+// exporting Core::AeroLib::GetStub from the shared library.
 std::uint64_t executor_lsx4_fex_hle_integration_test_make_nid_stub(
     const char* nid);
 

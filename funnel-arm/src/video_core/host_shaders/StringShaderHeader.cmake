@@ -4,6 +4,7 @@
 set(SOURCE_FILE ${CMAKE_ARGV3})
 set(HEADER_FILE ${CMAKE_ARGV4})
 set(INPUT_FILE ${CMAKE_ARGV5})
+set(EXTERNALS_ROOT "${CMAKE_ARGV6}")
 
 get_filename_component(CONTENTS_NAME ${SOURCE_FILE} NAME)
 string(REPLACE "." "_" CONTENTS_NAME ${CONTENTS_NAME})
@@ -20,6 +21,13 @@ function(parse_includes file_path output_content)
         get_filename_component(include_full_path "${file_path}" DIRECTORY)
         set(include_full_path "${include_full_path}/${include_file}")
 
+        # Funnel may be a submodule while dependencies live in the parent
+        # workspace. Resolve its explicit external includes without requiring
+        # source-tree symlinks or changing the shader supplied by upstream.
+        if (NOT EXISTS "${include_full_path}" AND EXTERNALS_ROOT AND
+            include_file MATCHES "^(\\.\\./)+externals/(.+)$")
+            set(include_full_path "${EXTERNALS_ROOT}/${CMAKE_MATCH_2}")
+        endif()
         if (NOT EXISTS "${include_full_path}")
             message(FATAL_ERROR "Included file not found: ${include_full_path} from ${file_path}")
         endif ()

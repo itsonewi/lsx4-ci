@@ -3,10 +3,12 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <span>
 #include <unordered_map>
 
+#include "video_core/renderer_vulkan/vk_capability_profile.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 
 #define TRACY_VK_USE_SYMBOL_TABLE
@@ -19,6 +21,12 @@ class WindowSDL;
 VK_DEFINE_HANDLE(VmaAllocator)
 
 namespace Vulkan {
+
+struct CalibratedTimestampPair {
+    u64 device_ticks{};
+    u64 host_timestamp{};
+    u64 max_deviation_ns{};
+};
 
 void ExecutorRunGcnSpirvSmoke(const char* marker_path);
 void ExecutorRunLayer3PipelinePrepSmoke(const char* marker_path);
@@ -81,6 +89,9 @@ public:
         return profiler_context;
     }
 
+    [[nodiscard]] bool QueryCalibratedTimestamp(
+        CalibratedTimestampPair& pair) const noexcept;
+
     bool IsAnisotropicFilteringSupported() const {
         return features.samplerAnisotropy;
     }
@@ -118,8 +129,7 @@ public:
     }
 
     bool IsDynamicRenderingLocalReadSupported() const {
-        return dynamic_rendering_local_read &&
-               dynamic_rendering_local_read_features.dynamicRenderingLocalRead;
+        return capability_profile.dynamic_rendering_local_read;
     }
 
     bool IsCustomBorderColorSupported() const {
@@ -237,8 +247,27 @@ public:
         return vk12_features.shaderSharedInt64Atomics;
     }
 
-    bool IsSubgroupSize64Supported() const {
-        return vk13_features.subgroupSizeControl && vk13_props.maxSubgroupSize >= 64;
+    [[nodiscard]] bool IsSubgroupSize64Supported(
+        const std::array<u32, 3>& workgroup_size) const {
+        constexpr u32 RequiredSubgroupSize = 64;
+        if (!vk13_features.subgroupSizeControl ||
+            vk13_props.minSubgroupSize > RequiredSubgroupSize ||
+            vk13_props.maxSubgroupSize < RequiredSubgroupSize ||
+            !(vk13_props.requiredSubgroupSizeStages & vk::ShaderStageFlagBits::eCompute)) {
+            return false;
+        }
+
+        const u64 max_workgroup_invocations =
+            u64{RequiredSubgroupSize} * vk13_props.maxComputeWorkgroupSubgroups;
+        u64 workgroup_invocations = 1;
+        for (const u32 dimension : workgroup_size) {
+            if (dimension == 0 ||
+                workgroup_invocations > max_workgroup_invocations / dimension) {
+                return false;
+            }
+            workgroup_invocations *= dimension;
+        }
+        return true;
     }
 
     bool IsPipelineCreationCacheControlSupported() const {
@@ -286,6 +315,60 @@ public:
         return driver_id;
     }
 
+    bool UseHostUiComposition() const {
+        return true;
+    }
+
+    bool UseLegacyRenderPass() const {
+        return capability_profile.dynamic_rendering == CapabilityRoute::Legacy;
+    }
+
+    bool IsDynamicRenderingSupported() const {
+        return capability_profile.dynamic_rendering == CapabilityRoute::Core ||
+               capability_profile.dynamic_rendering == CapabilityRoute::KhrExtension;
+    }
+
+    bool IsSynchronization2Supported() const {
+        return capability_profile.synchronization2 == CapabilityRoute::Core ||
+               capability_profile.synchronization2 == CapabilityRoute::KhrExtension;
+    }
+
+    bool IsPushDescriptorSupported() const {
+        return capability_profile.push_descriptors == CapabilityRoute::Core ||
+               capability_profile.push_descriptors == CapabilityRoute::KhrExtension;
+    }
+
+    bool IsTimelineSemaphoreSupported() const {
+        return capability_profile.timeline_semaphore == CapabilityRoute::Core ||
+               capability_profile.timeline_semaphore == CapabilityRoute::KhrExtension;
+    }
+
+    bool IsSeparateDepthStencilLayoutsSupported() const {
+        return vk12_features.separateDepthStencilLayouts;
+    }
+
+    bool IsBufferDeviceAddressSupported() const {
+        return capability_profile.buffer_device_address == CapabilityRoute::Core ||
+               capability_profile.buffer_device_address == CapabilityRoute::KhrExtension;
+    }
+
+    // Supported physical-device contract. Sparse residency is usable for the
+    // BDA page table only when the selected graphics queue accepts sparse
+    // binds and unbound reads are defined as zero, preserving fault semantics.
+    bool IsSparseBufferResidencySupported() const {
+        return graphics_queue_supports_sparse && features.sparseBinding &&
+               features.sparseResidencyBuffer &&
+               properties.sparseProperties.residencyNonResidentStrict;
+    }
+
+    vk::DeviceSize MaxStorageBufferRange() const {
+        return properties.limits.maxStorageBufferRange;
+    }
+
+    const CapabilityProfile& GetCapabilityProfile() const {
+        return capability_profile;
+    }
+
     u32 GetDriverVersion() const {
         return properties.driverVersion;
     }
@@ -295,7 +378,8 @@ public:
     }
 
     bool IsMaintenance4Supported() const {
-        return vk13_features.maintenance4;
+        return capability_profile.maintenance4 == CapabilityRoute::Core ||
+               capability_profile.maintenance4 == CapabilityRoute::KhrExtension;
     }
 
     std::string_view GetVendorName() const {
@@ -326,9 +410,7 @@ public:
         return properties.limits.maxUniformBufferRange;
     }
 
-    vk::DeviceSize StorageMinAlignment() const {
-        return properties.limits.minStorageBufferOffsetAlignment;
-    }
+    vk::DeviceSize StorageMinAlignment() const;
 
     vk::DeviceSize NonCoherentAtomSize() const {
         return properties.limits.nonCoherentAtomSize;
@@ -351,7 +433,11 @@ public:
     }
 
     u32 MaxPushDescriptors() const {
-        return push_descriptor_props.maxPushDescriptors;
+        return IsPushDescriptorSupported() ? push_descriptor_props.maxPushDescriptors : 0;
+    }
+
+    u32 MaxUpdateAfterBindDescriptors() const {
+        return vk12_props.maxUpdateAfterBindDescriptorsInAllPools;
     }
 
     const vk::PhysicalDeviceVulkan12Properties& GetVk12Properties() const noexcept {
@@ -421,7 +507,24 @@ public:
         return total_memory_budget;
     }
 
+    // Absolute heap-usage ceiling used only with absolute device usage
+    // samples.  Cache-owned thresholds continue to use GetTotalMemoryBudget.
+    [[nodiscard]] u64 GetMemoryPressureUsageLimit() const {
+        return memory_pressure_usage_limit;
+    }
+
+    [[nodiscard]] u64 GetInitialDeviceMemoryUsage() const {
+        return device_initial_memory_usage;
+    }
+
+    [[nodiscard]] u64 GetReportedDeviceMemoryBudget() const {
+        return reported_device_memory_budget;
+    }
+
     [[nodiscard]] bool IsFormatSupported(vk::Format format, vk::FormatFeatureFlags2 flags) const;
+
+    [[nodiscard]] bool IsOptimalImageFormatSupported(
+        vk::Format format, vk::FormatFeatureFlags2 flags) const;
 
 private:
     bool CreateDevice();
@@ -504,11 +607,19 @@ private:
     bool supports_memory_budget{};
     bool supports_block_texel_view{};
     bool pipeline_creation_cache_control{};
+    bool calibrated_timestamps{};
+    bool graphics_queue_supports_sparse{};
+    bool calibrated_timestamp_host_domain{};
+    vk::TimeDomainEXT calibrated_host_time_domain{vk::TimeDomainEXT::eDevice};
+    CapabilityProfile capability_profile{};
     mutable std::atomic_flag device_fault_dumped = ATOMIC_FLAG_INIT;
     mutable std::atomic<u64> memory_usage_cache{};
     mutable std::atomic<u64> memory_usage_sample_time_ns{};
     mutable std::atomic_flag memory_usage_query_in_flight = ATOMIC_FLAG_INIT;
     u64 total_memory_budget{};
+    u64 memory_pressure_usage_limit{};
+    u64 device_initial_memory_usage{};
+    u64 reported_device_memory_budget{};
     std::vector<size_t> valid_heaps;
 };
 

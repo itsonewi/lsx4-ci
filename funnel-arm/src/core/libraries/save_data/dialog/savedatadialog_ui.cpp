@@ -746,10 +746,7 @@ void SaveDialogUi::DrawSystemMessage() {
         const char* end = &msg.back() + 1;
         DrawCenteredText(begin, end, GetContentRegionAvail() - ImVec2{0.0f, FOOTER_HEIGHT});
     }
-    int count = 1;
-    if (sys_state.hide_ok) {
-        --count;
-    }
+    int count = sys_state.hide_ok ? 0 : 1;
     if (sys_state.show_no || sys_state.show_cancel) {
         ++count;
     }
@@ -759,15 +756,22 @@ void SaveDialogUi::DrawSystemMessage() {
         ws.y - FOOTER_HEIGHT + 5.0f,
     });
     BeginGroup();
-    if (Button(sys_state.show_no ? "Yes" : "OK", BUTTON_SIZE)) {
-        if (sys_state.return_cancel && ElfInfo::Instance().FirmwareVer() < ElfInfo::FW_45) {
-            Finish(ButtonId::INVALID, Result::USER_CANCELED);
-        } else {
-            Finish(ButtonId::YES);
+    bool drew_button = false;
+    if (!sys_state.hide_ok) {
+        drew_button = true;
+        if (Button(sys_state.show_no ? "Yes" : "OK", BUTTON_SIZE)) {
+            if (sys_state.return_cancel && ElfInfo::Instance().FirmwareVer() < ElfInfo::FW_45) {
+                Finish(ButtonId::INVALID, Result::USER_CANCELED);
+            } else {
+                Finish(ButtonId::YES);
+            }
         }
     }
-    SameLine();
     if (sys_state.show_no) {
+        if (drew_button) {
+            SameLine();
+        }
+        drew_button = true;
         if (Button("No", BUTTON_SIZE)) {
             if (ElfInfo::Instance().FirmwareVer() < ElfInfo::FW_45) {
                 Finish(ButtonId::INVALID, Result::USER_CANCELED);
@@ -776,11 +780,15 @@ void SaveDialogUi::DrawSystemMessage() {
             }
         }
     } else if (sys_state.show_cancel) {
+        if (drew_button) {
+            SameLine();
+        }
+        drew_button = true;
         if (Button("Cancel", BUTTON_SIZE)) {
             Finish(ButtonId::INVALID, Result::USER_CANCELED);
         }
     }
-    if (first_render || IsKeyPressed(ImGuiKey_GamepadFaceRight)) {
+    if (drew_button && (first_render || IsKeyPressed(ImGuiKey_GamepadFaceRight))) {
         SetItemCurrentNavFocus();
     }
     EndGroup();

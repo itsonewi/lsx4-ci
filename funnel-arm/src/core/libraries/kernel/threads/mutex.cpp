@@ -1,3 +1,17 @@
+#include "executor/optional_host_import.h"
+#if defined(LSX4_APPLE_RUNTIME)
+#define LSX4_HOST_MINCORE Lsx4::Apple::Mincore
+#else
+#define LSX4_HOST_MINCORE ::mincore
+#endif
+#if defined(LSX4_APPLE_RUNTIME)
+#define LSX4_CURRENT_HOST_TID() static_cast<long>(Lsx4::Apple::HostThreadId())
+#else
+#define LSX4_CURRENT_HOST_TID() static_cast<long>(syscall(__NR_gettid))
+#endif
+#if defined(LSX4_APPLE_RUNTIME)
+#include "AppleHostServices.h"
+#endif
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -8,18 +22,22 @@
 #include <cstring>
 #include <cstdlib>
 #include <csignal>
+#include <limits>
+#include <shared_mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 #include <android/log.h>
 #include <dirent.h>
 #include <dlfcn.h>
 #include <pthread.h>
 #include <sys/mman.h>
+#if !defined(__APPLE__)
 #include <sys/syscall.h>
+#endif
 #include <unistd.h>
 #endif
 #include "common/arch.h"
@@ -39,66 +57,68 @@ static constexpr u32 MUTEX_ADAPTIVE_SPINS = 2000;
 static_assert(MUTEX_ADAPTIVE_SPINS == 2000);
 static std::mutex MutxStaticLock;
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 extern "C" bool executor_lsx4_android_should_relax_guest_mutex(void* mutex)
-    __attribute__((weak));
+    LSX4_OPTIONAL_HOST_IMPORT;
 extern "C" void executor_lsx4_android_dump_box64_emu_states(const char* reason)
-    __attribute__((weak));
+    LSX4_OPTIONAL_HOST_IMPORT;
 extern "C" void executor_live_hle_flight_dump(const char* reason, u64 builder_total,
                                               u64 builder_draw, u64 builder_shader,
                                               u64 active_cb, u64 active_dw)
-    __attribute__((weak));
+    LSX4_OPTIONAL_HOST_IMPORT;
 extern "C" bool executor_lsx4_android_should_yield_unity_preload_mutex()
-    __attribute__((weak));
+    LSX4_OPTIONAL_HOST_IMPORT;
 extern "C" int executor_box64_embed_get_guest_thread_regs_by_pthread(
     std::uintptr_t pthread_handle, u64* rip, u64* rsp, u64* rbp, long* tid, char* host_name,
-    std::size_t host_name_size) __attribute__((weak));
+    std::size_t host_name_size) LSX4_OPTIONAL_HOST_IMPORT;
 extern "C" int executor_box64_embed_get_guest_thread_regs_by_tid(
     long host_tid, u64* rip, u64* rsp, u64* rbp, long* tid, char* host_name,
-    std::size_t host_name_size) __attribute__((weak));
+    std::size_t host_name_size) LSX4_OPTIONAL_HOST_IMPORT;
 extern "C" int executor_jit_get_guest_thread_regs_by_pthread(
     std::uintptr_t pthread_handle, u64* rip, u64* rsp, u64* rbp, long* tid, char* host_name,
-    std::size_t host_name_size) __attribute__((weak));
+    std::size_t host_name_size) LSX4_OPTIONAL_HOST_IMPORT;
 extern "C" int executor_jit_get_guest_thread_regs_by_tid(
     long host_tid, u64* rip, u64* rsp, u64* rbp, long* tid, char* host_name,
-    std::size_t host_name_size) __attribute__((weak));
+    std::size_t host_name_size) LSX4_OPTIONAL_HOST_IMPORT;
 extern "C" int executor_box64_embed_get_guest_thread_full_regs_by_pthread(
     std::uintptr_t pthread_handle, void* out, std::size_t out_size, long* tid, char* host_name,
-    std::size_t host_name_size) __attribute__((weak));
+    std::size_t host_name_size) LSX4_OPTIONAL_HOST_IMPORT;
 extern "C" int executor_lsx4_android_symbolize_guest_pc(
     u64 pc, char* module_name, std::size_t module_name_size, u64* module_base, u64* module_offset,
     char* symbol_name, std::size_t symbol_name_size, u64* symbol_offset, u64* symbol_delta)
-    __attribute__((weak));
+    LSX4_OPTIONAL_HOST_IMPORT;
 extern "C" int executor_lsx4_android_queue_guest_signal(std::uintptr_t pthread_handle,
                                                            int signum)
-    __attribute__((weak));
+    LSX4_OPTIONAL_HOST_IMPORT;
 extern "C" int executor_lsx4_android_queue_guest_signal_for_thread(
-    void* guest_thread, std::uintptr_t pthread_handle, int signum) __attribute__((weak));
+    void* guest_thread, std::uintptr_t pthread_handle, int signum) LSX4_OPTIONAL_HOST_IMPORT;
 extern "C" int executor_lsx4_android_queue_guest_signal_for_thread_context(
     void* guest_thread, std::uintptr_t pthread_handle, int signum, std::uint64_t rip,
-    std::uint64_t rsp) __attribute__((weak));
+    std::uint64_t rsp) LSX4_OPTIONAL_HOST_IMPORT;
 extern "C" int executor_lsx4_android_run_guest_signal_handler(std::uint64_t handler,
                                                                  std::uint64_t arg0,
                                                                  std::uint64_t arg1,
                                                                  std::uint64_t arg2,
                                                                  std::uint64_t* guest_result)
-    __attribute__((weak));
+    LSX4_OPTIONAL_HOST_IMPORT;
 extern "C" int executor_lsx4_android_get_current_guest_regs(void* out, std::size_t out_size)
-    __attribute__((weak));
+    LSX4_OPTIONAL_HOST_IMPORT;
 extern "C" int executor_lsx4_android_set_current_guest_regs(const void* in,
                                                                std::size_t in_size)
-    __attribute__((weak));
-extern "C" bool executor_lsx4_android_jit_active() __attribute__((weak));
+    LSX4_OPTIONAL_HOST_IMPORT;
+extern "C" bool executor_lsx4_android_jit_active() LSX4_OPTIONAL_HOST_IMPORT;
 extern "C" int executor_live_signal_pending_mono_posix_sems(int max_posts)
-    __attribute__((weak));
-extern "C" bool executor_live_signal_mono_resume_event_for_live_abba() __attribute__((weak));
+    LSX4_OPTIONAL_HOST_IMPORT;
+extern "C" bool executor_live_signal_mono_resume_event_for_live_abba() LSX4_OPTIONAL_HOST_IMPORT;
 extern "C" void executor_live_mono_arm_resume_event_after_waiters(int waiters, const char* reason)
-    __attribute__((weak));
+    LSX4_OPTIONAL_HOST_IMPORT;
 extern "C" int executor_live_mono_synthetic_suspend_ack(void* guest_thread, const char* reason)
-    __attribute__((weak));
+    LSX4_OPTIONAL_HOST_IMPORT;
+extern "C" void executor_live_mono_notify_pending_signal_waiter(void* guest_thread)
+    LSX4_OPTIONAL_HOST_IMPORT;
 extern "C" int executor_live_get_current_hle_call_site(
     std::uint64_t* guest_return, std::uint64_t* return_off, std::uint64_t* arg0, char* symbol,
-    std::size_t symbol_size, char* module, std::size_t module_size) __attribute__((weak));
+    std::size_t symbol_size, char* module, std::size_t module_size) LSX4_OPTIONAL_HOST_IMPORT;
 bool ExecutorSignalKernelSemaByNameForLiveMono(const char* name, s32 signal_count);
 bool ExecutorWaitKernelSemaByNameForLiveMono(const char* name, s32 need_count);
 bool ExecutorLivePosixSemHasWaitEnter(void* sem_slot);
@@ -528,11 +548,11 @@ static bool ShouldBypassMonoSuspendOwnerMismatchUnlock(void* mutex, PthreadMutex
 static Pthread* CurrentMutexThread();
 
 static long CurrentHostTid() {
-    return static_cast<long>(syscall(__NR_gettid));
+    return LSX4_CURRENT_HOST_TID();
 }
 
 static std::uintptr_t CurrentNativePthreadHandle() {
-    return static_cast<std::uintptr_t>(pthread_self());
+    return (std::uintptr_t)(pthread_self());
 }
 
 static std::uintptr_t NativePthreadHandle(Pthread* thread) {
@@ -946,8 +966,112 @@ struct MutexWaitSnapshot {
 static std::mutex g_mutex_wait_snapshot_lock;
 static std::unordered_map<Pthread*, MutexWaitSnapshot> g_mutex_wait_snapshots;
 
-static std::mutex g_mono_suspend_pending_signal_lock;
+// Pending-signal insertion/removal keeps exclusive ownership. A normal HLE
+// enter/leave only updates state owned by its current guest thread and reads
+// the protected pending set, so A840 may let those readers proceed in
+// parallel. The default remains the legacy exclusive lock for every host.
+static std::shared_mutex g_mono_suspend_pending_signal_lock;
 static std::unordered_set<Pthread*> g_mono_suspend_pending_sigusr1;
+
+static bool ExecutorFexHleDispatchSharedLockEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("EXECUTOR_FEX_HLE_DISPATCH_SHARED_LOCK");
+        return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
+    }();
+    return enabled;
+}
+
+static bool ExecutorFexHlePerThreadStateLockEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("EXECUTOR_FEX_HLE_PER_THREAD_STATE_LOCK");
+        return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
+    }();
+    return enabled;
+}
+
+static bool ExecutorFexHleAtomicStateEnabled() {
+#if defined(LSX4_APPLE_RUNTIME)
+    // Apple Current shares the established target-owned pending/wake protocol.
+    // Dispatcher polling must never acquire the global pending-set lock on a
+    // normal block with no signal. Android profiles keep their existing choice.
+    return true;
+#endif
+    static const bool enabled = [] {
+        const char* value = std::getenv("EXECUTOR_FEX_HLE_ATOMIC_STATE");
+        return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
+    }();
+    return enabled;
+}
+
+static constexpr u32 FexHleSigusr1PendingBit = u32{1} << 0;
+static constexpr u32 FexHleSigusr1DeliveryBit = u32{1} << 1;
+static_assert(std::atomic<u32>::is_always_lock_free);
+
+static void SetFexHleSigusr1PendingLocked(Pthread* target) {
+    if (ExecutorFexHleAtomicStateEnabled()) [[likely]] {
+        target->fex_hle_atomic_flags.fetch_or(FexHleSigusr1PendingBit,
+                                              std::memory_order_release);
+        return;
+    }
+    target->fex_hle_sigusr1_pending = true;
+}
+
+static void ClearFexHleSigusr1PendingLocked(Pthread* target) {
+    if (ExecutorFexHleAtomicStateEnabled()) [[likely]] {
+        target->fex_hle_atomic_flags.fetch_and(~FexHleSigusr1PendingBit,
+                                               std::memory_order_acq_rel);
+        return;
+    }
+    target->fex_hle_sigusr1_pending = false;
+}
+
+static bool ExecutorFexHlePendingMirrorEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("EXECUTOR_FEX_HLE_PENDING_MIRROR");
+        return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
+    }();
+    return enabled;
+}
+
+// Signal-set writers always hold the global lock first.  On the exact
+// per-thread path they then take only the addressed guest thread's state lock;
+// the returned deferred lock stays empty on the legacy path.
+static std::unique_lock<std::mutex> LockFexHleTargetStateForSignal(Pthread* target) {
+    std::unique_lock<std::mutex> state_lock(target->fex_hle_state_lock,
+                                            std::defer_lock);
+    if (ExecutorFexHlePerThreadStateLockEnabled() &&
+        !ExecutorFexHleAtomicStateEnabled()) [[likely]] {
+        state_lock.lock();
+    }
+    return state_lock;
+}
+
+static bool HasMonoSuspendSigusr1PendingLocked(Pthread* target) {
+    if (ExecutorFexHleAtomicStateEnabled()) [[likely]] {
+        return target != nullptr &&
+               (target->fex_hle_atomic_flags.load(std::memory_order_acquire) &
+                FexHleSigusr1PendingBit) != 0;
+    }
+    if (ExecutorFexHlePerThreadStateLockEnabled() ||
+        ExecutorFexHlePendingMirrorEnabled()) [[likely]] {
+        return target != nullptr && target->fex_hle_sigusr1_pending;
+    }
+    return target != nullptr && g_mono_suspend_pending_sigusr1.contains(target);
+}
+
+template <typename Function>
+static decltype(auto) WithFexHleDispatchStateLock(Pthread* target, Function&& function) {
+    if (ExecutorFexHlePerThreadStateLockEnabled() && target != nullptr) [[likely]] {
+        std::scoped_lock lock(target->fex_hle_state_lock);
+        return function();
+    }
+    if (ExecutorFexHleDispatchSharedLockEnabled()) [[likely]] {
+        std::shared_lock lock(g_mono_suspend_pending_signal_lock);
+        return function();
+    }
+    std::scoped_lock lock(g_mono_suspend_pending_signal_lock);
+    return function();
+}
 
 static std::mutex g_mono_suspend_abba_resume_lock;
 static std::unordered_set<Pthread*> g_mono_suspend_abba_resume_escape;
@@ -959,8 +1083,15 @@ static void MarkMonoSuspendSigusr1Pending(Pthread* target) {
     if (target == nullptr) {
         return;
     }
-    std::scoped_lock lock(g_mono_suspend_pending_signal_lock);
-    g_mono_suspend_pending_sigusr1.insert(target);
+    {
+        std::scoped_lock lock(g_mono_suspend_pending_signal_lock);
+        const auto state_lock = LockFexHleTargetStateForSignal(target);
+        g_mono_suspend_pending_sigusr1.insert(target);
+        SetFexHleSigusr1PendingLocked(target);
+    }
+    if (executor_live_mono_notify_pending_signal_waiter != nullptr) {
+        executor_live_mono_notify_pending_signal_waiter(target);
+    }
 }
 
 extern "C" void executor_live_mono_mark_pending_sigusr1_for_thread(void* guest_thread) {
@@ -1068,8 +1199,24 @@ static void ClearMonoSuspendAbbaSignalState(Pthread* target) {
         g_mono_suspend_resume_event_waiters.erase(target);
     }
     {
+        // A successful safe-point has already consumed its canonical entry.
+        // If an internal failure/requeue published a new pending signal while
+        // the atomic delivery bit was held, delivery finish must preserve it.
+        // Legacy paths retain their original cleanup contract.
+        const bool preserve_atomic_requeue =
+            ExecutorFexHleAtomicStateEnabled()
+                ? (target->fex_hle_atomic_flags.load(std::memory_order_acquire) &
+                   FexHleSigusr1DeliveryBit) != 0
+                : WithFexHleDispatchStateLock(
+                      target,
+                      [&] { return target->fex_hle_sigusr1_delivery_in_progress; });
+        if (preserve_atomic_requeue) {
+            return;
+        }
         std::scoped_lock lock(g_mono_suspend_pending_signal_lock);
+        const auto state_lock = LockFexHleTargetStateForSignal(target);
         g_mono_suspend_pending_sigusr1.erase(target);
+        ClearFexHleSigusr1PendingLocked(target);
     }
 }
 
@@ -1122,11 +1269,16 @@ static bool ConsumeMonoSuspendSigusr1Pending(Pthread* target) {
     if (it == g_mono_suspend_pending_sigusr1.end()) {
         return false;
     }
+    const auto state_lock = LockFexHleTargetStateForSignal(target);
     g_mono_suspend_pending_sigusr1.erase(it);
+    ClearFexHleSigusr1PendingLocked(target);
     return true;
 }
 
 static Pthread* ConsumeMonoSuspendSigusr1PendingForCurrent(Pthread* curthread) {
+#if defined(LSX4_APPLE_RUNTIME)
+    if (curthread && (curthread->sigmask & (u64{1} << POSIX_SIGUSR1)) != 0) return nullptr;
+#endif
     const auto current_native = CurrentNativePthreadHandle();
     std::scoped_lock lock(g_mono_suspend_pending_signal_lock);
 
@@ -1134,7 +1286,9 @@ static Pthread* ConsumeMonoSuspendSigusr1PendingForCurrent(Pthread* curthread) {
         const auto exact = g_mono_suspend_pending_sigusr1.find(curthread);
         if (exact != g_mono_suspend_pending_sigusr1.end()) {
             Pthread* target = *exact;
+            const auto state_lock = LockFexHleTargetStateForSignal(target);
             g_mono_suspend_pending_sigusr1.erase(exact);
+            ClearFexHleSigusr1PendingLocked(target);
             return target;
         }
     }
@@ -1146,7 +1300,9 @@ static Pthread* ConsumeMonoSuspendSigusr1PendingForCurrent(Pthread* curthread) {
             NativePthreadHandle(target) != current_native) {
             continue;
         }
+        const auto state_lock = LockFexHleTargetStateForSignal(target);
         g_mono_suspend_pending_sigusr1.erase(it);
+        ClearFexHleSigusr1PendingLocked(target);
         static std::atomic_int log_budget{64};
         if (log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
             __android_log_print(ANDROID_LOG_WARN, "LSX4Mutex",
@@ -1181,7 +1337,7 @@ enum class MonoSignalSafePointResult {
     HandledContinue,
 };
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 static thread_local int t_live_held_guest_mutexes = 0;
 inline void ExecutorNoteGuestMutexAcquired(PthreadMutex* mutex) {
     ++t_live_held_guest_mutexes;
@@ -1203,20 +1359,58 @@ static bool ExecutorLiveMonoSafepointSignalEnabled() {
     return enabled;
 }
 
-static bool ExecutorAlertableMutexPollingEnabled() {
-    static const bool enabled = std::getenv("EXECUTOR_LIVE_MONO_SAFEPOINT_SIGNAL") != nullptr ||
-                                std::getenv("EXECUTOR_DIAGNOSTIC_ALERTABLE_MUTEX_POLL") != nullptr;
-    return enabled;
+enum class ExecutorAlertableMutexPollingMode {
+    None,
+    ExplicitDiagnostic,
+    CommittedFexHle,
+};
+
+static ExecutorAlertableMutexPollingMode ExecutorAlertableMutexPollingModeFor(
+    Pthread* const current_thread) {
+    static const bool explicitly_enabled =
+        std::getenv("EXECUTOR_LIVE_MONO_SAFEPOINT_SIGNAL") != nullptr ||
+        std::getenv("EXECUTOR_DIAGNOSTIC_ALERTABLE_MUTEX_POLL") != nullptr;
+    if (explicitly_enabled) {
+        return ExecutorAlertableMutexPollingMode::ExplicitDiagnostic;
+    }
+    if (current_thread == nullptr) {
+        return ExecutorAlertableMutexPollingMode::None;
+    }
+
+    // A committed-FEX HLE target cannot service a backend-queued signal while
+    // blocked in TimedMutex::lock().  Its published dispatch depth is protected
+    // by the same lock as the pending SIGUSR1 set, so a non-zero value is the
+    // backend-generic proof needed to use the existing target-thread polling
+    // safe-point.  JIT and non-HLE FEX mutexes retain the direct lock path.
+    if (ExecutorFexHleAtomicStateEnabled()) [[likely]] {
+        return current_thread->fex_hle_atomic_depth.load(std::memory_order_acquire) != 0
+                   ? ExecutorAlertableMutexPollingMode::CommittedFexHle
+                   : ExecutorAlertableMutexPollingMode::None;
+    }
+    return WithFexHleDispatchStateLock(current_thread, [&] {
+        return current_thread->fex_hle_dispatch_depth != 0
+                   ? ExecutorAlertableMutexPollingMode::CommittedFexHle
+                   : ExecutorAlertableMutexPollingMode::None;
+    });
 }
 #endif
 
-static MonoSignalSafePointResult RunPendingMonoSuspendSigusr1AtSafePoint(Pthread* curthread,
-                                                                        void* guest_cell) {
-    Pthread* target = ConsumeMonoSuspendSigusr1PendingForCurrent(curthread);
-    if (target == nullptr) {
-        return MonoSignalSafePointResult::None;
+#if defined(LSX4_APPLE_RUNTIME)
+extern "C" int executor_lsx4_apple_dispatch_pending_kernel_sigusr1();
+#endif
+static MonoSignalSafePointResult RunConsumedMonoSuspendSigusr1AtSafePoint(
+    Pthread* curthread, void* guest_cell, Pthread* target) {
+#if defined(LSX4_APPLE_RUNTIME)
+    if (executor_lsx4_android_jit_active != nullptr && executor_lsx4_android_jit_active()) {
+        if (curthread != target || executor_lsx4_apple_dispatch_pending_kernel_sigusr1() != 0) {
+            MarkMonoSuspendSigusr1Pending(target);
+            return MonoSignalSafePointResult::None;
+        }
+        ClearMonoSuspendAbbaSignalState(target);
+        return MonoSignalSafePointResult::HandledContinue;
     }
-#ifdef __ANDROID__
+#endif
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     const bool running_own_suspend =
         (curthread == target) || (CurrentNativePthreadHandle() == NativePthreadHandle(target));
     static thread_local std::chrono::steady_clock::time_point t_defer_since{};
@@ -1254,7 +1448,7 @@ static MonoSignalSafePointResult RunPendingMonoSuspendSigusr1AtSafePoint(Pthread
     const bool explicit_mutex_safe_point =
         (ThreadNameContains(curthread, "UnityPreload") || ThreadNameContains(target, "UnityPreload")) &&
         IsLiveMonoRuntimeMutexCell(guest_cell);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     const bool running_own_suspend_hle =
         (curthread == target) || (CurrentNativePthreadHandle() == NativePthreadHandle(target));
 #else
@@ -1383,15 +1577,470 @@ static MonoSignalSafePointResult RunPendingMonoSuspendSigusr1AtSafePoint(Pthread
         return MonoSignalSafePointResult::None;
     }
     ClearMonoSuspendAbbaSignalState(target);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     t_defer_since = {};
 #endif
     (void)explicit_mutex_safe_point;
     return MonoSignalSafePointResult::HandledContinue;
 }
 
+static MonoSignalSafePointResult RunPendingMonoSuspendSigusr1AtSafePoint(Pthread* curthread,
+                                                                        void* guest_cell) {
+    MonoSignalSafePointResult aggregate_result = MonoSignalSafePointResult::None;
+    for (;;) {
+        Pthread* const target = ConsumeMonoSuspendSigusr1PendingForCurrent(curthread);
+        if (target == nullptr) {
+            return aggregate_result;
+        }
+
+        // Delivery ownership belongs to the safe-point itself, not only to an
+        // HLE enter/leave caller.  A target can also reach this function from a
+        // contended PS4 mutex or an explicit guest poll.  Publishing Delivery
+        // across the complete guest handler recreates standard SIGUSR1
+        // masking: one same-number signal may remain pending while the current
+        // handler executes, and further sends coalesce with that pending one.
+        if (ExecutorFexHleAtomicStateEnabled()) [[likely]] {
+            target->fex_hle_atomic_flags.fetch_or(
+                FexHleSigusr1DeliveryBit, std::memory_order_acq_rel);
+        } else {
+            WithFexHleDispatchStateLock(target, [&] {
+                target->fex_hle_sigusr1_delivery_in_progress = true;
+            });
+        }
+
+        aggregate_result =
+            RunConsumedMonoSuspendSigusr1AtSafePoint(curthread, guest_cell, target);
+
+        if (ExecutorFexHleAtomicStateEnabled()) [[likely]] {
+            target->fex_hle_atomic_flags.fetch_and(
+                ~FexHleSigusr1DeliveryBit, std::memory_order_acq_rel);
+        } else {
+            WithFexHleDispatchStateLock(target, [&] {
+                target->fex_hle_sigusr1_delivery_in_progress = false;
+            });
+        }
+
+        // A failed/deferred handler requeues its signal for a later safe-point;
+        // retrying it in-place could spin while the blocking condition remains.
+        if (aggregate_result != MonoSignalSafePointResult::HandledContinue) {
+            return aggregate_result;
+        }
+
+        const bool followup_pending =
+            ExecutorFexHleAtomicStateEnabled()
+                ? (target->fex_hle_atomic_flags.load(std::memory_order_acquire) &
+                   FexHleSigusr1PendingBit) != 0
+                : WithFexHleDispatchStateLock(
+                      target, [&] { return HasMonoSuspendSigusr1PendingLocked(target); });
+        if (!followup_pending) {
+            return aggregate_result;
+        }
+    }
+}
+
 extern "C" void executor_live_mono_run_pending_signal_safe_point() {
+#if defined(LSX4_APPLE_RUNTIME)
+    auto* const current = CurrentMutexThread();
+    if (!current ||
+        (current->fex_hle_atomic_flags.load(std::memory_order_acquire) &
+         (FexHleSigusr1PendingBit | FexHleSigusr1DeliveryBit)) != FexHleSigusr1PendingBit ||
+        (current->sigmask & (u64{1} << POSIX_SIGUSR1)) != 0) return;
+#endif
     (void)RunPendingMonoSuspendSigusr1AtSafePoint(CurrentMutexThread(), nullptr);
+}
+
+extern "C" int executor_live_mono_fex_hle_dispatch_enter(void* guest_thread) {
+    auto* const target = static_cast<Pthread*>(guest_thread);
+    if (target == nullptr) {
+        return 0;
+    }
+
+    bool drain_pending_signal = false;
+    u32 dispatch_depth = 0;
+    bool depth_overflow = false;
+    if (ExecutorFexHleAtomicStateEnabled()) [[likely]] {
+        const u32 old_depth = target->fex_hle_atomic_depth.fetch_add(
+            1, std::memory_order_acq_rel);
+        if (old_depth == std::numeric_limits<u32>::max()) {
+            target->fex_hle_atomic_depth.fetch_sub(1, std::memory_order_acq_rel);
+            depth_overflow = true;
+        } else {
+            dispatch_depth = old_depth + 1;
+        }
+        if (!depth_overflow && old_depth == 0) {
+            u32 flags = target->fex_hle_atomic_flags.load(std::memory_order_acquire);
+            while ((flags & FexHleSigusr1PendingBit) != 0 &&
+                   (flags & FexHleSigusr1DeliveryBit) == 0) {
+                const u32 desired = flags | FexHleSigusr1DeliveryBit;
+                if (target->fex_hle_atomic_flags.compare_exchange_weak(
+                        flags, desired, std::memory_order_acq_rel,
+                        std::memory_order_acquire)) {
+                    // The pending bit is not cleared here. Canonical consume
+                    // owns that transition under the global signal-set lock.
+                    drain_pending_signal = true;
+                    break;
+                }
+            }
+        }
+    } else {
+        depth_overflow = WithFexHleDispatchStateLock(target, [&] {
+            // Marking a committed-FEX Mono SIGUSR1 and publishing the first HLE
+            // entry share this lock.  Therefore a signal posted while the target is
+            // in guest code is either consumed here before the native call starts,
+            // or is observed by the already-published HLE wait/leave safe-point.
+            if (target->fex_hle_dispatch_depth == std::numeric_limits<u32>::max()) {
+                return true;
+            }
+            dispatch_depth = ++target->fex_hle_dispatch_depth;
+            drain_pending_signal =
+                dispatch_depth == 1 && !target->fex_hle_sigusr1_delivery_in_progress &&
+                HasMonoSuspendSigusr1PendingLocked(target);
+            if (drain_pending_signal) {
+                // Keep depth published while the guest handler executes.  Any HLE
+                // entered recursively by that handler becomes depth two and cannot
+                // recursively consume the same standard (coalesced) signal.
+                target->fex_hle_sigusr1_delivery_in_progress = true;
+            }
+            return false;
+        });
+    }
+    if (depth_overflow) {
+        return -1;
+    }
+    if (!drain_pending_signal) {
+        return static_cast<int>(dispatch_depth);
+    }
+
+    MonoSignalSafePointResult safe_point_result =
+        RunPendingMonoSuspendSigusr1AtSafePoint(target, nullptr);
+
+    if (ExecutorFexHleAtomicStateEnabled()) [[likely]] {
+        for (;;) {
+            // A same-number standard signal posted while its handler is
+            // returning becomes one pending delivery on PS4.  Finish the
+            // current delivery, then claim that follow-up before entering the
+            // native HLE body.  This matters when that body is a blocking wait:
+            // its eventual leave is not an adequate next signal safe-point.
+            target->fex_hle_atomic_flags.fetch_and(
+                ~FexHleSigusr1DeliveryBit, std::memory_order_acq_rel);
+            dispatch_depth =
+                target->fex_hle_atomic_depth.load(std::memory_order_acquire);
+            if (dispatch_depth == 0) {
+                return -1;
+            }
+            if (safe_point_result != MonoSignalSafePointResult::HandledContinue) {
+                // The safe-point requeued a delivery that cannot run in the
+                // current context (for example while a runtime lock is held).
+                // Keep the single standard signal pending and let a later
+                // boundary retry it; reclaiming it here would busy-loop in the
+                // same unsafe context.
+                break;
+            }
+
+            u32 flags = target->fex_hle_atomic_flags.load(std::memory_order_acquire);
+            bool claimed_delivery = false;
+            while ((flags & FexHleSigusr1PendingBit) != 0 &&
+                   (flags & FexHleSigusr1DeliveryBit) == 0) {
+                const u32 desired = flags | FexHleSigusr1DeliveryBit;
+                if (target->fex_hle_atomic_flags.compare_exchange_weak(
+                        flags, desired, std::memory_order_acq_rel,
+                        std::memory_order_acquire)) {
+                    claimed_delivery = true;
+                    break;
+                }
+            }
+            if (!claimed_delivery) {
+                break;
+            }
+            safe_point_result =
+                RunPendingMonoSuspendSigusr1AtSafePoint(target, nullptr);
+        }
+    } else {
+        for (;;) {
+            bool invalid_depth = false;
+            const bool redrain_pending_signal =
+                WithFexHleDispatchStateLock(target, [&] {
+                    target->fex_hle_sigusr1_delivery_in_progress = false;
+                    if (target->fex_hle_dispatch_depth == 0) {
+                        invalid_depth = true;
+                        dispatch_depth = 0;
+                        return false;
+                    }
+                    dispatch_depth = target->fex_hle_dispatch_depth;
+                    if (safe_point_result !=
+                        MonoSignalSafePointResult::HandledContinue) {
+                        return false;
+                    }
+                    if (!HasMonoSuspendSigusr1PendingLocked(target)) {
+                        return false;
+                    }
+                    target->fex_hle_sigusr1_delivery_in_progress = true;
+                    return true;
+                });
+            if (invalid_depth) {
+                return -1;
+            }
+            if (!redrain_pending_signal) {
+                break;
+            }
+            safe_point_result =
+                RunPendingMonoSuspendSigusr1AtSafePoint(target, nullptr);
+        }
+    }
+    static std::atomic_int log_budget{128};
+    if (log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
+        __android_log_print(
+            safe_point_result == MonoSignalSafePointResult::HandledContinue
+                ? ANDROID_LOG_INFO
+                : ANDROID_LOG_WARN,
+            "LSX4Mutex",
+            "[EXECUTOR_MONO_FEX_HLE_SAFEPOINT] action=enter-drain target=%p "
+            "targetName=%s result=%d depth=%u",
+            target, PthreadName(target), static_cast<int>(safe_point_result), dispatch_depth);
+    }
+    return static_cast<int>(dispatch_depth);
+}
+
+extern "C" int
+executor_live_mono_try_mark_pending_sigusr1_for_fex_hle_thread(void* guest_thread) {
+    auto* const target = static_cast<Pthread*>(guest_thread);
+    if (target == nullptr) {
+        return 0;
+    }
+
+    bool notify_waiter = false;
+    bool delivery_in_progress = false;
+    bool coalesced_with_pending = false;
+    u32 dispatch_depth = 0;
+    {
+        // This function is called only after the caller has proved committed
+        // FEX signal ownership.  Give this Mono kernel SIGUSR1 one owner even
+        // when the target is currently in guest code: the next first HLE entry
+        // consumes it before invoking native code, while an already-published
+        // HLE dispatch consumes it from its wait/leave safe-point.
+        std::scoped_lock lock(g_mono_suspend_pending_signal_lock);
+        const auto state_lock = LockFexHleTargetStateForSignal(target);
+        if (ExecutorFexHleAtomicStateEnabled()) [[likely]] {
+            dispatch_depth = target->fex_hle_atomic_depth.load(std::memory_order_acquire);
+            const u32 flags = target->fex_hle_atomic_flags.load(std::memory_order_acquire);
+            delivery_in_progress = (flags & FexHleSigusr1DeliveryBit) != 0;
+        } else {
+            dispatch_depth = target->fex_hle_dispatch_depth;
+            delivery_in_progress = target->fex_hle_sigusr1_delivery_in_progress;
+        }
+        // PS4 standard-signal semantics permit one pending instance while the
+        // previous handler is executing.  The canonical set naturally
+        // coalesces additional sends, but Delivery must not erase the first
+        // follow-up suspend request.
+        const auto [it, inserted] = g_mono_suspend_pending_sigusr1.insert(target);
+        (void)it;
+        SetFexHleSigusr1PendingLocked(target);
+        notify_waiter = inserted;
+        coalesced_with_pending = !inserted;
+    }
+    if (notify_waiter && executor_live_mono_notify_pending_signal_waiter != nullptr) {
+        executor_live_mono_notify_pending_signal_waiter(target);
+    }
+    static std::atomic_int log_budget{128};
+    if (log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
+        __android_log_print(
+            ANDROID_LOG_INFO, "LSX4Mutex",
+            "[EXECUTOR_MONO_FEX_HLE_SAFEPOINT] action=mark target=%p targetName=%s "
+            "depth=%u delivery=%d coalesced=%d",
+            target, PthreadName(target), dispatch_depth, delivery_in_progress ? 1 : 0,
+            coalesced_with_pending ? 1 : 0);
+    }
+    return 1;
+}
+
+extern "C" int executor_live_mono_fex_hle_dispatch_leave(void* guest_thread) {
+    auto* const target = static_cast<Pthread*>(guest_thread);
+    if (target == nullptr) {
+        return 0;
+    }
+
+    struct LeavePreparation {
+        int direct_result;
+        bool drain_pending_signal;
+    };
+    LeavePreparation preparation{};
+    if (ExecutorFexHleAtomicStateEnabled()) [[likely]] {
+        u32 observed_depth = target->fex_hle_atomic_depth.load(std::memory_order_acquire);
+        for (;;) {
+            if (observed_depth == 0) {
+                preparation = {-1, false};
+                break;
+            }
+            if (observed_depth > 1) {
+                if (target->fex_hle_atomic_depth.compare_exchange_weak(
+                        observed_depth, observed_depth - 1, std::memory_order_acq_rel,
+                        std::memory_order_acquire)) {
+                    preparation = {static_cast<int>(observed_depth - 1), false};
+                    break;
+                }
+                continue;
+            }
+            u32 flags = target->fex_hle_atomic_flags.load(std::memory_order_acquire);
+            bool claimed_delivery = false;
+            while ((flags & FexHleSigusr1PendingBit) != 0 &&
+                   (flags & FexHleSigusr1DeliveryBit) == 0) {
+                const u32 desired = flags | FexHleSigusr1DeliveryBit;
+                if (target->fex_hle_atomic_flags.compare_exchange_weak(
+                        flags, desired, std::memory_order_acq_rel,
+                        std::memory_order_acquire)) {
+                    claimed_delivery = true;
+                    break;
+                }
+            }
+            if (claimed_delivery || (flags & FexHleSigusr1DeliveryBit) != 0) {
+                preparation = {0, true};
+                break;
+            }
+            u32 expected_depth = 1;
+            if (target->fex_hle_atomic_depth.compare_exchange_weak(
+                    expected_depth, 0, std::memory_order_acq_rel,
+                    std::memory_order_acquire)) {
+                preparation = {0, false};
+                break;
+            }
+            observed_depth = expected_depth;
+        }
+    } else {
+        preparation = WithFexHleDispatchStateLock(target, [&] {
+            if (target->fex_hle_dispatch_depth == 0) {
+                return LeavePreparation{-1, false};
+            }
+            if (target->fex_hle_dispatch_depth > 1) {
+                return LeavePreparation{
+                    static_cast<int>(--target->fex_hle_dispatch_depth), false};
+            }
+
+            const bool drain_pending_signal = HasMonoSuspendSigusr1PendingLocked(target);
+            if (!drain_pending_signal) {
+                // The zero transition is atomic with both a sender's local mark and
+                // the next first-entry check.  A later signal remains locally owned
+                // and cannot be stranded in the FEX backend while native HLE runs.
+                target->fex_hle_dispatch_depth = 0;
+                return LeavePreparation{0, false};
+            }
+            target->fex_hle_sigusr1_delivery_in_progress = true;
+            return LeavePreparation{0, true};
+        });
+    }
+    if (!preparation.drain_pending_signal) {
+        return preparation.direct_result;
+    }
+
+    // Keep depth at one while the existing pending safe-point runs.  Mono's
+    // guest handler can itself enter HLE; such a nested dispatch becomes depth
+    // two and returns to one without recursively draining the same SIGUSR1.
+    MonoSignalSafePointResult safe_point_result =
+        RunPendingMonoSuspendSigusr1AtSafePoint(target, nullptr);
+
+    if (ExecutorFexHleAtomicStateEnabled()) [[likely]] {
+        for (;;) {
+            // Finish never clears Pending: consume owns it and a failed-handler
+            // requeue which arrived during delivery must survive this transition.
+            target->fex_hle_atomic_flags.fetch_and(
+                ~FexHleSigusr1DeliveryBit, std::memory_order_acq_rel);
+            const u32 previous_depth = target->fex_hle_atomic_depth.fetch_sub(
+                1, std::memory_order_acq_rel);
+            if (previous_depth == 0) {
+                target->fex_hle_atomic_depth.fetch_add(1, std::memory_order_acq_rel);
+                return -1;
+            }
+            if (safe_point_result != MonoSignalSafePointResult::HandledContinue) {
+                // Deferred delivery remains pending after this boundary closes.
+                // The next first HLE entry is the next eligible safe-point.
+                break;
+            }
+
+            // Delivery and depth are intentionally separate lock-free words.  A
+            // sender may therefore publish a standard PS4 signal after Delivery
+            // is cleared but before this leave publishes depth zero.  That sender
+            // observed an active HLE boundary, so the boundary must not strand its
+            // signal in guest code.  Reclaim depth zero only when Pending proves
+            // that exact close-window race; a signal published after the zero
+            // transition remains owned by the next first HLE entry.
+            u32 flags = target->fex_hle_atomic_flags.load(std::memory_order_acquire);
+            if ((flags & FexHleSigusr1PendingBit) == 0) {
+                break;
+            }
+            u32 expected_zero = 0;
+            if (!target->fex_hle_atomic_depth.compare_exchange_strong(
+                    expected_zero, 1, std::memory_order_acq_rel,
+                    std::memory_order_acquire)) {
+                break;
+            }
+
+            bool claimed_delivery = false;
+            while ((flags & FexHleSigusr1PendingBit) != 0 &&
+                   (flags & FexHleSigusr1DeliveryBit) == 0) {
+                const u32 desired = flags | FexHleSigusr1DeliveryBit;
+                if (target->fex_hle_atomic_flags.compare_exchange_weak(
+                        flags, desired, std::memory_order_acq_rel,
+                        std::memory_order_acquire)) {
+                    claimed_delivery = true;
+                    break;
+                }
+            }
+            if (!claimed_delivery) {
+                const u32 reclaimed_depth = target->fex_hle_atomic_depth.fetch_sub(
+                    1, std::memory_order_acq_rel);
+                if (reclaimed_depth == 0) {
+                    target->fex_hle_atomic_depth.fetch_add(1, std::memory_order_acq_rel);
+                    return -1;
+                }
+                break;
+            }
+
+            safe_point_result =
+                RunPendingMonoSuspendSigusr1AtSafePoint(target, nullptr);
+        }
+    } else {
+        for (;;) {
+            bool invalid_depth = false;
+            const bool redrain_pending_signal =
+                WithFexHleDispatchStateLock(target, [&] {
+                    target->fex_hle_sigusr1_delivery_in_progress = false;
+                    if (target->fex_hle_dispatch_depth == 0) {
+                        invalid_depth = true;
+                        return false;
+                    }
+                    if (safe_point_result !=
+                        MonoSignalSafePointResult::HandledContinue) {
+                        --target->fex_hle_dispatch_depth;
+                        return false;
+                    }
+                    if (HasMonoSuspendSigusr1PendingLocked(target)) {
+                        target->fex_hle_sigusr1_delivery_in_progress = true;
+                        return true;
+                    }
+                    --target->fex_hle_dispatch_depth;
+                    return false;
+                });
+            if (invalid_depth) {
+                return -1;
+            }
+            if (!redrain_pending_signal) {
+                break;
+            }
+            safe_point_result =
+                RunPendingMonoSuspendSigusr1AtSafePoint(target, nullptr);
+        }
+    }
+    static std::atomic_int log_budget{128};
+    if (log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
+        __android_log_print(
+            safe_point_result == MonoSignalSafePointResult::HandledContinue
+                ? ANDROID_LOG_INFO
+                : ANDROID_LOG_WARN,
+            "LSX4Mutex",
+            "[EXECUTOR_MONO_FEX_HLE_SAFEPOINT] action=leave-drain target=%p "
+            "targetName=%s result=%d depth=0",
+            target, PthreadName(target), static_cast<int>(safe_point_result));
+    }
+    return 0;
 }
 
 static void RecordMutexWaitSnapshot(Pthread* waiter, PthreadMutex* waiting_on, void* guest_cell,
@@ -1661,7 +2310,7 @@ static int QueueMonoSuspendSigusr1(Pthread* target) {
             return 0;
         }
         const int native_sig = OrbisToNativeSignal(POSIX_SIGUSR1);
-        const int native_rc = pthread_kill(pthr, native_sig);
+        const int native_rc = pthread_kill((pthread_t)pthr, native_sig);
         if (native_rc != 0) {
             MarkMonoSuspendSigusr1Pending(target);
         }
@@ -2152,7 +2801,7 @@ static void TraceUnityMutex(const char* op, PthreadMutexT* guest, PthreadMutex* 
 
 static void TraceFiosDeferredWakeRelease(PthreadMutex* mutex, Pthread* wake_thread,
                                          bool deferred) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (!deferred) {
         return;
     }
@@ -2491,7 +3140,7 @@ static int ScanGuestStackReturns(std::uint64_t rsp, std::uint64_t* out, int max_
         const std::uint64_t addr = rsp + static_cast<std::uint64_t>(i) * 8;
         const std::uint64_t page = addr & ~(ps - 1ull);
         if (page != checked_page) {
-            if (::mincore(reinterpret_cast<void*>(page), ps, &vec) != 0) {
+            if (LSX4_HOST_MINCORE(reinterpret_cast<void*>(page), ps, &vec) != 0) {
                 break;
             }
             checked_page = page;
@@ -2553,7 +3202,11 @@ extern "C" void executor_live_dump_unity_thread_rips(const char* reason, int pul
                          fex_host, sizeof(fex_host));
         }
         if (rc != 0 && regs_by_tid_fn != nullptr) {
+            #if defined(LSX4_APPLE_RUNTIME)
+            const auto host_tid = Lsx4::Apple::HostThreadId(reinterpret_cast<pthread_t>(thread->native_thr.GetHandle()));
+#else
             const pid_t host_tid = pthread_gettid_np(thread->native_thr.GetHandle());
+#endif
             if (host_tid > 0) {
                 rc = regs_by_tid_fn(host_tid, &rip, &rsp, &rbp, &fex_tid, fex_host,
                                     sizeof(fex_host));
@@ -2637,8 +3290,12 @@ extern "C" void executor_live_dump_unity_thread_rips(const char* reason, int pul
 
 static void TraceLiveStuckMutexOwner(const char* op, PthreadMutexT* guest, PthreadMutex* native,
                                      s32 ret) {
-    if (ret != POSIX_EBUSY || native == nullptr || native->m_owner == nullptr ||
-        g_curthread == nullptr || g_curthread->name != "Game:Main") {
+    if (ret != POSIX_EBUSY || native == nullptr || g_curthread == nullptr ||
+        g_curthread->name != "Game:Main") {
+        return;
+    }
+    Pthread* const owner = native->m_owner;
+    if (owner == nullptr) {
         return;
     }
     static const bool enabled = std::getenv("EXECUTOR_TRACE_LIVE_MUTEX_OWNER") != nullptr ||
@@ -2651,7 +3308,7 @@ static void TraceLiveStuckMutexOwner(const char* op, PthreadMutexT* guest, Pthre
     if (guest_addr < 0x200000000ULL || guest_addr >= 0x300000000ULL) {
         return;
     }
-    const auto& owner_name = native->m_owner->name;
+    const auto& owner_name = owner->name;
     if (owner_name.find("Unity") == std::string::npos) {
         return;
     }
@@ -2692,9 +3349,9 @@ static void TraceLiveStuckMutexOwner(const char* op, PthreadMutexT* guest, Pthre
                         "[EXECUTOR_LIVE_MUTEX_OWNER_STUCK] op=%s count=%d guest=%p native=%p "
                         "ret=%d owner=%p ownerName=%s ownerState=%s ownerTid=%ld "
                         "ownerHostTid=%ld cur=%p curName=%s",
-                        op ? op : "?", count, guest, native, ret, native->m_owner,
-                        PthreadName(native->m_owner), PthreadStateName(native->m_owner),
-                        PthreadGuestTid(native->m_owner), native->m_owner_host_tid,
+                        op ? op : "?", count, guest, native, ret, owner,
+                        PthreadName(owner), PthreadStateName(owner),
+                        PthreadGuestTid(owner), native->m_owner_host_tid,
                         CurrentMutexThread(),
                         g_curthread ? g_curthread->name.c_str() : "<no-gcurthread>");
     __android_log_print(ANDROID_LOG_WARN, "LSX4Mutex",
@@ -2705,7 +3362,7 @@ static void TraceLiveStuckMutexOwner(const char* op, PthreadMutexT* guest, Pthre
                         owner_name == "UnityPreload" ? 1 : 0, guest, native);
     if (owner_name == "UnityPreload") {
         TraceLiveUnityPreloadActiveWorkItem(
-            count, reinterpret_cast<u64>(native->m_owner->arg), static_cast<u64>(guest_addr),
+            count, reinterpret_cast<u64>(owner->arg), static_cast<u64>(guest_addr),
             false);
     }
     if (auto* worker_regs_fn = ResolveGuestThreadRegsByPthread()) {
@@ -2750,7 +3407,7 @@ static void TraceLiveStuckMutexOwner(const char* op, PthreadMutexT* guest, Pthre
         u64 owner_rbp = 0;
         long fex_tid = 0;
         char fex_host_name[32]{};
-        const auto owner_pthread = native->m_owner->native_thr.GetHandle();
+        const auto owner_pthread = owner->native_thr.GetHandle();
         const int pc_rc = get_guest_thread_regs(owner_pthread, &owner_rip, &owner_rsp, &owner_rbp,
                                                 &fex_tid, fex_host_name, sizeof(fex_host_name));
         const std::string owner_symbol = SymbolizeOwnerPcForLog(owner_rip);
@@ -2758,7 +3415,7 @@ static void TraceLiveStuckMutexOwner(const char* op, PthreadMutexT* guest, Pthre
             ANDROID_LOG_WARN, "LSX4Native",
             "[EXECUTOR_LIVE_MUTEX_OWNER_PC] count=%d rc=%d ownerName=%s pthread=0x%zx "
             "fexTid=%ld fexHost=%s rip=0x%llx rsp=0x%llx rbp=0x%llx ebootOff=0x%llx %s",
-            count, pc_rc, PthreadName(native->m_owner),
+            count, pc_rc, PthreadName(owner),
             static_cast<std::size_t>(owner_pthread), fex_tid,
             fex_host_name[0] ? fex_host_name : "<none>",
             static_cast<unsigned long long>(owner_rip),
@@ -2823,7 +3480,7 @@ static void TraceLiveStuckMutexOwner(const char* op, PthreadMutexT* guest, Pthre
                     const u64 cache_scan_key = GuestReadQword(EbootBase + 0x28b9699ULL);
                     const u64 cache_scan_next = GuestReadQword(EbootBase + 0x28b96a1ULL);
                     const u64 cache_lock = GuestReadQword(EbootBase + 0x28ab908ULL);
-                    const u64 owner_arg = reinterpret_cast<u64>(native->m_owner->arg);
+                    const u64 owner_arg = reinterpret_cast<u64>(owner->arg);
                     const u64 active_item = GuestReadQword(owner_arg + 0xc8);
                     const u64 active_item_q40 = GuestReadQword(active_item + 0x40);
                     const u64 active_item_q50 = GuestReadQword(active_item + 0x50);
@@ -2869,7 +3526,7 @@ static void TraceLiveStuckMutexOwner(const char* op, PthreadMutexT* guest, Pthre
         u64 owner_rbp = 0;
         long fex_tid = 0;
         char fex_host_name[32]{};
-        const auto owner_pthread = native->m_owner->native_thr.GetHandle();
+        const auto owner_pthread = owner->native_thr.GetHandle();
         const int pc_rc = get_guest_thread_regs(owner_pthread, &owner_rip, &owner_rsp, &owner_rbp,
                                                 &fex_tid, fex_host_name, sizeof(fex_host_name));
         const std::string owner_symbol = SymbolizeOwnerPcForLog(owner_rip);
@@ -2877,7 +3534,7 @@ static void TraceLiveStuckMutexOwner(const char* op, PthreadMutexT* guest, Pthre
             ANDROID_LOG_WARN, "LSX4Native",
             "[EXECUTOR_LIVE_MUTEX_OWNER_PC] count=%d rc=%d ownerName=%s pthread=0x%zx "
             "fexTid=%ld fexHost=%s rip=0x%llx rsp=0x%llx rbp=0x%llx ebootOff=0x%llx %s",
-            count, pc_rc, PthreadName(native->m_owner),
+            count, pc_rc, PthreadName(owner),
             static_cast<std::size_t>(owner_pthread), fex_tid,
             fex_host_name[0] ? fex_host_name : "<none>",
             static_cast<unsigned long long>(owner_rip),
@@ -2963,7 +3620,7 @@ static void TraceLiveStuckMutexOwner(const char* op, PthreadMutexT* guest, Pthre
         }
     }
     if (dump_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
-        const u64 owner_arg = reinterpret_cast<u64>(native->m_owner->arg);
+        const u64 owner_arg = reinterpret_cast<u64>(owner->arg);
         const u64 guest_base = static_cast<u64>(guest_addr);
         if (owner_name == "UnityPreload") {
             TraceLiveUnityPreloadActiveWorkItem(count, owner_arg, guest_base, true);
@@ -2972,7 +3629,7 @@ static void TraceLiveStuckMutexOwner(const char* op, PthreadMutexT* guest, Pthre
                             "[EXECUTOR_LIVE_UNITY_JOB_ARG] count=%d ownerName=%s arg=0x%llx "
                             "mutex=0x%llx delta=0x%llx q0=0x%llx q1=0x%llx q2=0x%llx "
                             "q3=0x%llx q4=0x%llx q5=0x%llx q6=0x%llx q7=0x%llx",
-                            count, PthreadName(native->m_owner),
+                            count, PthreadName(owner),
                             static_cast<unsigned long long>(owner_arg),
                             static_cast<unsigned long long>(guest_base),
                             static_cast<unsigned long long>(
@@ -3017,14 +3674,14 @@ static s32 RejectInvalidGuestMutexCell(const char*, PthreadMutexT*) {
 #endif
 
 static Pthread* CurrentMutexThread() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     return CurrentOrFallbackPthread();
 #else
     return g_curthread;
 #endif
 }
 
-#ifndef __ANDROID__
+#if !defined(__ANDROID__) && !defined(LSX4_APPLE_RUNTIME)
 static bool PcOracleMonoSyncEnabled() {
     const char* value = std::getenv("EXECUTOR_PC_ORACLE_MONO_SYNC");
     return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
@@ -3104,7 +3761,7 @@ static bool IsOwnedByCurrentHostThread(const PthreadMutex*) {
 }
 #endif
 
-#ifndef __ANDROID__
+#if !defined(__ANDROID__) && !defined(LSX4_APPLE_RUNTIME)
 static void TraceMutexInvalidCellState(const char*, PthreadMutexT*, PthreadMutex*, const char*) {}
 static void RecordMutexLifecycle(const char*, PthreadMutexT*, PthreadMutex*, PthreadMutex*) {}
 #endif
@@ -3222,7 +3879,7 @@ s32 PS4_SYSV_ABI posix_pthread_mutex_init(PthreadMutexT* mutex,
     }
     const PthreadMutexAttr* resolved_attr = mutex_attr ? *mutex_attr : nullptr;
     const s32 ret = MutexInit(mutex, resolved_attr, nullptr);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     static std::atomic_int audit_budget{128};
     if (audit_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
         __android_log_print(ANDROID_LOG_INFO, "LSX4Mutex",
@@ -3243,7 +3900,7 @@ s32 PS4_SYSV_ABI posix_pthread_mutex_init_for_mono(PthreadMutexT* mutex,
         return ret;
     }
     const s32 ret = MutexInit(mutex, mutex_attr ? *mutex_attr : nullptr, "pthread_mutex_init_for_mono");
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     static std::atomic_int log_budget{64};
     if (log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
         __android_log_print(ANDROID_LOG_INFO, "LSX4Mutex",
@@ -3266,7 +3923,7 @@ s32 PS4_SYSV_ABI scePthreadMutexInit(PthreadMutexT* mutex, const PthreadMutexAtt
     return MutexInit(mutex, mutex_attr ? *mutex_attr : nullptr, name);
 }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 static void RetireDestroyedGuestMutex(PthreadMutex* m) {
     if (m == nullptr) {
         return;
@@ -3295,7 +3952,7 @@ s32 PS4_SYSV_ABI posix_pthread_mutex_destroy(PthreadMutexT* mutex) {
     }
     RecordMutexLifecycle("destroy", mutex, m, THR_MUTEX_DESTROYED);
     *mutex = THR_MUTEX_DESTROYED;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     RetireDestroyedGuestMutex(m);
 #else
     delete m;
@@ -3373,10 +4030,10 @@ s32 PthreadMutex::Lock(const OrbisKernelTimespec* abstime, u64 usec, void* guest
         while (count--) {
             if (m_lock.try_lock()) {
                 m_owner = curthread;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         ExecutorNoteGuestMutexAcquired(this);
 #endif
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                 m_owner_host_tid =
                     ExecutorMutexHotTraceEnabled() ? CurrentHostTid() : 0;
 #endif
@@ -3390,10 +4047,10 @@ s32 PthreadMutex::Lock(const OrbisKernelTimespec* abstime, u64 usec, void* guest
             std::this_thread::yield();
             if (m_lock.try_lock()) {
                 m_owner = curthread;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         ExecutorNoteGuestMutexAcquired(this);
 #endif
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                 m_owner_host_tid =
                     ExecutorMutexHotTraceEnabled() ? CurrentHostTid() : 0;
 #endif
@@ -3404,8 +4061,10 @@ s32 PthreadMutex::Lock(const OrbisKernelTimespec* abstime, u64 usec, void* guest
 
     s32 ret = 0;
     if (abstime == nullptr) {
-#ifdef __ANDROID__
-        if (!ExecutorAlertableMutexPollingEnabled()) {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        const ExecutorAlertableMutexPollingMode alertable_mode =
+            ExecutorAlertableMutexPollingModeFor(curthread);
+        if (alertable_mode == ExecutorAlertableMutexPollingMode::None) {
             const bool record_stall = ExecutorStallMutexLedgerEnabled();
             if (record_stall) {
                 RecordMutexWaitSnapshot(curthread, this, guest_cell, m_owner);
@@ -3414,93 +4073,106 @@ s32 PthreadMutex::Lock(const OrbisKernelTimespec* abstime, u64 usec, void* guest
             if (record_stall) {
                 EraseMutexWaitSnapshot(curthread, this);
             }
-        } else {
-            const auto wait_start = std::chrono::steady_clock::now();
-            const bool light_oracle = ExecutorLightOracleMode();
-            auto next_log = wait_start + (light_oracle ? std::chrono::seconds(5)
-                                                       : std::chrono::milliseconds(100));
-            auto next_unitypreload_signal_check = wait_start;
-            bool dumped_once = false;
-            RecordMutexWaitSnapshot(curthread, this, guest_cell, m_owner);
-            while (!m_lock.try_lock_for(std::chrono::milliseconds(1))) {
+        } else if (!m_lock.try_lock()) {
+            // Preserve the uncontended mutex fast path.  The bounded wait is
+            // paid only after a committed-FEX HLE target proves real
+            // contention and therefore needs an alertable target-thread safe
+            // point while parked.
+            if (alertable_mode == ExecutorAlertableMutexPollingMode::CommittedFexHle) {
+                while (!m_lock.try_lock_for(std::chrono::milliseconds(1))) {
+                    (void)RunPendingMonoSuspendSigusr1AtSafePoint(curthread, guest_cell);
+                }
+            } else {
+                const auto wait_start = std::chrono::steady_clock::now();
+                const bool light_oracle = ExecutorLightOracleMode();
+                auto next_log = wait_start + (light_oracle ? std::chrono::seconds(5)
+                                                           : std::chrono::milliseconds(100));
+                auto next_unitypreload_signal_check = wait_start;
+                bool dumped_once = false;
                 RecordMutexWaitSnapshot(curthread, this, guest_cell, m_owner);
-                (void)RunPendingMonoSuspendSigusr1AtSafePoint(curthread, guest_cell);
-                const auto now = std::chrono::steady_clock::now();
-                if (now >= next_unitypreload_signal_check) {
-                    const bool signaled_owner =
-                        SignalMonoSuspendForUnityPreloadBlockingLock(guest_cell, this);
-                    if (signaled_owner) {
-                        static std::atomic_int log_budget{64};
-                        if (log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
-                            __android_log_print(
-                                ANDROID_LOG_WARN, "LSX4Mutex",
-                                "[EXECUTOR_MONO_MUTEX_SIGNAL_ASSIST] lock_wait_signal_owner "
-                                "guest=%p native=%p owner=%p ownerName=%s cur=%p thread=%s tid=%ld",
-                                guest_cell, this, m_owner, PthreadName(m_owner), curthread,
-                                g_curthread ? g_curthread->name.c_str() : "<no-gcurthread>",
-                                static_cast<long>(syscall(__NR_gettid)));
+                while (!m_lock.try_lock_for(std::chrono::milliseconds(1))) {
+                    RecordMutexWaitSnapshot(curthread, this, guest_cell, m_owner);
+                    (void)RunPendingMonoSuspendSigusr1AtSafePoint(curthread, guest_cell);
+                    const auto now = std::chrono::steady_clock::now();
+                    if (now >= next_unitypreload_signal_check) {
+                        const bool signaled_owner =
+                            SignalMonoSuspendForUnityPreloadBlockingLock(guest_cell, this);
+                        if (signaled_owner) {
+                            static std::atomic_int log_budget{64};
+                            if (log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
+                                __android_log_print(
+                                    ANDROID_LOG_WARN, "LSX4Mutex",
+                                    "[EXECUTOR_MONO_MUTEX_SIGNAL_ASSIST] lock_wait_signal_owner "
+                                    "guest=%p native=%p owner=%p ownerName=%s cur=%p thread=%s "
+                                    "tid=%ld",
+                                    guest_cell, this, m_owner, PthreadName(m_owner), curthread,
+                                    g_curthread ? g_curthread->name.c_str() : "<no-gcurthread>",
+                                    LSX4_CURRENT_HOST_TID());
+                            }
                         }
+                        next_unitypreload_signal_check = now + std::chrono::milliseconds(10);
                     }
-                    next_unitypreload_signal_check = now + std::chrono::milliseconds(10);
-                }
-                if (now >= next_log) {
-                    const auto elapsed_ms =
-                        std::chrono::duration_cast<std::chrono::milliseconds>(now - wait_start)
-                            .count();
-                    __android_log_print(
-                        ANDROID_LOG_WARN, "LSX4Mutex",
-                        "[EXECUTOR_MUTEX_WAIT_STUCK] thread=%s guest=%p native=%p elapsedMs=%lld "
-                        "owner=%p ownerName=%s ownerState=%s ownerTid=%ld ownerHostTid=%ld "
-                        "cur=%p curTid=%ld flags=0x%x type=%u count=%d hostTid=%ld",
-                        g_curthread ? g_curthread->name.c_str() : "<no-gcurthread>", guest_cell,
-                        this, static_cast<long long>(elapsed_ms), m_owner, PthreadName(m_owner),
-                        PthreadStateName(m_owner), PthreadGuestTid(m_owner), m_owner_host_tid,
-                        curthread, PthreadGuestTid(curthread), static_cast<u32>(m_flags),
-                        static_cast<u32>(Type()), m_count, CurrentHostTid());
-                    const auto guest_addr = reinterpret_cast<std::uintptr_t>(guest_cell);
-                    const bool force_runtime_owner_pc =
-                        light_oracle && (IsLiveMonoRuntimeMutexCell(guest_cell) ||
-                                         (guest_addr == 0x802898668ULL &&
-                                          ThreadNameContains(curthread, "UnityGfxDeviceWorker")));
-                    if ((!light_oracle || force_runtime_owner_pc) &&
-                        (!dumped_once || force_runtime_owner_pc)) {
-                        dumped_once = true;
-                        if (auto* get_guest_thread_regs = ResolveGuestThreadRegsByPthread()) {
-                            u64 rip = 0;
-                            u64 rsp = 0;
-                            u64 rbp = 0;
-                            long fex_tid = 0;
-                            char fex_host_name[32]{};
-                            const auto cur_pthread =
-                                g_curthread ? g_curthread->native_thr.GetHandle() : 0;
-                            const int pc_rc =
-                                get_guest_thread_regs(cur_pthread, &rip, &rsp, &rbp, &fex_tid,
-                                                      fex_host_name, sizeof(fex_host_name));
-                            const std::string symbol = SymbolizeOwnerPcForLog(rip);
-                            __android_log_print(
-                                ANDROID_LOG_WARN, "LSX4Mutex",
-                                "[EXECUTOR_MUTEX_WAIT_PC] thread=%s guest=%p native=%p rc=%d "
-                                "pthread=0x%zx fexTid=%ld fexHost=%s rip=0x%llx rsp=0x%llx "
-                                "rbp=0x%llx %s",
-                                g_curthread ? g_curthread->name.c_str() : "<no-gcurthread>",
-                                guest_cell, this, pc_rc, static_cast<std::size_t>(cur_pthread),
-                                fex_tid, fex_host_name[0] ? fex_host_name : "<none>",
-                                static_cast<unsigned long long>(rip),
-                                static_cast<unsigned long long>(rsp),
-                                static_cast<unsigned long long>(rbp), symbol.c_str());
+                    if (now >= next_log) {
+                        const auto elapsed_ms =
+                            std::chrono::duration_cast<std::chrono::milliseconds>(now - wait_start)
+                                .count();
+                        __android_log_print(
+                            ANDROID_LOG_WARN, "LSX4Mutex",
+                            "[EXECUTOR_MUTEX_WAIT_STUCK] thread=%s guest=%p native=%p "
+                            "elapsedMs=%lld "
+                            "owner=%p ownerName=%s ownerState=%s ownerTid=%ld ownerHostTid=%ld "
+                            "cur=%p curTid=%ld flags=0x%x type=%u count=%d hostTid=%ld",
+                            g_curthread ? g_curthread->name.c_str() : "<no-gcurthread>", guest_cell,
+                            this, static_cast<long long>(elapsed_ms), m_owner, PthreadName(m_owner),
+                            PthreadStateName(m_owner), PthreadGuestTid(m_owner), m_owner_host_tid,
+                            curthread, PthreadGuestTid(curthread), static_cast<u32>(m_flags),
+                            static_cast<u32>(Type()), m_count, CurrentHostTid());
+                        const auto guest_addr = reinterpret_cast<std::uintptr_t>(guest_cell);
+                        const bool force_runtime_owner_pc =
+                            light_oracle &&
+                            (IsLiveMonoRuntimeMutexCell(guest_cell) ||
+                             (guest_addr == 0x802898668ULL &&
+                              ThreadNameContains(curthread, "UnityGfxDeviceWorker")));
+                        if ((!light_oracle || force_runtime_owner_pc) &&
+                            (!dumped_once || force_runtime_owner_pc)) {
+                            dumped_once = true;
+                            if (auto* get_guest_thread_regs = ResolveGuestThreadRegsByPthread()) {
+                                u64 rip = 0;
+                                u64 rsp = 0;
+                                u64 rbp = 0;
+                                long fex_tid = 0;
+                                char fex_host_name[32]{};
+                                const auto cur_pthread =
+                                    g_curthread ? g_curthread->native_thr.GetHandle() : 0;
+                                const int pc_rc =
+                                    get_guest_thread_regs(cur_pthread, &rip, &rsp, &rbp, &fex_tid,
+                                                          fex_host_name, sizeof(fex_host_name));
+                                const std::string symbol = SymbolizeOwnerPcForLog(rip);
+                                __android_log_print(
+                                    ANDROID_LOG_WARN, "LSX4Mutex",
+                                    "[EXECUTOR_MUTEX_WAIT_PC] thread=%s guest=%p native=%p rc=%d "
+                                    "pthread=0x%zx fexTid=%ld fexHost=%s rip=0x%llx rsp=0x%llx "
+                                    "rbp=0x%llx %s",
+                                    g_curthread ? g_curthread->name.c_str() : "<no-gcurthread>",
+                                    guest_cell, this, pc_rc, static_cast<std::size_t>(cur_pthread),
+                                    fex_tid, fex_host_name[0] ? fex_host_name : "<none>",
+                                    static_cast<unsigned long long>(rip),
+                                    static_cast<unsigned long long>(rsp),
+                                    static_cast<unsigned long long>(rbp), symbol.c_str());
+                            }
+                            if (m_owner != nullptr) {
+                                TraceLiveMonoRuntimeMutexOwnerPc("wait_stuck_owner", 1, m_owner,
+                                                                 force_runtime_owner_pc,
+                                                                 m_owner_host_tid);
+                            }
                         }
-                        if (m_owner != nullptr) {
-                            TraceLiveMonoRuntimeMutexOwnerPc("wait_stuck_owner", 1, m_owner,
-                                                             force_runtime_owner_pc,
-                                                             m_owner_host_tid);
-                        }
+                        next_log = now + (light_oracle ? std::chrono::seconds(5)
+                                                       : std::chrono::seconds(1));
                     }
-                    next_log =
-                        now + (light_oracle ? std::chrono::seconds(5) : std::chrono::seconds(1));
+                    std::this_thread::yield();
                 }
-                std::this_thread::yield();
+                ClearMutexWaitSnapshot(curthread, this);
             }
-            ClearMutexWaitSnapshot(curthread, this);
         }
 #else
         m_lock.lock();
@@ -3524,10 +4196,10 @@ s32 PthreadMutex::Lock(const OrbisKernelTimespec* abstime, u64 usec, void* guest
     }
     if (ret == 0) {
         m_owner = curthread;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         ExecutorNoteGuestMutexAcquired(this);
 #endif
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         m_owner_host_tid =
             ExecutorMutexHotTraceEnabled() ? CurrentHostTid() : 0;
 #endif
@@ -3543,10 +4215,10 @@ s32 PthreadMutex::TryLock() {
     const s32 ret = m_lock.try_lock() ? 0 : POSIX_EBUSY;
     if (ret == 0) {
         m_owner = curthread;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         ExecutorNoteGuestMutexAcquired(this);
 #endif
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         m_owner_host_tid =
             ExecutorMutexHotTraceEnabled() ? CurrentHostTid() : 0;
 #endif
@@ -3556,14 +4228,14 @@ s32 PthreadMutex::TryLock() {
 
 s32 PS4_SYSV_ABI posix_pthread_mutex_trylock(PthreadMutexT* mutex) {
     CHECK_AND_INIT_MUTEX
-#ifndef __ANDROID__
+#if !defined(__ANDROID__) && !defined(LSX4_APPLE_RUNTIME)
     const void* pc_oracle_return = __builtin_return_address(0);
     PcOracleMutexLog("trylock_enter", mutex, *mutex, 0, pc_oracle_return);
 #else
     TraceMonoRuntimeMutexLedger("trylock", "enter", mutex, *mutex);
 #endif
     s32 ret = (*mutex)->TryLock();
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     const bool mono_abba_signal_contract = IsMonoAbbaPcOracleSignalContractEnabled();
     if (ret == 0 && mono_abba_signal_contract) {
         ClearUnityPreloadControlSignalState(mutex);
@@ -3596,7 +4268,7 @@ s32 PS4_SYSV_ABI posix_pthread_mutex_trylock(PthreadMutexT* mutex) {
                                 "native=%p owner=%p cur=%p thread=%s tid=%ld",
                                 mutex, mp, mp ? mp->m_owner : nullptr, CurrentMutexThread(),
                                 g_curthread ? g_curthread->name.c_str() : "<no-gcurthread>",
-                                static_cast<long>(syscall(__NR_gettid)));
+                                LSX4_CURRENT_HOST_TID());
         }
     }
     TraceUnityMutex("trylock", mutex, *mutex, ret);
@@ -3604,27 +4276,27 @@ s32 PS4_SYSV_ABI posix_pthread_mutex_trylock(PthreadMutexT* mutex) {
     TraceUnexpectedMutexReturn("trylock", mutex, *mutex, ret);
     TraceLiveStuckMutexOwner("trylock", mutex, *mutex, ret);
 #endif
-#ifndef __ANDROID__
+#if !defined(__ANDROID__) && !defined(LSX4_APPLE_RUNTIME)
     PcOracleMutexLog("trylock_return", mutex, *mutex, ret, pc_oracle_return);
 #endif
     return ret;
 }
 
 s32 PS4_SYSV_ABI posix_pthread_mutex_lock(PthreadMutexT* mutex) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     const bool relax_guest_mutex = ShouldRelaxGuestMutex(mutex);
     if (relax_guest_mutex) {
         static std::atomic_int log_budget{64};
         if (log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
             __android_log_print(ANDROID_LOG_INFO, "LSX4Mutex",
                                 "[EXECUTOR_MUTEX_RELAX] lock no-op guest=%p tid=%ld",
-                                mutex, static_cast<long>(syscall(__NR_gettid)));
+                                mutex, LSX4_CURRENT_HOST_TID());
         }
         return 0;
     }
 #endif
     CHECK_AND_INIT_MUTEX
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     const bool trace_mutex = ExecutorMutexHotTraceEnabled();
     if (trace_mutex) {
         TraceMutexLockEnter(mutex, *mutex);
@@ -3636,7 +4308,7 @@ s32 PS4_SYSV_ABI posix_pthread_mutex_lock(PthreadMutexT* mutex) {
     PcOracleMutexLog("lock_enter", mutex, *mutex, 0, pc_oracle_return);
 #endif
     const s32 ret = (*mutex)->Lock(nullptr, 0, mutex);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (ret == 0) {
         ClearUnityPreloadControlSignalState(mutex);
     }
@@ -3656,14 +4328,14 @@ s32 PS4_SYSV_ABI posix_pthread_mutex_lock(PthreadMutexT* mutex) {
 s32 PS4_SYSV_ABI posix_pthread_mutex_timedlock(PthreadMutexT* mutex,
                                                const OrbisKernelTimespec* abstime) {
     CHECK_AND_INIT_MUTEX
-#ifndef __ANDROID__
+#if !defined(__ANDROID__) && !defined(LSX4_APPLE_RUNTIME)
     const void* pc_oracle_return = __builtin_return_address(0);
     PcOracleMutexLog("timedlock_enter", mutex, *mutex, 0, pc_oracle_return);
 #else
     TraceMonoRuntimeMutexLedger("timedlock", "enter", mutex, *mutex);
 #endif
     const s32 ret = (*mutex)->Lock(abstime, 0, mutex);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (ret == 0) {
         ClearUnityPreloadControlSignalState(mutex);
     }
@@ -3680,14 +4352,14 @@ s32 PS4_SYSV_ABI posix_pthread_mutex_timedlock(PthreadMutexT* mutex,
 
 s32 PS4_SYSV_ABI posix_pthread_mutex_reltimedlock_np(PthreadMutexT* mutex, u64 usec) {
     CHECK_AND_INIT_MUTEX
-#ifndef __ANDROID__
+#if !defined(__ANDROID__) && !defined(LSX4_APPLE_RUNTIME)
     const void* pc_oracle_return = __builtin_return_address(0);
     PcOracleMutexLog("reltimedlock_enter", mutex, *mutex, 0, pc_oracle_return);
 #else
     TraceMonoRuntimeMutexLedger("reltimedlock", "enter", mutex, *mutex);
 #endif
     const s32 ret = (*mutex)->Lock(THR_RELTIME, usec, mutex);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (ret == 0) {
         ClearUnityPreloadControlSignalState(mutex);
     }
@@ -3716,16 +4388,16 @@ s32 PthreadMutex::Unlock() {
 
         Pthread* wake_thread = m_owner != nullptr ? m_owner : curthread;
         m_owner = nullptr;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         ExecutorNoteGuestMutexReleased(this);
 #endif
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         m_owner_host_tid = 0;
 #endif
         m_lock.unlock();
 
         if (wake_thread->will_sleep == 0 && deferred) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             TraceFiosDeferredWakeRelease(this, wake_thread, deferred);
 #endif
             wake_thread->WakeAll();
@@ -3735,14 +4407,14 @@ s32 PthreadMutex::Unlock() {
 }
 
 s32 PS4_SYSV_ABI posix_pthread_mutex_unlock(PthreadMutexT* mutex) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     const bool relax_guest_mutex = ShouldRelaxGuestMutex(mutex);
     if (relax_guest_mutex) {
         static std::atomic_int log_budget{64};
         if (log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
             __android_log_print(ANDROID_LOG_INFO, "LSX4Mutex",
                                 "[EXECUTOR_MUTEX_RELAX] unlock no-op guest=%p tid=%ld",
-                                mutex, static_cast<long>(syscall(__NR_gettid)));
+                                mutex, LSX4_CURRENT_HOST_TID());
         }
         return 0;
     }
@@ -3753,7 +4425,7 @@ s32 PS4_SYSV_ABI posix_pthread_mutex_unlock(PthreadMutexT* mutex) {
     PthreadMutex* mp = *mutex;
     if (mp <= THR_MUTEX_DESTROYED) [[unlikely]] {
         if (mp == THR_MUTEX_DESTROYED) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             if (ExecutorIsModuleRegionStaticMutex(mutex)) {
                 return 0;
             }
@@ -3763,7 +4435,7 @@ s32 PS4_SYSV_ABI posix_pthread_mutex_unlock(PthreadMutexT* mutex) {
         }
         return POSIX_EPERM;
     }
-#ifndef __ANDROID__
+#if !defined(__ANDROID__) && !defined(LSX4_APPLE_RUNTIME)
     const void* pc_oracle_return = __builtin_return_address(0);
     PcOracleMutexLog("unlock_enter", mutex, mp, 0, pc_oracle_return);
 #else
@@ -3772,7 +4444,7 @@ s32 PS4_SYSV_ABI posix_pthread_mutex_unlock(PthreadMutexT* mutex) {
         TraceMonoRuntimeMutexLedger("unlock", "enter", mutex, mp);
     }
 #endif
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (ShouldBypassMonoSuspendOwnerMismatchUnlock(mutex, mp)) {
         static std::atomic_int log_budget{128};
         if (log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
@@ -3781,7 +4453,7 @@ s32 PS4_SYSV_ABI posix_pthread_mutex_unlock(PthreadMutexT* mutex) {
                                 "unlock_owner_mismatch_virtual_ok guest=%p native=%p "
                                 "owner=%p cur=%p tid=%ld thread=%s flags=0x%x type=%u",
                                 mutex, mp, mp ? mp->m_owner : nullptr,
-                                CurrentMutexThread(), static_cast<long>(syscall(__NR_gettid)),
+                                CurrentMutexThread(), LSX4_CURRENT_HOST_TID(),
                                 g_curthread ? g_curthread->name.c_str() : "<no-gcurthread>",
                                 mp ? static_cast<u32>(mp->m_flags) : 0u,
                                 mp ? static_cast<u32>(mp->Type()) : 0u);
@@ -3791,7 +4463,7 @@ s32 PS4_SYSV_ABI posix_pthread_mutex_unlock(PthreadMutexT* mutex) {
     }
 #endif
     const s32 ret = mp->Unlock();
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (ret == 0) {
         ClearUnityPreloadControlSignalState(mutex);
     }
@@ -3823,7 +4495,7 @@ s32 PS4_SYSV_ABI posix_pthread_mutex_unlock(PthreadMutexT* mutex) {
         if (ret == POSIX_EPERM && ShouldTolerateUnityOwnerMismatchUnlock(mutex, mp)) {
             mp->m_owner = nullptr;
             mp->m_count = 0;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             mp->m_owner_host_tid = 0;
 #endif
             mp->m_flags &= ~PthreadMutexFlags::Deferred;
@@ -3833,7 +4505,7 @@ s32 PS4_SYSV_ABI posix_pthread_mutex_unlock(PthreadMutexT* mutex) {
                 __android_log_print(ANDROID_LOG_WARN, "LSX4Mutex",
                                     "[EXECUTOR_MUTEX_TOLERATE] unlock_owner_mismatch_as_ok "
                                     "guest=%p native=%p tid=%ld thread=%s",
-                                    mutex, mp, static_cast<long>(syscall(__NR_gettid)),
+                                    mutex, mp, LSX4_CURRENT_HOST_TID(),
                                     g_curthread ? g_curthread->name.c_str() : "<no-gcurthread>");
             }
             return 0;
@@ -3846,7 +4518,7 @@ s32 PS4_SYSV_ABI posix_pthread_mutex_unlock(PthreadMutexT* mutex) {
                                     "unlock_stolen_owner_as_ok guest=%p native=%p "
                                     "owner=%p cur=%p tid=%ld thread=%s",
                                     mutex, mp, mp ? mp->m_owner : nullptr,
-                                    CurrentMutexThread(), static_cast<long>(syscall(__NR_gettid)),
+                                    CurrentMutexThread(), LSX4_CURRENT_HOST_TID(),
                                     g_curthread ? g_curthread->name.c_str()
                                                 : "<no-gcurthread>");
             }
@@ -3854,7 +4526,7 @@ s32 PS4_SYSV_ABI posix_pthread_mutex_unlock(PthreadMutexT* mutex) {
         }
         if (ret == POSIX_EPERM && ShouldTolerateUnityUnlockedUnlock(mutex, mp)) {
             mp->m_count = 0;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             mp->m_owner_host_tid = 0;
 #endif
             mp->m_flags &= ~PthreadMutexFlags::Deferred;
@@ -3863,7 +4535,7 @@ s32 PS4_SYSV_ABI posix_pthread_mutex_unlock(PthreadMutexT* mutex) {
                 __android_log_print(ANDROID_LOG_WARN, "LSX4Mutex",
                                     "[EXECUTOR_MUTEX_TOLERATE] unlock_unowned_as_ok "
                                     "guest=%p native=%p tid=%ld thread=%s",
-                                    mutex, mp, static_cast<long>(syscall(__NR_gettid)),
+                                    mutex, mp, LSX4_CURRENT_HOST_TID(),
                                     g_curthread ? g_curthread->name.c_str() : "<no-gcurthread>");
             }
             return 0;
@@ -3873,7 +4545,7 @@ s32 PS4_SYSV_ABI posix_pthread_mutex_unlock(PthreadMutexT* mutex) {
         (void)RunPendingMonoSuspendSigusr1AtSafePoint(CurrentMutexThread(), mutex);
     }
 #endif
-#ifndef __ANDROID__
+#if !defined(__ANDROID__) && !defined(LSX4_APPLE_RUNTIME)
     PcOracleMutexLog("unlock_return", mutex, mp, ret, pc_oracle_return);
 #endif
     return ret;

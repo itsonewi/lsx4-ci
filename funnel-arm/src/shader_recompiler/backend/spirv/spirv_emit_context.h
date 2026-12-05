@@ -366,10 +366,11 @@ public:
     boost::container::small_vector<TextureDefinition, 8> images;
     boost::container::small_vector<Id, 4> samplers;
     boost::container::small_vector<Id, 4> sampler_values;
+    Id diagnostic_fragment_image_query_size{};
     std::unordered_map<u32, Id> first_to_last_label_map;
 
     size_t flatbuf_index{};
-    size_t bda_pagetable_index{};
+    std::array<size_t, 4> bda_pagetable_indices{};
     size_t fault_buffer_index{};
     Id physical_pointer_type_u32;
 

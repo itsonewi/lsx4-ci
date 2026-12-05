@@ -21,6 +21,7 @@
 
 #ifdef __ANDROID__
 #include <android/log.h>
+#include <unistd.h>
 #endif
 
 namespace Libraries::AudioOut {
@@ -74,6 +75,24 @@ struct AudioOptimizationCounters {
 
 AudioOptimizationCounters counters{};
 std::mutex regression_guard_mutex;
+
+bool DetailedAudioOptimizationTelemetryEnabled() noexcept {
+#ifdef __ANDROID__
+    // Conversion timing/counting is diagnostic only. At hundreds of buffers
+    // per second, a clock read plus four atomic RMWs per conversion becomes a
+    // measurable production tax. Cache the explicit opt-in once; correctness
+    // state (managed enable/generation/fallback and differential guards) is
+    // intentionally maintained independently below.
+    static const bool enabled =
+        ::access("/data/data/app.lsx4.android/files/lsx4-home/"
+                 "run-diagnostic-audio-optimization-stats",
+                 F_OK) == 0;
+    return enabled;
+#else
+    // Preserve full counters in desktop tooling and native unit contracts.
+    return true;
+#endif
+}
 
 template <typename T>
 void AtomicMax(std::atomic<T>& target, const T value) noexcept {
@@ -185,6 +204,76 @@ bool ConvertScalar(const void* source, const u32 frames, const AudioBufferFormat
     return any_nonzero;
 }
 
+bool ConvertScalarPerChannel(const void* source, const u32 frames,
+                             const AudioBufferFormat format, const u32 output_channels,
+                             const std::span<const float> channel_gains,
+                             std::span<float> output) noexcept {
+    if (source == nullptr || frames == 0 ||
+        (format.channels != 1 && format.channels != 2 && format.channels != 8) ||
+        (output_channels != 1 && output_channels != 2 && output_channels != 8) ||
+        channel_gains.size() < format.channels ||
+        output.size() < static_cast<size_t>(frames) * output_channels) {
+        return false;
+    }
+
+    const auto semantic = SemanticSourceIndices(format);
+    bool any_nonzero = false;
+    for (u32 frame = 0; frame < frames; ++frame) {
+        const size_t source_base = static_cast<size_t>(frame) * format.channels;
+        const size_t output_base = static_cast<size_t>(frame) * output_channels;
+        if (format.channels == 8 && output_channels == 2) {
+            const float center = ReadSample(source, source_base + semantic[2], format.sample_type) *
+                                 channel_gains[2] * CenterMix;
+            const float left =
+                ReadSample(source, source_base + semantic[0], format.sample_type) *
+                    channel_gains[0] +
+                center + ReadSample(source, source_base + semantic[4], format.sample_type) *
+                             channel_gains[4] * SurroundMix +
+                ReadSample(source, source_base + semantic[6], format.sample_type) *
+                    channel_gains[6] * SurroundMix;
+            const float right =
+                ReadSample(source, source_base + semantic[1], format.sample_type) *
+                    channel_gains[1] +
+                center + ReadSample(source, source_base + semantic[5], format.sample_type) *
+                             channel_gains[5] * SurroundMix +
+                ReadSample(source, source_base + semantic[7], format.sample_type) *
+                    channel_gains[7] * SurroundMix;
+            output[output_base] = left;
+            output[output_base + 1] = right;
+            any_nonzero |= left != 0.0f || right != 0.0f;
+            continue;
+        }
+
+        if (format.channels == 8 && output_channels == 8) {
+            for (u32 channel = 0; channel < 8; ++channel) {
+                const float value =
+                    ReadSample(source, source_base + semantic[channel], format.sample_type) *
+                    channel_gains[channel];
+                output[output_base + channel] = value;
+                any_nonzero |= value != 0.0f;
+            }
+            continue;
+        }
+
+        const u32 copy_channels = std::min<u32>(format.channels, output_channels);
+        for (u32 channel = 0; channel < copy_channels; ++channel) {
+            const float value = ReadSample(source, source_base + channel, format.sample_type) *
+                                channel_gains[channel];
+            output[output_base + channel] = value;
+            any_nonzero |= value != 0.0f;
+        }
+        for (u32 channel = copy_channels; channel < output_channels; ++channel) {
+            const float value =
+                format.channels == 1
+                    ? ReadSample(source, source_base, format.sample_type) * channel_gains[0]
+                    : 0.0f;
+            output[output_base + channel] = value;
+            any_nonzero |= value != 0.0f;
+        }
+    }
+    return any_nonzero;
+}
+
 #if defined(LSX4_AUDIO_HAS_NEON)
 float32x4_t SanitizeFloat32x4(const float32x4_t value) noexcept {
     const float32x4_t absolute = vabsq_f32(value);
@@ -281,6 +370,120 @@ bool ConvertSimd(const void* source, const u32 frames, const AudioBufferFormat f
 
     // Layout transforms are uncommon and remain on the scalar reference path.
     return ConvertScalar(source, frames, format, output_channels, gain, output);
+}
+
+bool ConvertSimdPerChannel(const void* source, const u32 frames,
+                           const AudioBufferFormat format, const u32 output_channels,
+                           const std::span<const float> channel_gains,
+                           std::span<float> output) noexcept {
+    if (source == nullptr || frames == 0 ||
+        (format.channels != 1 && format.channels != 2 && format.channels != 8) ||
+        (output_channels != 1 && output_channels != 2 && output_channels != 8) ||
+        channel_gains.size() < format.channels ||
+        output.size() < static_cast<size_t>(frames) * output_channels) {
+        return false;
+    }
+
+    bool any_nonzero = false;
+    if (format.channels == 8 && output_channels == 2) {
+        const auto semantic = SemanticSourceIndices(format);
+        std::array<float, 8> physical_gains{};
+        std::array<float, 8> left_mix{};
+        std::array<float, 8> right_mix{};
+        for (u32 channel = 0; channel < 8; ++channel) {
+            physical_gains[semantic[channel]] = channel_gains[channel];
+        }
+        left_mix[semantic[0]] = 1.0f;
+        left_mix[semantic[2]] = CenterMix;
+        left_mix[semantic[4]] = SurroundMix;
+        left_mix[semantic[6]] = SurroundMix;
+        right_mix[semantic[1]] = 1.0f;
+        right_mix[semantic[2]] = CenterMix;
+        right_mix[semantic[5]] = SurroundMix;
+        right_mix[semantic[7]] = SurroundMix;
+
+        const float32x4_t gain_low = vld1q_f32(physical_gains.data());
+        const float32x4_t gain_high = vld1q_f32(physical_gains.data() + 4);
+        const float32x4_t left_low = vld1q_f32(left_mix.data());
+        const float32x4_t left_high = vld1q_f32(left_mix.data() + 4);
+        const float32x4_t right_low = vld1q_f32(right_mix.data());
+        const float32x4_t right_high = vld1q_f32(right_mix.data() + 4);
+        const float32x4_t s16_scale = vdupq_n_f32(S16Scale);
+        for (u32 frame = 0; frame < frames; ++frame) {
+            float32x4_t source_low;
+            float32x4_t source_high;
+            if (format.sample_type == AudioSampleType::Float32) {
+                const float* input = static_cast<const float*>(source) + frame * 8;
+                source_low = SanitizeFloat32x4(vld1q_f32(input));
+                source_high = SanitizeFloat32x4(vld1q_f32(input + 4));
+            } else {
+                const int16x8_t input = vld1q_s16(static_cast<const s16*>(source) + frame * 8);
+                source_low = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(input))), s16_scale);
+                source_high =
+                    vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(input))), s16_scale);
+            }
+            const float32x4_t gained_low = vmulq_f32(source_low, gain_low);
+            const float32x4_t gained_high = vmulq_f32(source_high, gain_high);
+            const float left = vaddvq_f32(vmulq_f32(gained_low, left_low)) +
+                               vaddvq_f32(vmulq_f32(gained_high, left_high));
+            const float right = vaddvq_f32(vmulq_f32(gained_low, right_low)) +
+                                vaddvq_f32(vmulq_f32(gained_high, right_high));
+            output[frame * 2] = left;
+            output[frame * 2 + 1] = right;
+            any_nonzero |= left != 0.0f || right != 0.0f;
+        }
+        return any_nonzero;
+    }
+
+    if (format.channels == output_channels && !format.standard_8ch) {
+        std::array<float, 8> repeating_gains{};
+        for (u32 channel = 0; channel < repeating_gains.size(); ++channel) {
+            repeating_gains[channel] = channel_gains[channel % format.channels];
+        }
+        const size_t samples = static_cast<size_t>(frames) * output_channels;
+        size_t index = 0;
+        if (format.sample_type == AudioSampleType::Float32) {
+            const float* input = static_cast<const float*>(source);
+            for (; index + 4 <= samples; index += 4) {
+                const size_t gain_offset = index % format.channels;
+                const float32x4_t converted = vmulq_f32(
+                    SanitizeFloat32x4(vld1q_f32(input + index)),
+                    vld1q_f32(repeating_gains.data() + gain_offset));
+                vst1q_f32(output.data() + index, converted);
+                any_nonzero |= vminvq_u32(vceqq_f32(converted, vdupq_n_f32(0.0f))) !=
+                               std::numeric_limits<u32>::max();
+            }
+        } else {
+            const s16* input = static_cast<const s16*>(source);
+            const float32x4_t s16_scale = vdupq_n_f32(S16Scale);
+            const float32x4_t gain_low = vld1q_f32(repeating_gains.data());
+            const float32x4_t gain_high = vld1q_f32(repeating_gains.data() + 4);
+            for (; index + 8 <= samples; index += 8) {
+                const int16x8_t packed = vld1q_s16(input + index);
+                const float32x4_t low = vmulq_f32(
+                    vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(packed))), s16_scale),
+                    gain_low);
+                const float32x4_t high = vmulq_f32(
+                    vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(packed))), s16_scale),
+                    gain_high);
+                vst1q_f32(output.data() + index, low);
+                vst1q_f32(output.data() + index + 4, high);
+                any_nonzero |= vminvq_u32(vandq_u32(vceqq_f32(low, vdupq_n_f32(0.0f)),
+                                                    vceqq_f32(high, vdupq_n_f32(0.0f)))) !=
+                               std::numeric_limits<u32>::max();
+            }
+        }
+        for (; index < samples; ++index) {
+            const float value = ReadSample(source, index, format.sample_type) *
+                                channel_gains[index % format.channels];
+            output[index] = value;
+            any_nonzero |= value != 0.0f;
+        }
+        return any_nonzero;
+    }
+
+    return ConvertScalarPerChannel(source, frames, format, output_channels, channel_gains,
+                                   output);
 }
 #endif
 
@@ -443,6 +646,68 @@ bool RunRegressionFixtures() {
         return false;
     }
 
+    // INSIDE configures a Std 8ch stream but enables only FL/FR. Muted
+    // center/surround lanes must not leak into the stereo downmix.
+    const std::array<float, 8> lr_only_source{0.25f, -0.5f, 0.75f, 0.875f,
+                                              -0.625f, 0.5f, 0.375f, -0.25f};
+    const std::array<float, 8> lr_only_gains{1.0f, 1.0f, 0.0f, 0.0f,
+                                             0.0f, 0.0f, 0.0f, 0.0f};
+    std::array<float, 2> lr_only_stereo{};
+    std::array<float, 2> lr_only_optimized{};
+    if (!ConvertScalarPerChannel(lr_only_source.data(), 1,
+                                 {
+                                     .sample_type = AudioSampleType::Float32,
+                                     .channels = 8,
+                                     .standard_8ch = true,
+                                 },
+                                 2, lr_only_gains, lr_only_stereo) ||
+        !ApproximatelyEqual(lr_only_stereo[0], lr_only_source[0]) ||
+        !ApproximatelyEqual(lr_only_stereo[1], lr_only_source[1])) {
+        return false;
+    }
+#if defined(LSX4_AUDIO_HAS_NEON)
+    ConvertSimdPerChannel(lr_only_source.data(), 1,
+                          {
+                              .sample_type = AudioSampleType::Float32,
+                              .channels = 8,
+                              .standard_8ch = true,
+                          },
+                          2, lr_only_gains, lr_only_optimized);
+#else
+    ConvertScalarPerChannel(lr_only_source.data(), 1,
+                            {
+                                .sample_type = AudioSampleType::Float32,
+                                .channels = 8,
+                                .standard_8ch = true,
+                            },
+                            2, lr_only_gains, lr_only_optimized);
+#endif
+    if (!FloatBuffersEqual(lr_only_stereo, lr_only_optimized)) {
+        return false;
+    }
+
+    const std::array<float, 8> independent_gains{0.75f, 0.625f, 0.5f, 0.0f,
+                                                 0.375f, 0.25f, 0.125f, 0.0625f};
+    for (const bool standard_layout : {false, true}) {
+        const AudioBufferFormat format{
+            .sample_type = AudioSampleType::S16,
+            .channels = 8,
+            .standard_8ch = standard_layout,
+        };
+        ConvertScalarPerChannel(surround.data(), BloodborneFrames, format, 2,
+                                independent_gains, scalar_stereo);
+#if defined(LSX4_AUDIO_HAS_NEON)
+        ConvertSimdPerChannel(surround.data(), BloodborneFrames, format, 2,
+                              independent_gains, optimized_stereo);
+#else
+        ConvertScalarPerChannel(surround.data(), BloodborneFrames, format, 2,
+                                independent_gains, optimized_stereo);
+#endif
+        if (!FloatBuffersEqual(scalar_stereo, optimized_stereo)) {
+            return false;
+        }
+    }
+
     auto surround_scalar = surround;
     auto surround_optimized = surround;
     std::vector<s16> surround_aux(surround.size(), 10000);
@@ -462,11 +727,37 @@ bool RunRegressionFixtures() {
         return false;
     }
 
-    // Known light profile: Dreaming Sarah exercises the same generic stereo
-    // contract with both S16 and float buffers. No title-specific branch is
-    // present in production conversion or scheduling.
-    constexpr u32 DreamingSarahFrames = 1024;
-    std::vector<float> stereo_float(static_cast<size_t>(DreamingSarahFrames) * 2);
+    // The common 1024-frame stereo path needs its own guard. The surround
+    // fixture above does exercise S16 conversion, but it cannot catch packed
+    // stereo lane or end-of-block mistakes. Keep both S16 and float here; no
+    // title-specific branch is present in production conversion or scheduling.
+    constexpr u32 StereoFrames = 1024;
+    std::vector<s16> stereo_s16(static_cast<size_t>(StereoFrames) * 2);
+    for (size_t index = 0; index < stereo_s16.size(); ++index) {
+        stereo_s16[index] =
+            static_cast<s16>(static_cast<s32>((index * 7919u + 1237u) & 0xffffu) - 32768);
+    }
+    stereo_s16.front() = std::numeric_limits<s16>::min();
+    stereo_s16[1] = std::numeric_limits<s16>::max();
+    stereo_s16[stereo_s16.size() - 2] = std::numeric_limits<s16>::max();
+    stereo_s16.back() = std::numeric_limits<s16>::min();
+    scalar_stereo.resize(stereo_s16.size());
+    optimized_stereo.resize(stereo_s16.size());
+    const AudioBufferFormat s16_stereo{
+        .sample_type = AudioSampleType::S16,
+        .channels = 2,
+    };
+    ConvertScalar(stereo_s16.data(), StereoFrames, s16_stereo, 2, 0.625f, scalar_stereo);
+#if defined(LSX4_AUDIO_HAS_NEON)
+    ConvertSimd(stereo_s16.data(), StereoFrames, s16_stereo, 2, 0.625f, optimized_stereo);
+#else
+    ConvertScalar(stereo_s16.data(), StereoFrames, s16_stereo, 2, 0.625f, optimized_stereo);
+#endif
+    if (!FloatBuffersEqual(scalar_stereo, optimized_stereo)) {
+        return false;
+    }
+
+    std::vector<float> stereo_float(static_cast<size_t>(StereoFrames) * 2);
     for (size_t index = 0; index < stereo_float.size(); ++index) {
         stereo_float[index] = std::sin(static_cast<float>(index) * 0.03125f) * 0.8f;
     }
@@ -477,12 +768,12 @@ bool RunRegressionFixtures() {
         .sample_type = AudioSampleType::Float32,
         .channels = 2,
     };
-    ConvertScalar(stereo_float.data(), DreamingSarahFrames, float_stereo, 2, 0.625f, scalar_stereo);
+    ConvertScalar(stereo_float.data(), StereoFrames, float_stereo, 2, 0.625f, scalar_stereo);
 #if defined(LSX4_AUDIO_HAS_NEON)
-    ConvertSimd(stereo_float.data(), DreamingSarahFrames, float_stereo, 2, 0.625f,
+    ConvertSimd(stereo_float.data(), StereoFrames, float_stereo, 2, 0.625f,
                 optimized_stereo);
 #else
-    ConvertScalar(stereo_float.data(), DreamingSarahFrames, float_stereo, 2, 0.625f,
+    ConvertScalar(stereo_float.data(), StereoFrames, float_stereo, 2, 0.625f,
                   optimized_stereo);
 #endif
     if (!FloatBuffersEqual(scalar_stereo, optimized_stereo)) {
@@ -606,7 +897,9 @@ AudioConvertResult ConvertAudioBufferToFloat(const void* source, const u32 frame
                                              const u32 output_channels, const float gain,
                                              const std::span<float> output,
                                              AudioConversionGuard& guard) {
-    const auto started = std::chrono::steady_clock::now();
+    const bool detailed_telemetry = DetailedAudioOptimizationTelemetryEnabled();
+    const auto started = detailed_telemetry ? std::chrono::steady_clock::now()
+                                            : std::chrono::steady_clock::time_point{};
     const u64 generation = counters.generation.load(std::memory_order_acquire);
     if (guard.generation != generation) {
         guard = {
@@ -655,12 +948,87 @@ AudioConvertResult ConvertAudioBufferToFloat(const void* source, const u32 frame
         }
     }
 
-    counters.conversion_calls.fetch_add(1, std::memory_order_relaxed);
-    counters.converted_frames.fetch_add(frames, std::memory_order_relaxed);
-    (used_simd ? counters.simd_frames : counters.scalar_frames)
-        .fetch_add(frames, std::memory_order_relaxed);
-    counters.conversion_nanoseconds.fetch_add(ElapsedNanoseconds(started),
-                                              std::memory_order_relaxed);
+    if (detailed_telemetry) [[unlikely]] {
+        counters.conversion_calls.fetch_add(1, std::memory_order_relaxed);
+        counters.converted_frames.fetch_add(frames, std::memory_order_relaxed);
+        (used_simd ? counters.simd_frames : counters.scalar_frames)
+            .fetch_add(frames, std::memory_order_relaxed);
+        counters.conversion_nanoseconds.fetch_add(ElapsedNanoseconds(started),
+                                                  std::memory_order_relaxed);
+    }
+    return {
+        .any_nonzero = any_nonzero,
+        .used_simd = used_simd,
+        .differential_guard_passed = guard_passed,
+        .scalar_fallback = scalar_fallback,
+    };
+}
+
+AudioConvertResult ConvertAudioBufferToFloatPerChannel(
+    const void* source, const u32 frames, const AudioBufferFormat format,
+    const u32 output_channels, const std::span<const float> channel_gains,
+    const std::span<float> output, AudioConversionGuard& guard) {
+    const bool detailed_telemetry = DetailedAudioOptimizationTelemetryEnabled();
+    const auto started = detailed_telemetry ? std::chrono::steady_clock::now()
+                                            : std::chrono::steady_clock::time_point{};
+    const u64 generation = counters.generation.load(std::memory_order_acquire);
+    if (guard.generation != generation) {
+        guard = {
+            .generation = generation,
+            .validated = false,
+            .force_scalar = false,
+        };
+    }
+    const bool managed = counters.enabled.load(std::memory_order_acquire);
+    const bool global_fallback = counters.global_scalar_fallback.load(std::memory_order_acquire);
+    const bool simd_shape = (format.channels == 8 && output_channels == 2) ||
+                            (format.channels == output_channels && !format.standard_8ch);
+    const bool try_simd =
+        HasAudioSimd && simd_shape && managed && !global_fallback && !guard.force_scalar;
+
+    bool any_nonzero = false;
+    bool used_simd = false;
+#if defined(LSX4_AUDIO_HAS_NEON)
+    if (try_simd) {
+        any_nonzero = ConvertSimdPerChannel(source, frames, format, output_channels,
+                                            channel_gains, output);
+        used_simd = true;
+    } else
+#else
+    (void)try_simd;
+#endif
+    {
+        any_nonzero = ConvertScalarPerChannel(source, frames, format, output_channels,
+                                              channel_gains, output);
+    }
+
+    bool guard_passed = false;
+    bool scalar_fallback = false;
+    if (used_simd && !guard.validated && any_nonzero) {
+        std::vector<float> reference(output.size());
+        ConvertScalarPerChannel(source, frames, format, output_channels, channel_gains, reference);
+        if (FloatBuffersEqual(output, reference)) {
+            guard.validated = true;
+            guard_passed = true;
+            counters.channel_guard_passes.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            std::ranges::copy(reference, output.begin());
+            guard.force_scalar = true;
+            used_simd = false;
+            scalar_fallback = true;
+            counters.channel_guard_failures.fetch_add(1, std::memory_order_relaxed);
+            counters.scalar_fallback_buffers.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    if (detailed_telemetry) [[unlikely]] {
+        counters.conversion_calls.fetch_add(1, std::memory_order_relaxed);
+        counters.converted_frames.fetch_add(frames, std::memory_order_relaxed);
+        (used_simd ? counters.simd_frames : counters.scalar_frames)
+            .fetch_add(frames, std::memory_order_relaxed);
+        counters.conversion_nanoseconds.fetch_add(ElapsedNanoseconds(started),
+                                                  std::memory_order_relaxed);
+    }
     return {
         .any_nonzero = any_nonzero,
         .used_simd = used_simd,
@@ -672,7 +1040,9 @@ AudioConvertResult ConvertAudioBufferToFloat(const void* source, const u32 frame
 AudioConvertResult MixAudioBufferInPlace(void* destination, const void* source, const u32 frames,
                                          const AudioBufferFormat format, const float source_gain,
                                          AudioConversionGuard& guard) {
-    const auto started = std::chrono::steady_clock::now();
+    const bool detailed_telemetry = DetailedAudioOptimizationTelemetryEnabled();
+    const auto started = detailed_telemetry ? std::chrono::steady_clock::now()
+                                            : std::chrono::steady_clock::time_point{};
     const u64 generation = counters.generation.load(std::memory_order_acquire);
     if (guard.generation != generation) {
         guard = {
@@ -736,12 +1106,14 @@ AudioConvertResult MixAudioBufferInPlace(void* destination, const void* source, 
         }
     }
 
-    counters.conversion_calls.fetch_add(1, std::memory_order_relaxed);
-    counters.converted_frames.fetch_add(frames, std::memory_order_relaxed);
-    (used_simd ? counters.simd_frames : counters.scalar_frames)
-        .fetch_add(frames, std::memory_order_relaxed);
-    counters.conversion_nanoseconds.fetch_add(ElapsedNanoseconds(started),
-                                              std::memory_order_relaxed);
+    if (detailed_telemetry) [[unlikely]] {
+        counters.conversion_calls.fetch_add(1, std::memory_order_relaxed);
+        counters.converted_frames.fetch_add(frames, std::memory_order_relaxed);
+        (used_simd ? counters.simd_frames : counters.scalar_frames)
+            .fetch_add(frames, std::memory_order_relaxed);
+        counters.conversion_nanoseconds.fetch_add(ElapsedNanoseconds(started),
+                                                  std::memory_order_relaxed);
+    }
     return {
         .any_nonzero = any_nonzero,
         .used_simd = used_simd,

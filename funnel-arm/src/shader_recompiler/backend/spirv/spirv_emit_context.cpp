@@ -11,11 +11,36 @@
 #include <boost/container/static_vector.hpp>
 #include <fmt/format.h>
 
+#include <cstdlib>
 #include <numbers>
 #include <string_view>
 
 namespace Shader::Backend::SPIRV {
 namespace {
+
+bool DiagnosticForceFragmentFragCoord() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("EXECUTOR_DIAGNOSTIC_FS_FRAGCOORD");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled;
+}
+
+bool DiagnosticForceFragmentFragCoordMonoX() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("EXECUTOR_DIAGNOSTIC_FS_FRAGCOORD_MONO_X");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled;
+}
+
+bool DiagnosticForceFragmentFragCoordMonoY() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("EXECUTOR_DIAGNOSTIC_FS_FRAGCOORD_MONO_Y");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled;
+}
 
 std::string_view StageName(Stage stage) {
     switch (stage) {
@@ -128,8 +153,10 @@ void EmitContext::DefineArithmeticTypes() {
     F32[1] = Name(TypeFloat(32), "f32_id");
     S32[1] = Name(TypeSInt(32), "i32_id");
     U32[1] = Name(TypeUInt(32), "u32_id");
-    S64 = Name(TypeSInt(64), "i64_id");
-    U64 = Name(TypeUInt(64), "u64_id");
+    if (profile.support_int64) {
+        S64 = Name(TypeSInt(64), "i64_id");
+        U64 = Name(TypeUInt(64), "u64_id");
+    }
 
     for (u32 i = 2; i <= 4; i++) {
         if (info.uses_fp16) {
@@ -152,8 +179,10 @@ void EmitContext::DefineArithmeticTypes() {
     u32_one_value = ConstU32(1U);
     u32_zero_value = ConstU32(0U);
     f32_zero_value = ConstF32(0.0f);
-    u64_one_value = Constant(U64, 1ULL);
-    u64_zero_value = Constant(U64, 0ULL);
+    if (profile.support_int64) {
+        u64_one_value = Constant(U64, 1ULL);
+        u64_zero_value = Constant(U64, 0ULL);
+    }
 
     pi_x2 = ConstF32(2.0f * float{std::numbers::pi});
 
@@ -392,7 +421,8 @@ void EmitContext::DefineInputs() {
         break;
     }
     case LogicalStage::Fragment: {
-        if (info.loads.GetAny(IR::Attribute::FragCoord)) {
+        if (info.loads.GetAny(IR::Attribute::FragCoord) || DiagnosticForceFragmentFragCoord() ||
+            DiagnosticForceFragmentFragCoordMonoX() || DiagnosticForceFragmentFragCoordMonoY()) {
             frag_coord = DefineVariable(F32[4], spv::BuiltIn::FragCoord, spv::StorageClass::Input);
         }
         if (info.loads.Get(IR::Attribute::IsFrontFace)) {
@@ -819,6 +849,12 @@ void EmitContext::DefinePushDataBlock() {
 
 EmitContext::BufferSpv EmitContext::DefineBuffer(bool is_storage, bool is_written, u32 elem_shift,
                                                  BufferType buffer_type, Id data_type) {
+    return DefineBuffer(is_storage,is_written,false,elem_shift,buffer_type,data_type);
+}
+
+EmitContext::BufferSpv EmitContext::DefineBuffer(bool is_storage, bool is_written,
+                                              bool is_coherent, u32 elem_shift,
+                                              BufferType buffer_type, Id data_type) {
     const Id max_num_items = ConstU32(u32(profile.max_ubo_size) >> elem_shift);
     const Id record_array_type{is_storage ? TypeRuntimeArray(data_type)
                                           : TypeArray(data_type, max_num_items)};
@@ -840,6 +876,8 @@ EmitContext::BufferSpv EmitContext::DefineBuffer(bool is_storage, bool is_writte
     Decorate(id, spv::Decoration::DescriptorSet, 0U);
     if (is_storage && !is_written) {
         Decorate(id, spv::Decoration::NonWritable);
+    } else if (is_storage && is_coherent) {
+        Decorate(id, spv::Decoration::Coherent);
     }
     switch (buffer_type) {
     case BufferType::GdsBuffer:
@@ -849,7 +887,16 @@ EmitContext::BufferSpv EmitContext::DefineBuffer(bool is_storage, bool is_writte
         Name(id, "srt_flatbuf");
         break;
     case BufferType::BdaPagetable:
-        Name(id, "bda_pagetable");
+        Name(id, "bda_pagetable_0");
+        break;
+    case BufferType::BdaPagetableSegment1:
+        Name(id, "bda_pagetable_1");
+        break;
+    case BufferType::BdaPagetableSegment2:
+        Name(id, "bda_pagetable_2");
+        break;
+    case BufferType::BdaPagetableSegment3:
+        Name(id, "bda_pagetable_3");
         break;
     case BufferType::FaultBuffer:
         Name(id, "fault_buffer");
@@ -869,35 +916,37 @@ void EmitContext::DefineBuffers() {
     for (const auto& desc : info.buffers) {
         const auto buf_sharp = desc.GetSharp(info);
         const bool is_storage = desc.IsStorage(buf_sharp);
+        const bool is_coherent = desc.IsCoherent(buf_sharp);
 
         if (desc.buffer_type == BufferType::Flatbuf) {
             flatbuf_index = buffers.size();
-        } else if (desc.buffer_type == BufferType::BdaPagetable) {
-            bda_pagetable_index = buffers.size();
+        } else if (IsBdaPageTableBufferType(desc.buffer_type)) {
+            bda_pagetable_indices[BdaPageTableSegmentIndex(desc.buffer_type)] =
+                buffers.size();
         } else if (desc.buffer_type == BufferType::FaultBuffer) {
             fault_buffer_index = buffers.size();
         }
 
         auto& spv_buffer = buffers.emplace_back(binding.buffer++, desc.buffer_type);
-        if (True(desc.used_types & IR::Type::U64)) {
+        if (profile.support_int64 && True(desc.used_types & IR::Type::U64)) {
             spv_buffer.Alias(PointerType::U64) =
-                DefineBuffer(is_storage, desc.is_written, 3, desc.buffer_type, U64);
+                DefineBuffer(is_storage, desc.is_written, is_coherent, 3, desc.buffer_type, U64);
         }
         if (True(desc.used_types & IR::Type::U32)) {
             spv_buffer.Alias(PointerType::U32) =
-                DefineBuffer(is_storage, desc.is_written, 2, desc.buffer_type, U32[1]);
+                DefineBuffer(is_storage, desc.is_written, is_coherent, 2, desc.buffer_type, U32[1]);
         }
         if (True(desc.used_types & IR::Type::F32)) {
             spv_buffer.Alias(PointerType::F32) =
-                DefineBuffer(is_storage, desc.is_written, 2, desc.buffer_type, F32[1]);
+                DefineBuffer(is_storage, desc.is_written, is_coherent, 2, desc.buffer_type, F32[1]);
         }
         if (True(desc.used_types & IR::Type::U16)) {
             spv_buffer.Alias(PointerType::U16) =
-                DefineBuffer(is_storage, desc.is_written, 1, desc.buffer_type, U16);
+                DefineBuffer(is_storage, desc.is_written, is_coherent, 1, desc.buffer_type, U16);
         }
         if (True(desc.used_types & IR::Type::U8)) {
             spv_buffer.Alias(PointerType::U8) =
-                DefineBuffer(is_storage, desc.is_written, 0, desc.buffer_type, U8);
+                DefineBuffer(is_storage, desc.is_written, is_coherent, 0, desc.buffer_type, U8);
         }
         // All typed views alias the same guest buffer descriptor. Expanding
         // them into separate descriptor bindings can push descriptor-heavy
@@ -1114,8 +1163,10 @@ void EmitContext::DefineSharedMemory() {
         make_type(IR::Type::U16, U16, 2u, "shared_mem_u16");
     std::tie(shared_memory_u32, shared_u32, shared_memory_u32_type) =
         make_type(IR::Type::U32, U32[1], 4u, "shared_mem_u32");
-    std::tie(shared_memory_u64, shared_u64, shared_memory_u64_type) =
-        make_type(IR::Type::U64, U64, 8u, "shared_mem_u64");
+    if (profile.support_int64) {
+        std::tie(shared_memory_u64, shared_u64, shared_memory_u64_type) =
+            make_type(IR::Type::U64, U64, 8u, "shared_mem_u64");
+    }
 }
 
 Id EmitContext::DefineFloat32ToUfloatM5(u32 mantissa_bits, const std::string_view name) {
@@ -1225,10 +1276,47 @@ Id EmitContext::DefineGetBdaPointer() {
 
     const auto page{OpShiftRightLogical(U64, address, caching_pagebits)};
     const auto page32{OpUConvert(U32[1], page)};
-    const auto& bda_buffer{buffers[bda_pagetable_index]};
-    const auto [bda_buffer_id, bda_pointer_type] = bda_buffer.Alias(PointerType::U64);
-    const auto bda_ptr{OpAccessChain(bda_pointer_type, bda_buffer_id, u32_zero_value, page32)};
-    const auto bda{OpLoad(U64, bda_ptr)};
+    Id bda{};
+    if (!profile.HasCodegenQuirk(CodegenQuirk::SegmentedBdaPageTable)) {
+        const auto& bda_buffer{buffers[bda_pagetable_indices[0]]};
+        const auto [bda_buffer_id, bda_pointer_type] =
+            bda_buffer.Alias(PointerType::U64);
+        const auto bda_ptr{
+            OpAccessChain(bda_pointer_type, bda_buffer_id, u32_zero_value, page32)};
+        bda = OpLoad(U64, bda_ptr);
+    } else {
+        // A 128 MiB descriptor contains 2^24 64-bit page-table entries.
+        // Select exactly one descriptor before loading; loading every segment
+        // would multiply bandwidth on the hottest DMA lookup path.
+        const auto segment{OpShiftRightLogical(U32[1], page32, ConstU32(24U))};
+        const auto segment_page{
+            OpBitwiseAnd(U32[1], page32, ConstU32((1U << 24U) - 1U))};
+        const std::array segment_labels{OpLabel(), OpLabel(), OpLabel(), OpLabel()};
+        const auto segment_merge_label{OpLabel()};
+        const std::array<Sirit::Literal, 3> segment_literals{0U, 1U, 2U};
+        const std::array switch_labels{segment_labels[0], segment_labels[1],
+                                       segment_labels[2]};
+        OpSelectionMerge(segment_merge_label, spv::SelectionControlMask::MaskNone);
+        OpSwitch(segment, segment_labels[3], segment_literals, switch_labels);
+
+        std::array<Id, 4> segment_values{};
+        for (u32 index = 0; index < segment_values.size(); ++index) {
+            AddLabel(segment_labels[index]);
+            const auto& segment_buffer{buffers[bda_pagetable_indices[index]]};
+            const auto [segment_buffer_id, segment_pointer_type] =
+                segment_buffer.Alias(PointerType::U64);
+            const auto segment_ptr{OpAccessChain(segment_pointer_type,
+                                                 segment_buffer_id,
+                                                 u32_zero_value, segment_page)};
+            segment_values[index] = OpLoad(U64, segment_ptr);
+            OpBranch(segment_merge_label);
+        }
+        AddLabel(segment_merge_label);
+        bda = OpPhi(U64, segment_values[0], segment_labels[0],
+                    segment_values[1], segment_labels[1],
+                    segment_values[2], segment_labels[2],
+                    segment_values[3], segment_labels[3]);
+    }
 
     const auto is_fault{OpIEqual(U1[1], bda, u64_zero_value)};
     OpSelectionMerge(merge_label, spv::SelectionControlMask::MaskNone);

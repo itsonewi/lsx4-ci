@@ -7,6 +7,14 @@
 
 namespace Shader {
 
+enum class CodegenQuirk : u8 {
+    BrokenSpirvClamp = 1U << 0,
+    DeferFormattedBufferTypesUntilLowering = 1U << 1,
+    LowerAliasedSharedU64ToU32 = 1U << 2,
+    LowerNon32BitSharedToU32 = 1U << 3,
+    SegmentedBdaPageTable = 1U << 4,
+};
+
 struct Profile {
     u64 max_ubo_size{};
     u32 max_viewport_width{};
@@ -36,7 +44,11 @@ struct Profile {
     bool supports_fragment_shader_barycentric{};
     bool has_incomplete_fragment_shader_barycentric{};
     bool has_broken_spirv_float_controls{};
-    bool has_broken_spirv_clamp{};
+    // This byte replaces the former has_broken_spirv_clamp bool. Keeping the
+    // field one byte wide preserves the serialized Profile layout, while the
+    // bit mask gives device-scoped code generation workarounds distinct cache
+    // identities without invalidating unaffected devices.
+    u8 codegen_quirks{};
     bool lower_left_origin_mode{};
     bool needs_manual_interpolation{};
     bool needs_lds_barriers{};
@@ -44,8 +56,30 @@ struct Profile {
     bool needs_unorm_fixup{};
     bool needs_clip_distance_emulation{};
     bool supports_shader_stencil_export{};
+    bool supports_buffer_device_address{};
+
+    [[nodiscard]] constexpr bool HasCodegenQuirk(const CodegenQuirk quirk) const {
+        return (codegen_quirks & static_cast<u8>(quirk)) != 0;
+    }
 
     bool operator==(const Profile&) const = default;
 };
+
+static_assert(sizeof(CodegenQuirk) == sizeof(u8));
+// Profile is serialized as raw bytes. Replacing the former bool with the u8
+// mask must not move fields or invalidate zero-mask caches on other devices.
+static_assert(sizeof(Profile) == 64);
+static_assert(static_cast<u8>(CodegenQuirk::BrokenSpirvClamp) == 1U);
+static_assert(static_cast<u8>(CodegenQuirk::DeferFormattedBufferTypesUntilLowering) == 2U);
+static_assert(static_cast<u8>(CodegenQuirk::LowerAliasedSharedU64ToU32) == 4U);
+static_assert(static_cast<u8>(CodegenQuirk::LowerNon32BitSharedToU32) == 8U);
+static_assert(static_cast<u8>(CodegenQuirk::SegmentedBdaPageTable) == 16U);
+static_assert(Profile{}.codegen_quirks == 0U);
+static_assert(Profile{.codegen_quirks =
+                          static_cast<u8>(CodegenQuirk::BrokenSpirvClamp)}
+                  .HasCodegenQuirk(CodegenQuirk::BrokenSpirvClamp));
+static_assert(!Profile{.codegen_quirks =
+                           static_cast<u8>(CodegenQuirk::BrokenSpirvClamp)}
+                   .HasCodegenQuirk(CodegenQuirk::DeferFormattedBufferTypesUntilLowering));
 
 }

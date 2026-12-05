@@ -39,13 +39,13 @@ typedef struct Lsx4GuestContextXmm128 {
     uint64_t high;
 } Lsx4GuestContextXmm128;
 
-
-
-
-
-
-
-
+/*
+ * The legacy prefix is intentionally first so old Box64 providers consume
+ * exactly sizeof(Lsx4GuestContextLegacyPrefix). Extended state is accepted
+ * only when magic, version, size, flags, and reserved fields all validate.
+ * XMM_VALID describes the low 128 bits only; it does not claim x87,
+ * YMM-upper, AVX-512, or signal-mask fidelity.
+ */
 typedef struct Lsx4GuestContextSnapshotV2 {
     Lsx4GuestContextLegacyPrefix legacy;
     uint32_t struct_size;

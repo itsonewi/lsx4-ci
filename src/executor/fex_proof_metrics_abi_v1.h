@@ -16,16 +16,16 @@ extern "C" {
 
 enum Lsx4FexProofMetricsModeV1 {
     LSX4_FEX_PROOF_METRICS_DISABLED = 0,
-
+    /* Compile/publication counters only; translated guest code is untouched. */
     LSX4_FEX_PROOF_METRICS_STATIC = 1,
-
+    /* Also inject an exact IR-block-entry counter. */
     LSX4_FEX_PROOF_METRICS_DYNAMIC = 2,
 };
 
-
-
-
-
+/*
+ * A metric bit identifies both its value field and all semantic masks.  A
+ * numeric zero is evidence only while its bit is present in valid_mask.
+ */
 enum Lsx4FexProofMetricBitsV1 {
     LSX4_FEX_PROOF_EXECUTED_GUEST_INSTRUCTION_ENTRIES = UINT64_C(1) << 0,
     LSX4_FEX_PROOF_EXECUTED_IR_BLOCK_ENTRIES = UINT64_C(1) << 1,
@@ -48,9 +48,9 @@ enum Lsx4FexProofMetricBitsV1 {
 };
 
 enum Lsx4FexProofCaptureFlagsV1 {
-
+    /* Fields are read in one bounded call, but without a global seqlock. */
     LSX4_FEX_PROOF_CAPTURE_RELAXED_MULTI_FIELD_SNAPSHOT = UINT32_C(1) << 0,
-
+    /* Instrumented and uninstrumented persistent blocks cannot mix. */
     LSX4_FEX_PROOF_CAPTURE_CODE_CACHE_DISABLED = UINT32_C(1) << 1,
 };
 
@@ -69,7 +69,7 @@ typedef struct Lsx4FexProofMetricsV1 {
     uint64_t static_mask;
     uint64_t dynamic_mask;
     uint64_t perturbed_mask;
-
+    /* Reserved for a future valid entry/attempt counter; not retirement. */
     uint64_t attempted_not_retired_mask;
     uint64_t epoch;
     uint64_t sequence;
@@ -97,7 +97,7 @@ typedef int32_t (*Lsx4FexBackendProofMetricsQueryFnV1)(
     Lsx4FexProofMetricsV1* metrics);
 
 #ifdef __cplusplus
-}
+} // extern "C"
 
 static_assert(offsetof(Lsx4FexProofMetricsV1, executed_guest_instruction_entries) == 112);
 static_assert(sizeof(Lsx4FexProofMetricsV1) == 256);

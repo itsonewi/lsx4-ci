@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <chrono>
 #include <sys/types.h>
 #include "common/types.h"
@@ -45,6 +46,11 @@ struct OrbisTimesec {
     u32 dst_sec;
 };
 
+static_assert(sizeof(OrbisTimesec) == 16);
+static_assert(offsetof(OrbisTimesec, t) == 0);
+static_assert(offsetof(OrbisTimesec, west_sec) == 8);
+static_assert(offsetof(OrbisTimesec, dst_sec) == 12);
+
 constexpr int ORBIS_CLOCK_REALTIME = 0;
 constexpr int ORBIS_CLOCK_VIRTUAL = 1;
 constexpr int ORBIS_CLOCK_PROF = 2;
@@ -78,7 +84,7 @@ u64 PS4_SYSV_ABI sceKernelReadTsc();
 s32 PS4_SYSV_ABI sceKernelClockGettime(u32 clock_id, OrbisKernelTimespec* tp);
 s32 PS4_SYSV_ABI sceKernelGettimezone(OrbisKernelTimezone* tz);
 s32 PS4_SYSV_ABI sceKernelConvertLocaltimeToUtc(time_t param_1, int64_t param_2, time_t* seconds,
-                                                OrbisKernelTimezone* timezone, s32* dst_seconds);
+                                                OrbisTimesec* st, s32* dst_seconds);
 
 s32 PS4_SYSV_ABI sceKernelConvertUtcToLocaltime(time_t time, time_t* local_time, OrbisTimesec* st,
                                                 u64* dst_sec);

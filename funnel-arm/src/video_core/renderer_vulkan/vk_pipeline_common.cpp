@@ -5,18 +5,22 @@
 
 #include <atomic>
 #include <bit>
+#include <cstring>
 #include <optional>
+#include <type_traits>
 
 #include "common/content_fingerprint.h"
 #include "shader_recompiler/resource.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_pipeline_common.h"
+#include "video_core/mobile_gpu_optimization.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/vulkan_driver_optimization.h"
 
 #ifdef __ANDROID__
 #include <android/log.h>
+#include <unistd.h>
 #endif
 
 namespace Vulkan {
@@ -83,9 +87,21 @@ struct PushConstantBindCache {
     u64 cmdbuf{};
     u64 recording_tick{};
     u64 state_epoch{};
-    u64 signature{};
+    Shader::PushData data{};
     bool valid{};
 };
+
+static_assert(std::is_trivially_copyable_v<Shader::PushData>);
+
+#ifdef __ANDROID__
+bool ExecutorVulkanOptimizationStatsEnabled() {
+    static const bool enabled =
+        ::access("/data/data/app.lsx4.android/files/lsx4-home/"
+                 "run-diagnostic-vulkan-optimization-stats",
+                 F_OK) == 0;
+    return enabled;
+}
+#endif
 
 }
 
@@ -100,8 +116,6 @@ Pipeline::~Pipeline() = default;
 void Pipeline::BindResources(DescriptorWrites& set_writes, const BufferBarriers& buffer_barriers,
                              const Shader::PushData& push_data) const {
     const auto cmdbuf = scheduler.CommandBuffer();
-    const auto bind_point =
-        IsCompute() ? vk::PipelineBindPoint::eCompute : vk::PipelineBindPoint::eGraphics;
 
     if (!buffer_barriers.empty()) {
         const auto dependencies = vk::DependencyInfo{
@@ -112,31 +126,29 @@ void Pipeline::BindResources(DescriptorWrites& set_writes, const BufferBarriers&
         scheduler.EndRendering(Scheduler::EndRenderingReason::PipelineResourceBarrier);
         cmdbuf.pipelineBarrier2(dependencies);
     }
+    const auto bind_point =
+        IsCompute() ? vk::PipelineBindPoint::eCompute : vk::PipelineBindPoint::eGraphics;
 
     const auto stage_flags = IsCompute() ? vk::ShaderStageFlagBits::eCompute : AllGraphicsStageBits;
     const u64 raw_cmdbuf =
         std::bit_cast<u64>(static_cast<VkCommandBuffer>(cmdbuf));
     const u64 recording_tick = scheduler.CurrentTick();
-    const bool dedup_enabled =
-        VideoCore::IsManagedVulkanDescriptorDeduplication();
-    u64 push_signature{};
-    if (dedup_enabled) {
-        Common::ContentFingerprint64 push_fingerprint{
-            Common::FingerprintDomain::DescriptorWrites};
-        push_fingerprint.Update(
-            std::span{reinterpret_cast<const u8*>(&push_data), sizeof(push_data)});
-        push_signature = push_fingerprint.Finish();
-    }
+    const bool descriptor_dedup_enabled =
+        VideoCore::IsManagedVulkanDescriptorDeduplication(
+            instance.GetCapabilityProfile()
+                .descriptor_binding.allow_exact_write_dedup_ab);
+    const bool push_dedup_enabled =
+        VideoCore::IsManagedVulkanPushConstantDeduplication();
     static thread_local std::array<PushConstantBindCache, 2> push_caches{};
     auto& push_cache = push_caches[IsCompute() ? 1u : 0u];
     const u64 push_epoch = scheduler.PushConstantEpoch(bind_point);
     const bool push_hit =
-        dedup_enabled &&
+        push_dedup_enabled &&
         push_cache.valid && push_cache.pipeline_identity == identity &&
         push_cache.cmdbuf == raw_cmdbuf &&
         push_cache.recording_tick == recording_tick &&
         push_cache.state_epoch == push_epoch &&
-        push_cache.signature == push_signature;
+        std::memcmp(&push_cache.data, &push_data, sizeof(push_data)) == 0;
     if (!push_hit) {
         cmdbuf.pushConstants(*pipeline_layout, stage_flags, 0u, sizeof(push_data), &push_data);
         const u64 post_push_epoch = scheduler.MarkPushConstants(bind_point);
@@ -145,24 +157,26 @@ void Pipeline::BindResources(DescriptorWrites& set_writes, const BufferBarriers&
             .cmdbuf = raw_cmdbuf,
             .recording_tick = recording_tick,
             .state_epoch = post_push_epoch,
-            .signature = push_signature,
+            .data = push_data,
             .valid = true,
         };
     }
     VideoCore::RecordVulkanPushConstants(push_hit);
 #ifdef __ANDROID__
-    static thread_local u64 push_attempts{};
-    static thread_local u64 push_hits{};
-    ++push_attempts;
-    push_hits += static_cast<u64>(push_hit);
-    if ((push_attempts & 8191u) == 0) {
-        __android_log_print(
-            ANDROID_LOG_INFO, "LSX4Native",
-            "[EXECUTOR_VK_STATE_DEDUP] kind=pushConstants attempts=%llu hits=%llu hitPct=%.1f",
-            static_cast<unsigned long long>(push_attempts),
-            static_cast<unsigned long long>(push_hits),
-            100.0 * static_cast<double>(push_hits) /
-                static_cast<double>(push_attempts));
+    if (ExecutorVulkanOptimizationStatsEnabled()) {
+        static thread_local u64 push_attempts{};
+        static thread_local u64 push_hits{};
+        ++push_attempts;
+        push_hits += static_cast<u64>(push_hit);
+        if ((push_attempts & 8191u) == 0 && !VideoCore::IsExecutorLiveQuiet()) {
+            __android_log_print(
+                ANDROID_LOG_INFO, "LSX4Native",
+                "[EXECUTOR_VK_STATE_DEDUP] kind=pushConstants attempts=%llu hits=%llu hitPct=%.1f",
+                static_cast<unsigned long long>(push_attempts),
+                static_cast<unsigned long long>(push_hits),
+                100.0 * static_cast<double>(push_hits) /
+                    static_cast<double>(push_attempts));
+        }
     }
 #endif
 
@@ -173,10 +187,10 @@ void Pipeline::BindResources(DescriptorWrites& set_writes, const BufferBarriers&
     static thread_local std::array<DescriptorBindCache, 2> bind_caches{};
     auto& bind_cache = bind_caches[IsCompute() ? 1u : 0u];
     const std::optional<u64> descriptor_signature =
-        dedup_enabled ? DescriptorWritesSignature(set_writes) : std::nullopt;
+        descriptor_dedup_enabled ? DescriptorWritesSignature(set_writes) : std::nullopt;
     const u64 descriptor_epoch = scheduler.DescriptorBindEpoch(bind_point);
     const bool descriptor_hit =
-        dedup_enabled &&
+        descriptor_dedup_enabled &&
         descriptor_signature.has_value() &&
         bind_cache.valid && bind_cache.pipeline_identity == identity &&
         bind_cache.cmdbuf == raw_cmdbuf &&

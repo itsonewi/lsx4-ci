@@ -12,8 +12,10 @@
 namespace AmdGpu {
 
 struct Buffer {
-    u64 base_address : 44;
-    u64 _padding0 : 4;
+    // Hardware ignores descriptor bits 40..43.  They are reserved metadata,
+    // not part of the guest GPU virtual address.
+    u64 base_address : 40;
+    u64 _padding0 : 8;
     u64 stride : 14;
     u64 cache_swizzle : 1;
     u64 swizzle_enable : 1;

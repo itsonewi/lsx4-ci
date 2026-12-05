@@ -568,6 +568,14 @@ struct RuntimeStatsSnapshot {
 void ConfigureTranslationStore(const std::string& root_dir, const std::string& title_id,
                                    std::uint64_t executable_fingerprint, bool enabled);
 std::string DescribeTranslationEngineJson();
+bool ExerciseIndirectEdgeCacheLifetime();
+bool ExerciseOwnedGuestStackAccess();
+bool ExerciseScalarMoveMemoryContract(std::uint8_t* storage, std::size_t bytes);
+bool ExerciseInstructionHelperCallBoundary(std::uint8_t* storage, std::size_t bytes);
+bool ExerciseStaticEdgeAdapter(std::uint8_t* storage, std::size_t bytes);
+// The caller supplies a readable/writable guest range, also used for decoding.
+bool ExerciseNativeFaultDescriptorCapacity(std::uint8_t* storage, std::size_t bytes);
+bool ExerciseNativeSemanticDescriptorStorage(std::uint8_t* storage, std::size_t bytes);
 std::string ExerciseTranslationEngineJson();
 extern "C" bool ExecutorProbeTranslationMetadata(
     std::uint64_t guest_rip, TranslationRecord* out) noexcept;

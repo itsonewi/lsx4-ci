@@ -85,6 +85,8 @@ static bool ExecuteCopyShaderHLE(const Shader::Info& info, const AmdGpu::Compute
 
     const bool managed_batching =
         VideoCore::IsManagedVulkanTransferCoalescing();
+    const bool defer_managed_source_transfer_range =
+        VideoCore::IsManagedVulkanHleTransferDeferral();
 #ifdef __ANDROID__
     // The stock copy shader is frequently used to assemble small read-only
     // draw buffers. If both sides still have authoritative CPU backing, doing
@@ -124,8 +126,12 @@ static bool ExecuteCopyShaderHLE(const Shader::Info& info, const AmdGpu::Compute
             const VAddr destination =
                 dst_buf_sharp.base_address + copy.dstOffset;
             VideoCore::PageManager::PrepareBulkGuestWrite(destination, copy.size);
+            VideoCore::PageManager::EnterBulkGuestWrite(destination, copy.size);
+            VideoCore::BeginBulkGuestWrite(destination, copy.size);
             std::memmove(reinterpret_cast<void*>(destination),
                          reinterpret_cast<const void*>(source), copy.size);
+            VideoCore::PageManager::LeaveBulkGuestWrite(destination, copy.size);
+            VideoCore::EndBulkGuestWrite();
         }
         static u64 cpu_batches = 0;
         static u64 cpu_regions = 0;
@@ -144,6 +150,9 @@ static bool ExecuteCopyShaderHLE(const Shader::Info& info, const AmdGpu::Compute
         return true;
     }
 #endif
+    auto buffer_upload_batch =
+        managed_batching ? scheduler.BeginBufferUploadBatch()
+                         : Scheduler::ScopedBufferUploadBatch{};
     static constexpr vk::MemoryBarrier ReadBarrier{
         .srcAccessMask = vk::AccessFlagBits::eMemoryWrite,
         .dstAccessMask =
@@ -200,7 +209,8 @@ static bool ExecuteCopyShaderHLE(const Shader::Info& info, const AmdGpu::Compute
                 ? buffer_cache.ObtainReadOnlyBuffer(
                       src_buf_sharp.base_address + src_offset_min,
                       src_offset_max - src_offset_min,
-                      VideoCore::BufferCache::ReadOnlyBufferUsage::Storage)
+                      VideoCore::BufferCache::ReadOnlyBufferUsage::HleTransfer, {},
+                      defer_managed_source_transfer_range)
                 : buffer_cache.ObtainBuffer(
                       src_buf_sharp.base_address + src_offset_min,
                       src_offset_max - src_offset_min, false);
@@ -230,7 +240,9 @@ static bool ExecuteCopyShaderHLE(const Shader::Info& info, const AmdGpu::Compute
         batch_start = batch_end;
     }
 
-    if (!managed_batching) {
+    if (managed_batching) {
+        buffer_upload_batch.Flush();
+    } else {
         scheduler.CommandBuffer().pipelineBarrier(
             vk::PipelineStageFlagBits::eTransfer,
             vk::PipelineStageFlagBits::eAllCommands,

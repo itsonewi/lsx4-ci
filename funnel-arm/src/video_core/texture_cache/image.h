@@ -49,12 +49,14 @@ struct UniqueImage {
     UniqueImage(UniqueImage&& other)
         : allocator{std::exchange(other.allocator, VK_NULL_HANDLE)},
           allocation{std::exchange(other.allocation, VK_NULL_HANDLE)},
-          image{std::exchange(other.image, VK_NULL_HANDLE)}, image_ci{std::move(other.image_ci)} {}
+          image{std::exchange(other.image, VK_NULL_HANDLE)}, image_ci{std::move(other.image_ci)},
+          allocation_size{std::exchange(other.allocation_size, 0)} {}
     UniqueImage& operator=(UniqueImage&& other) {
         image = std::exchange(other.image, VK_NULL_HANDLE);
         allocator = std::exchange(other.allocator, VK_NULL_HANDLE);
         allocation = std::exchange(other.allocation, VK_NULL_HANDLE);
         image_ci = std::move(other.image_ci);
+        allocation_size = std::exchange(other.allocation_size, 0);
         return *this;
     }
 
@@ -75,15 +77,29 @@ public:
     VmaAllocation allocation{};
     vk::Image image{};
     vk::ImageCreateInfo image_ci{};
+    u64 allocation_size{};
 };
 
 constexpr Common::SlotId NULL_IMAGE_ID{0};
 
 class BlitHelper;
 
+// The first guest binding is known before a texture-cache VkImage is created.
+// Keeping that role independent from TextureCache avoids a header cycle and
+// lets exact mobile profiles request only the Vulkan usages they really need.
+enum class ImageBackingRole : u8 {
+    Universal,
+    Texture,
+    Storage,
+    RenderTarget,
+    DepthTarget,
+    VideoOut,
+};
+
 struct Image {
     Image(const Vulkan::Instance& instance, Vulkan::Scheduler& scheduler, BlitHelper& blit_helper,
-          Common::SlotVector<ImageView>& slot_image_views, const ImageInfo& info);
+          Common::SlotVector<ImageView>& slot_image_views, const ImageInfo& info,
+          ImageBackingRole initial_role = ImageBackingRole::Universal);
     ~Image();
 
     Image(const Image&) = delete;
@@ -142,6 +158,15 @@ struct Image {
     void Clear(const vk::ClearValue& clear_value, const VideoCore::SubresourceRange& range);
 
     void SetBackingSamples(u32 num_samples, bool copy_backing = true);
+    void EnsureBackingRole(ImageBackingRole role);
+
+    [[nodiscard]] u64 AllocatedBackingBytes() const noexcept {
+        u64 bytes = 0;
+        for (const auto& image_backing : backing_images) {
+            bytes += image_backing.image.allocation_size;
+        }
+        return bytes;
+    }
 
 public:
     const Vulkan::Instance* instance;
@@ -154,11 +179,25 @@ public:
     ImageFlagBits flags = ImageFlagBits::Dirty;
     VAddr track_addr = 0;
     VAddr track_addr_end = 0;
+    // Marker-gated PageManager residency leases are separate from ordinary
+    // texture watchers.  The metadata vector also covers CMask/FMask/HTile
+    // backing ranges, whose addresses are not part of info.guest_address.
+    struct HleTextureResidencyRange {
+        VAddr source_address{};
+        VAddr address{};
+        u64 size{};
+    };
+    bool hle_main_residency_tracked{};
+    boost::container::small_vector<HleTextureResidencyRange, 3>
+        hle_meta_residencies{};
     ImageId depth_id{};
     u64 depth_uid{};
 
     vk::ImageUsageFlags usage_flags;
     vk::FormatFeatureFlags2 format_features;
+    // Multisampled color attachments may need a role-scoped usage set because adding Storage can
+    // remove their requested sample count from VkImageFormatProperties on mobile drivers.
+    bool role_scoped_usage{};
     struct State {
         vk::PipelineStageFlags2 pl_stage = vk::PipelineStageFlagBits2::eAllCommands;
         vk::AccessFlags2 access_mask = vk::AccessFlagBits2::eNone;

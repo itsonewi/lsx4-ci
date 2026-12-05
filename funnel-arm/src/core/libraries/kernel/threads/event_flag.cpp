@@ -1,3 +1,9 @@
+#if defined(LSX4_APPLE_RUNTIME)
+#include "AppleHostServices.h"
+#define LSX4_EVENT_HOST_TID() Lsx4::Apple::HostThreadId()
+#else
+#define LSX4_EVENT_HOST_TID() ::syscall(SYS_gettid)
+#endif
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -16,16 +22,18 @@
 #include "core/libraries/kernel/orbis_error.h"
 #include "core/libraries/libs.h"
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 #include <android/log.h>
+#if !defined(__APPLE__)
 #include <sys/syscall.h>
+#endif
 #include <unistd.h>
 #include "core/libraries/kernel/threads/pthread.h"
 #endif
 
 namespace Libraries::Kernel {
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 extern "C" bool executor_live_mono_abba_consume_resume_event_escape(const char* event_name,
                                                                     std::uint64_t bits)
     __attribute__((weak));
@@ -94,6 +102,83 @@ static void RunMonoPendingSignalSafePointFromEventFlagWait(std::unique_lock<std:
     executor_live_mono_run_pending_signal_safe_point();
     lock.lock();
 }
+
+// Mono's stop-the-world SIGUSR1 may target a guest thread while that thread is
+// asleep in sceKernelWaitEventFlag.  Unlike pthread condvars and semaphores,
+// event flags do not sleep on Pthread::wake_sem, so the normal targeted wake
+// cannot make the thread reach a signal safe-point.  Track only the currently
+// blocked waits and wake them when that exact guest thread has a pending
+// signal.  This is deliberately notification-driven: ordinary PS4 event flags
+// remain fully asleep and never acquire a periodic polling cost.
+class EventFlagPendingSignalWaiter {
+public:
+    EventFlagPendingSignalWaiter(Pthread* guest_thread, std::condition_variable& condition)
+        : guest_thread(guest_thread), condition(&condition) {
+        if (guest_thread == nullptr || !executor_live_mono_run_pending_signal_safe_point) {
+            return;
+        }
+        std::lock_guard lock{RegistryMutex()};
+        next = RegistryHead();
+        RegistryHead() = this;
+        registered = true;
+    }
+
+    ~EventFlagPendingSignalWaiter() {
+        if (!registered) {
+            return;
+        }
+        std::lock_guard lock{RegistryMutex()};
+        auto** link = &RegistryHead();
+        while (*link != nullptr && *link != this) {
+            link = &(*link)->next;
+        }
+        if (*link == this) {
+            *link = next;
+        }
+    }
+
+    bool Pending() const {
+        return signal_pending.load(std::memory_order_acquire);
+    }
+
+    bool Consume() {
+        return signal_pending.exchange(false, std::memory_order_acq_rel);
+    }
+
+    static void Notify(Pthread* target) {
+        if (target == nullptr) {
+            return;
+        }
+        std::lock_guard lock{RegistryMutex()};
+        for (auto* waiter = RegistryHead(); waiter != nullptr; waiter = waiter->next) {
+            if (waiter->guest_thread != target) {
+                continue;
+            }
+            waiter->signal_pending.store(true, std::memory_order_release);
+            // Multiple guest threads may wait on the same event flag.  Wake all
+            // so the targeted waiter's predicate is guaranteed to be observed;
+            // non-target waiters immediately return to sleep.
+            waiter->condition->notify_all();
+        }
+    }
+
+private:
+    static std::mutex& RegistryMutex() {
+        static std::mutex mutex;
+        return mutex;
+    }
+
+    static EventFlagPendingSignalWaiter*& RegistryHead() {
+        static EventFlagPendingSignalWaiter* head = nullptr;
+        return head;
+    }
+
+    Pthread* guest_thread{};
+    std::condition_variable* condition{};
+    std::atomic_bool signal_pending{false};
+    EventFlagPendingSignalWaiter* next{};
+    bool registered{};
+};
 #endif
 
 constexpr int ORBIS_KERNEL_EVF_ATTR_TH_FIFO = 0x01;
@@ -139,7 +224,8 @@ public:
                     (wait_mode == WaitMode::Or && (m_bits & bits) != 0));
         };
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        EventFlagPendingSignalWaiter pending_signal_waiter{g_curthread, m_cond_var};
         if (m_name == "resumeEvent" && (bits & 1) != 0) {
             const int need =
                 g_executor_live_mono_resume_waiters_to_release.load(std::memory_order_acquire);
@@ -170,7 +256,42 @@ public:
                    executor_live_mono_abba_consume_resume_event_escape(m_name.c_str(), bits);
         };
 
-        if (infinitely) {
+        // The 1 ms Android poll exists solely so Mono's synthetic resume event can
+        // run pending signal safe-points while the guest is suspended.  Applying
+        // it to every PS4 event flag wakes ordinary game/audio waiters at 1 kHz
+        // and serializes them through the global pending-signal path even for
+        // titles that do not use Mono.  Keep the workaround scoped to the event
+        // it was designed for; all normal event flags retain predicate waits.
+        const bool needs_mono_safe_point_poll = m_name == "resumeEvent";
+        if (!needs_mono_safe_point_poll) {
+            if (infinitely) {
+                while (!waitFunc()) {
+                    m_cond_var.wait(lock, [&] {
+                        return waitFunc() || pending_signal_waiter.Pending();
+                    });
+                    if (pending_signal_waiter.Consume()) {
+                        RunMonoPendingSignalSafePointFromEventFlagWait(lock);
+                    }
+                }
+            } else {
+                const auto deadline = start + std::chrono::microseconds(micros);
+                while (!waitFunc()) {
+                    if (!m_cond_var.wait_until(lock, deadline, [&] {
+                            return waitFunc() || pending_signal_waiter.Pending();
+                        })) {
+                        if (result != nullptr) {
+                            *result = m_bits;
+                        }
+                        *ptr_micros = 0;
+                        --m_waiting_threads;
+                        return ORBIS_KERNEL_ERROR_ETIMEDOUT;
+                    }
+                    if (pending_signal_waiter.Consume()) {
+                        RunMonoPendingSignalSafePointFromEventFlagWait(lock);
+                    }
+                }
+            }
+        } else if (infinitely) {
             while (!waitFunc()) {
                 if (shouldEscapeMonoAbbaResume()) {
                     executor_abba_resume_escape = true;
@@ -210,6 +331,9 @@ public:
                 m_cond_var.wait_for(lock, slice);
             }
         }
+        if (pending_signal_waiter.Consume()) {
+            RunMonoPendingSignalSafePointFromEventFlagWait(lock);
+        }
 #else
         if (infinitely) {
             m_cond_var.wait(lock, waitFunc);
@@ -227,7 +351,7 @@ public:
         --m_waiting_threads;
         if (result != nullptr) {
             *result = m_bits;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             if (executor_abba_resume_escape) {
                 *result = bits;
             }
@@ -239,7 +363,7 @@ public:
                            .count();
         if (result != nullptr) {
             *result = m_bits;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             if (executor_abba_resume_escape) {
                 *result = bits;
             }
@@ -285,7 +409,7 @@ public:
 
         m_bits |= bits;
         m_cond_var.notify_all();
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         const bool ef_interesting = ExecutorTraceHotEventFlagSet() &&
             g_curthread && (g_curthread->name.find("UnityWorker") != std::string::npos ||
                             g_curthread->name.find("UnityPreload") != std::string::npos ||
@@ -344,7 +468,7 @@ public:
         m_status = Status::Set;
     }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     u64 DebugBits() {
         std::lock_guard lock{m_mutex};
         return m_bits;
@@ -373,6 +497,12 @@ private:
     u64 m_bits = 0;
 };
 
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+extern "C" void executor_live_mono_notify_pending_event_flag_waiter(void* guest_thread) {
+    EventFlagPendingSignalWaiter::Notify(static_cast<Pthread*>(guest_thread));
+}
+#endif
+
 using OrbisKernelUseconds = u32;
 using OrbisKernelEventFlag = EventFlagInternal*;
 
@@ -380,11 +510,12 @@ struct OrbisKernelEventFlagOptParam {
     size_t size;
 };
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 static std::atomic<OrbisKernelEventFlag> g_executor_live_mono_resume_event{nullptr};
 static void TraceLiveEventFlag(const char* op, OrbisKernelEventFlag ef, u64 before, u64 after,
                                u64 bitPattern, u32 waitMode, u64 result,
                                const OrbisKernelUseconds* timeout, int ret);
+static bool EventFlagDiagnosticsEnabled();
 
 extern "C" bool executor_live_signal_mono_resume_event_for_live_abba() {
     if (!ExecutorAllowAndroidMonoPostAckResumeEventRelease()) {
@@ -406,17 +537,24 @@ extern "C" bool executor_live_signal_mono_resume_event_for_live_abba() {
         return false;
     }
 
-    const u64 before = ef->DebugBits();
+    const bool diagnostics_enabled = EventFlagDiagnosticsEnabled();
+    u64 before = 0;
+    if (diagnostics_enabled) {
+        before = ef->DebugBits();
+    }
     ef->Set(1);
-    TraceLiveEventFlag("set_mono_abba_resume", ef, before, ef->DebugBits(), 1, 0, 0, nullptr,
-                       ORBIS_OK);
-    static std::atomic_int log_budget{64};
-    if (log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
-        __android_log_print(ANDROID_LOG_WARN, "LSX4Native",
-                            "[EXECUTOR_MONO_RESUME_EVENT_SIGNAL] result=ok ef=%p before=0x%llx "
-                            "after=0x%llx",
-                            ef, static_cast<unsigned long long>(before),
-                            static_cast<unsigned long long>(ef->DebugBits()));
+    if (diagnostics_enabled) {
+        const u64 after = ef->DebugBits();
+        TraceLiveEventFlag("set_mono_abba_resume", ef, before, after, 1, 0, 0, nullptr,
+                           ORBIS_OK);
+        static std::atomic_int log_budget{64};
+        if (log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
+            __android_log_print(ANDROID_LOG_WARN, "LSX4Native",
+                                "[EXECUTOR_MONO_RESUME_EVENT_SIGNAL] result=ok ef=%p "
+                                "before=0x%llx after=0x%llx",
+                                ef, static_cast<unsigned long long>(before),
+                                static_cast<unsigned long long>(after));
+        }
     }
     return true;
 }
@@ -441,6 +579,18 @@ static const EventFlagTraceConfig& GetEventFlagTraceConfig() {
         .render_thread_only = ExecutorEnvFlag("EXECUTOR_TRACE_LIVE_RENDER_THREAD_ONLY"),
     };
     return config;
+}
+
+static bool EventFlagDiagnosticsEnabled() {
+    static const bool enabled = [] {
+        const auto& config = GetEventFlagTraceConfig();
+        return config.light_oracle || config.live_wide || config.live_sync ||
+               ExecutorTraceHotEventFlagSet() ||
+               ::access("/data/data/app.lsx4.android/files/lsx4-home/"
+                        "run-diagnostic-event-flag",
+                        F_OK) == 0;
+    }();
+    return enabled;
 }
 
 static bool IsWatchedEventFlag(OrbisKernelEventFlag ef, bool mark);
@@ -496,6 +646,9 @@ static bool IsCurrentLiveInterestingThread() {
 }
 
 static bool IsWatchedEventFlag(OrbisKernelEventFlag ef, bool mark) {
+    if (!EventFlagDiagnosticsEnabled()) {
+        return false;
+    }
     static std::atomic<std::uintptr_t> watched[128]{};
     const auto value = reinterpret_cast<std::uintptr_t>(ef);
     if (value == 0) {
@@ -522,6 +675,9 @@ static bool IsWatchedEventFlag(OrbisKernelEventFlag ef, bool mark) {
 static void TraceLiveEventFlag(const char* op, OrbisKernelEventFlag ef, u64 before, u64 after,
                                u64 bit_pattern, u32 wait_mode, u64 result_pat, const u32* timeout,
                                int ret) {
+    if (!EventFlagDiagnosticsEnabled()) {
+        return;
+    }
     const bool interesting = IsCurrentLiveInterestingThread();
     const bool targeted = ShouldTraceTargetedEventFlag(op, ef);
     if (interesting) {
@@ -550,7 +706,7 @@ static void TraceLiveEventFlag(const char* op, OrbisKernelEventFlag ef, u64 befo
         "after=0x%llx bits=0x%llx waitMode=0x%x result=0x%llx timeout=%lld ret=0x%x "
         "waiters=%d name=%s",
         op, g_curthread ? g_curthread->name.c_str() : "<no-gcurthread>",
-        static_cast<long>(::syscall(SYS_gettid)), interesting ? 0u : 1u, ef,
+        static_cast<long>(LSX4_EVENT_HOST_TID()), interesting ? 0u : 1u, ef,
         static_cast<unsigned long long>(before), static_cast<unsigned long long>(after),
         static_cast<unsigned long long>(bit_pattern), wait_mode,
         static_cast<unsigned long long>(result_pat),
@@ -560,6 +716,9 @@ static void TraceLiveEventFlag(const char* op, OrbisKernelEventFlag ef, u64 befo
 
 static void TraceLiveEventFlagDuration(OrbisKernelEventFlag ef, int ret, long long elapsed_us,
                                        const u32* timeout) {
+    if (!EventFlagDiagnosticsEnabled()) {
+        return;
+    }
     if (!IsCurrentLiveInterestingThread() &&
         !ShouldTraceTargetedEventFlag("wait_return", ef) && !IsWatchedEventFlag(ef, false)) {
         return;
@@ -572,7 +731,7 @@ static void TraceLiveEventFlagDuration(OrbisKernelEventFlag ef, int ret, long lo
                         "[EXECUTOR_LIVE_EVF_WAIT_TIME] thread=%s tid=%ld ef=%p "
                         "elapsed_us=%lld timeout_after=%lld ret=0x%x waiters=%d name=%s",
                         g_curthread ? g_curthread->name.c_str() : "<no-gcurthread>",
-                        static_cast<long>(::syscall(SYS_gettid)), ef, elapsed_us,
+                        static_cast<long>(LSX4_EVENT_HOST_TID()), ef, elapsed_us,
                         timeout ? static_cast<long long>(*timeout) : -1LL, static_cast<u32>(ret),
                         ef ? ef->DebugWaiterCount() : -1,
                         ef ? ef->DebugName().c_str() : "<null>");
@@ -583,13 +742,16 @@ static std::shared_ptr<std::atomic_bool> BeginLiveEventFlagWaitWatch(OrbisKernel
                                                                      u64 bit_pattern,
                                                                      u32 wait_mode,
                                                                      const u32* timeout) {
+    if (!EventFlagDiagnosticsEnabled()) {
+        return {};
+    }
     if ((!ShouldTraceLiveEventFlag() || !IsCurrentLiveInterestingThread()) &&
         !ShouldTraceTargetedEventFlag("wait_enter", ef)) {
         return {};
     }
     const auto done = std::make_shared<std::atomic_bool>(false);
     const std::string thread_name = g_curthread ? g_curthread->name : "<no-gcurthread>";
-    const long tid = static_cast<long>(::syscall(SYS_gettid));
+    const long tid = static_cast<long>(LSX4_EVENT_HOST_TID());
     const long long timeout_value = timeout ? static_cast<long long>(*timeout) : -1LL;
     const std::string name = ef ? ef->DebugName() : "<null>";
     std::thread([done, ef, before, bit_pattern, wait_mode, timeout_value, thread_name, tid, name] {
@@ -659,32 +821,42 @@ int PS4_SYSV_ABI sceKernelCreateEventFlag(OrbisKernelEventFlag* ef, const char* 
     }
 
     *ef = new EventFlagInternal(std::string(pName), thread_mode, queue_mode, initPattern);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (std::strcmp(pName, "resumeEvent") == 0) {
         g_executor_live_mono_resume_event.store(*ef, std::memory_order_release);
     }
-    TraceLiveEventFlag("create", *ef, initPattern, initPattern, initPattern, attr, 0, nullptr,
-                       ORBIS_OK);
+    if (EventFlagDiagnosticsEnabled()) {
+        TraceLiveEventFlag("create", *ef, initPattern, initPattern, initPattern, attr, 0, nullptr,
+                           ORBIS_OK);
+    }
 #endif
     return ORBIS_OK;
 }
 
 int PS4_SYSV_ABI sceKernelDeleteEventFlag(OrbisKernelEventFlag ef) {
     if (ef == nullptr) {
-#ifdef __ANDROID__
-        TraceLiveEventFlag("delete_missing", ef, 0, 0, 0, 0, 0, nullptr,
-                           ORBIS_KERNEL_ERROR_ESRCH);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        if (EventFlagDiagnosticsEnabled()) {
+            TraceLiveEventFlag("delete_missing", ef, 0, 0, 0, 0, 0, nullptr,
+                               ORBIS_KERNEL_ERROR_ESRCH);
+        }
 #endif
         return ORBIS_KERNEL_ERROR_ESRCH;
     }
 
-#ifdef __ANDROID__
-    const u64 before = ef->DebugBits();
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    const bool diagnostics_enabled = EventFlagDiagnosticsEnabled();
+    u64 before = 0;
+    if (diagnostics_enabled) {
+        before = ef->DebugBits();
+    }
     OrbisKernelEventFlag expected = ef;
     g_executor_live_mono_resume_event.compare_exchange_strong(expected, nullptr,
                                                               std::memory_order_acq_rel,
                                                               std::memory_order_acquire);
-    TraceLiveEventFlag("delete", ef, before, before, 0, 0, 0, nullptr, ORBIS_OK);
+    if (diagnostics_enabled) {
+        TraceLiveEventFlag("delete", ef, before, before, 0, 0, 0, nullptr, ORBIS_OK);
+    }
 #endif
     delete ef;
     return ORBIS_OK;
@@ -696,17 +868,19 @@ int PS4_SYSV_ABI sceKernelOpenEventFlag(OrbisKernelEventFlag* ef, const char* pN
     if (ef == nullptr) {
         return ORBIS_KERNEL_ERROR_EINVAL;
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     *ef = new EventFlagInternal(pName ? std::string(pName) : std::string("android-opened-event"),
                                 EventFlagInternal::ThreadMode::Multi,
                                 EventFlagInternal::QueueMode::Fifo,
                                 std::numeric_limits<u64>::max());
-    __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
-                        "[EXECUTOR_EVENT_FLAG_OPEN] name=%s flags=0x%x synthetic=%p",
-                        pName ? pName : "<null>", flags, *ef);
-    TraceLiveEventFlag("open_synthetic", *ef, std::numeric_limits<u64>::max(),
-                       std::numeric_limits<u64>::max(), 0, static_cast<u32>(flags), 0, nullptr,
-                       ORBIS_OK);
+    if (EventFlagDiagnosticsEnabled()) {
+        __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
+                            "[EXECUTOR_EVENT_FLAG_OPEN] name=%s flags=0x%x synthetic=%p",
+                            pName ? pName : "<null>", flags, *ef);
+        TraceLiveEventFlag("open_synthetic", *ef, std::numeric_limits<u64>::max(),
+                           std::numeric_limits<u64>::max(), 0, static_cast<u32>(flags), 0, nullptr,
+                           ORBIS_OK);
+    }
 #else
     if (pOptParam != nullptr) {
         return ORBIS_KERNEL_ERROR_EINVAL;
@@ -721,15 +895,19 @@ int PS4_SYSV_ABI sceKernelOpenEventFlag(OrbisKernelEventFlag* ef, const char* pN
 int PS4_SYSV_ABI sceKernelCloseEventFlag(OrbisKernelEventFlag ef) {
     LOG_INFO(Kernel_Event, "called ef = {}", static_cast<void*>(ef));
     if (ef == nullptr) {
-#ifdef __ANDROID__
-        TraceLiveEventFlag("close_missing", ef, 0, 0, 0, 0, 0, nullptr,
-                           ORBIS_KERNEL_ERROR_ESRCH);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        if (EventFlagDiagnosticsEnabled()) {
+            TraceLiveEventFlag("close_missing", ef, 0, 0, 0, 0, 0, nullptr,
+                               ORBIS_KERNEL_ERROR_ESRCH);
+        }
 #endif
         return ORBIS_KERNEL_ERROR_ESRCH;
     }
-#ifdef __ANDROID__
-    const u64 before = ef->DebugBits();
-    TraceLiveEventFlag("close", ef, before, before, 0, 0, 0, nullptr, ORBIS_OK);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    if (EventFlagDiagnosticsEnabled()) {
+        const u64 before = ef->DebugBits();
+        TraceLiveEventFlag("close", ef, before, before, 0, 0, 0, nullptr, ORBIS_OK);
+    }
 #endif
     delete ef;
     return ORBIS_OK;
@@ -738,18 +916,40 @@ int PS4_SYSV_ABI sceKernelCloseEventFlag(OrbisKernelEventFlag ef) {
 int PS4_SYSV_ABI sceKernelClearEventFlag(OrbisKernelEventFlag ef, u64 bitPattern) {
     LOG_DEBUG(Kernel_Event, "called");
     if (ef == nullptr) {
-#ifdef __ANDROID__
-        TraceLiveEventFlag("clear_missing", ef, 0, 0, bitPattern, 0, 0, nullptr,
-                           ORBIS_KERNEL_ERROR_ESRCH);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        if (EventFlagDiagnosticsEnabled()) {
+            TraceLiveEventFlag("clear_missing", ef, 0, 0, bitPattern, 0, 0, nullptr,
+                               ORBIS_KERNEL_ERROR_ESRCH);
+        }
 #endif
         return ORBIS_KERNEL_ERROR_ESRCH;
     }
-#ifdef __ANDROID__
-    const u64 before = ef->DebugBits();
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    const bool diagnostics_enabled = EventFlagDiagnosticsEnabled();
+    u64 before = 0;
+    if (diagnostics_enabled) {
+        before = ef->DebugBits();
+    }
 #endif
     ef->Clear(bitPattern);
-#ifdef __ANDROID__
-    TraceLiveEventFlag("clear", ef, before, ef->DebugBits(), bitPattern, 0, 0, nullptr, ORBIS_OK);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    if (diagnostics_enabled) {
+        const u64 after = ef->DebugBits();
+        if (ef->DebugName() == "resumeEvent") {
+            static std::atomic_int executor_mono_clear_log_budget{96};
+            if (executor_mono_clear_log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
+                __android_log_print(
+                    ANDROID_LOG_INFO, "LSX4Native",
+                    "[EXECUTOR_MONO_EVF_AUDIT] op=clear thread=%s before=0x%llx "
+                    "after=0x%llx pattern=0x%llx",
+                    g_curthread ? g_curthread->name.c_str() : "<no-gcurthread>",
+                    static_cast<unsigned long long>(before),
+                    static_cast<unsigned long long>(after),
+                    static_cast<unsigned long long>(bitPattern));
+            }
+        }
+        TraceLiveEventFlag("clear", ef, before, after, bitPattern, 0, 0, nullptr, ORBIS_OK);
+    }
 #endif
     return ORBIS_OK;
 }
@@ -758,20 +958,28 @@ int PS4_SYSV_ABI sceKernelCancelEventFlag(OrbisKernelEventFlag ef, u64 setPatter
                                           int* pNumWaitThreads) {
     LOG_DEBUG(Kernel_Event, "called");
     if (ef == nullptr) {
-#ifdef __ANDROID__
-        TraceLiveEventFlag("cancel_missing", ef, 0, 0, setPattern, 0, 0, nullptr,
-                           ORBIS_KERNEL_ERROR_ESRCH);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        if (EventFlagDiagnosticsEnabled()) {
+            TraceLiveEventFlag("cancel_missing", ef, 0, 0, setPattern, 0, 0, nullptr,
+                               ORBIS_KERNEL_ERROR_ESRCH);
+        }
 #endif
         return ORBIS_KERNEL_ERROR_ESRCH;
     }
-#ifdef __ANDROID__
-    const u64 before = ef->DebugBits();
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    const bool diagnostics_enabled = EventFlagDiagnosticsEnabled();
+    u64 before = 0;
+    if (diagnostics_enabled) {
+        before = ef->DebugBits();
+    }
 #endif
     ef->Cancel(setPattern, pNumWaitThreads);
-#ifdef __ANDROID__
-    TraceLiveEventFlag("cancel", ef, before, ef->DebugBits(), setPattern, 0,
-                       pNumWaitThreads ? static_cast<u64>(*pNumWaitThreads) : 0, nullptr,
-                       ORBIS_OK);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    if (diagnostics_enabled) {
+        TraceLiveEventFlag("cancel", ef, before, ef->DebugBits(), setPattern, 0,
+                           pNumWaitThreads ? static_cast<u64>(*pNumWaitThreads) : 0, nullptr,
+                           ORBIS_OK);
+    }
 #endif
     return ORBIS_OK;
 }
@@ -779,18 +987,40 @@ int PS4_SYSV_ABI sceKernelCancelEventFlag(OrbisKernelEventFlag ef, u64 setPatter
 int PS4_SYSV_ABI sceKernelSetEventFlag(OrbisKernelEventFlag ef, u64 bitPattern) {
     LOG_TRACE(Kernel_Event, "called");
     if (ef == nullptr) {
-#ifdef __ANDROID__
-        TraceLiveEventFlag("set_missing", ef, 0, 0, bitPattern, 0, 0, nullptr,
-                           ORBIS_KERNEL_ERROR_ESRCH);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        if (EventFlagDiagnosticsEnabled()) {
+            TraceLiveEventFlag("set_missing", ef, 0, 0, bitPattern, 0, 0, nullptr,
+                               ORBIS_KERNEL_ERROR_ESRCH);
+        }
 #endif
         return ORBIS_KERNEL_ERROR_ESRCH;
     }
-#ifdef __ANDROID__
-    const u64 before = ef->DebugBits();
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    const bool diagnostics_enabled = EventFlagDiagnosticsEnabled();
+    u64 before = 0;
+    if (diagnostics_enabled) {
+        before = ef->DebugBits();
+    }
 #endif
     ef->Set(bitPattern);
-#ifdef __ANDROID__
-    TraceLiveEventFlag("set", ef, before, ef->DebugBits(), bitPattern, 0, 0, nullptr, ORBIS_OK);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    if (diagnostics_enabled) {
+        const u64 after = ef->DebugBits();
+        if (ef->DebugName() == "resumeEvent") {
+            static std::atomic_int executor_mono_set_log_budget{96};
+            if (executor_mono_set_log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
+                __android_log_print(
+                    ANDROID_LOG_INFO, "LSX4Native",
+                    "[EXECUTOR_MONO_EVF_AUDIT] op=set thread=%s before=0x%llx "
+                    "after=0x%llx pattern=0x%llx",
+                    g_curthread ? g_curthread->name.c_str() : "<no-gcurthread>",
+                    static_cast<unsigned long long>(before),
+                    static_cast<unsigned long long>(after),
+                    static_cast<unsigned long long>(bitPattern));
+            }
+        }
+        TraceLiveEventFlag("set", ef, before, after, bitPattern, 0, 0, nullptr, ORBIS_OK);
+    }
 #endif
     return ORBIS_OK;
 }
@@ -800,17 +1030,22 @@ int PS4_SYSV_ABI sceKernelPollEventFlag(OrbisKernelEventFlag ef, u64 bitPattern,
     LOG_DEBUG(Kernel_Event, "called bitPattern = {:#x} waitMode = {:#x}", bitPattern, waitMode);
 
     if (ef == nullptr) {
-#ifdef __ANDROID__
-        TraceLiveEventFlag("poll_missing", ef, 0, 0, bitPattern, waitMode, 0, nullptr,
-                           ORBIS_KERNEL_ERROR_ESRCH);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        if (EventFlagDiagnosticsEnabled()) {
+            TraceLiveEventFlag("poll_missing", ef, 0, 0, bitPattern, waitMode, 0, nullptr,
+                               ORBIS_KERNEL_ERROR_ESRCH);
+        }
 #endif
         return ORBIS_KERNEL_ERROR_ESRCH;
     }
 
     if (bitPattern == 0) {
-#ifdef __ANDROID__
-        TraceLiveEventFlag("poll_invalid", ef, ef->DebugBits(), ef->DebugBits(), bitPattern,
-                           waitMode, 0, nullptr, ORBIS_KERNEL_ERROR_EINVAL);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        if (EventFlagDiagnosticsEnabled()) {
+            const u64 current = ef->DebugBits();
+            TraceLiveEventFlag("poll_invalid", ef, current, current, bitPattern, waitMode, 0,
+                               nullptr, ORBIS_KERNEL_ERROR_EINVAL);
+        }
 #endif
         return ORBIS_KERNEL_ERROR_EINVAL;
     }
@@ -842,13 +1077,19 @@ int PS4_SYSV_ABI sceKernelPollEventFlag(OrbisKernelEventFlag ef, u64 bitPattern,
         UNREACHABLE();
     }
 
-#ifdef __ANDROID__
-    const u64 before = ef->DebugBits();
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    const bool diagnostics_enabled = EventFlagDiagnosticsEnabled();
+    u64 before = 0;
+    if (diagnostics_enabled) {
+        before = ef->DebugBits();
+    }
 #endif
     auto result = ef->Poll(bitPattern, wait, clear, pResultPat);
-#ifdef __ANDROID__
-    TraceLiveEventFlag("poll", ef, before, ef->DebugBits(), bitPattern, waitMode,
-                       pResultPat ? *pResultPat : 0, nullptr, result);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    if (diagnostics_enabled) {
+        TraceLiveEventFlag("poll", ef, before, ef->DebugBits(), bitPattern, waitMode,
+                           pResultPat ? *pResultPat : 0, nullptr, result);
+    }
 #endif
 
     if (result != ORBIS_OK && result != ORBIS_KERNEL_ERROR_EBUSY) {
@@ -861,17 +1102,22 @@ int PS4_SYSV_ABI sceKernelWaitEventFlag(OrbisKernelEventFlag ef, u64 bitPattern,
                                         u64* pResultPat, OrbisKernelUseconds* pTimeout) {
     LOG_DEBUG(Kernel_Event, "called bitPattern = {:#x} waitMode = {:#x}", bitPattern, waitMode);
     if (ef == nullptr) {
-#ifdef __ANDROID__
-        TraceLiveEventFlag("wait_missing", ef, 0, 0, bitPattern, waitMode, 0, pTimeout,
-                           ORBIS_KERNEL_ERROR_ESRCH);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        if (EventFlagDiagnosticsEnabled()) {
+            TraceLiveEventFlag("wait_missing", ef, 0, 0, bitPattern, waitMode, 0, pTimeout,
+                               ORBIS_KERNEL_ERROR_ESRCH);
+        }
 #endif
         return ORBIS_KERNEL_ERROR_ESRCH;
     }
 
     if (bitPattern == 0) {
-#ifdef __ANDROID__
-        TraceLiveEventFlag("wait_invalid", ef, ef->DebugBits(), ef->DebugBits(), bitPattern,
-                           waitMode, 0, pTimeout, ORBIS_KERNEL_ERROR_EINVAL);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        if (EventFlagDiagnosticsEnabled()) {
+            const u64 current = ef->DebugBits();
+            TraceLiveEventFlag("wait_invalid", ef, current, current, bitPattern, waitMode, 0,
+                               pTimeout, ORBIS_KERNEL_ERROR_EINVAL);
+        }
 #endif
         return ORBIS_KERNEL_ERROR_EINVAL;
     }
@@ -903,27 +1149,60 @@ int PS4_SYSV_ABI sceKernelWaitEventFlag(OrbisKernelEventFlag ef, u64 bitPattern,
         UNREACHABLE();
     }
 
-#ifdef __ANDROID__
-    const u64 before = ef->DebugBits();
-    TraceLiveEventFlag("wait_enter", ef, before, before, bitPattern, waitMode,
-                       pResultPat ? *pResultPat : 0, pTimeout, ORBIS_OK);
-    auto executor_wait_watch = BeginLiveEventFlagWaitWatch(ef, before, bitPattern, waitMode, pTimeout);
-    const auto executor_wait_start = std::chrono::steady_clock::now();
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    const bool diagnostics_enabled = EventFlagDiagnosticsEnabled();
+    u64 before = 0;
+    std::shared_ptr<std::atomic_bool> executor_wait_watch;
+    std::chrono::steady_clock::time_point executor_wait_start{};
+    static std::atomic_int executor_mono_wait_log_budget{128};
+    if (diagnostics_enabled) {
+        before = ef->DebugBits();
+        if (ef->DebugName() == "resumeEvent" &&
+            executor_mono_wait_log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
+            __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
+                                "[EXECUTOR_MONO_EVF_AUDIT] op=wait_enter thread=%s ef=%p "
+                                "before=0x%llx bits=0x%llx waitMode=0x%x timeout=%lld",
+                                g_curthread ? g_curthread->name.c_str() : "<no-gcurthread>", ef,
+                                static_cast<unsigned long long>(before),
+                                static_cast<unsigned long long>(bitPattern), waitMode,
+                                pTimeout ? static_cast<long long>(*pTimeout) : -1LL);
+        }
+        TraceLiveEventFlag("wait_enter", ef, before, before, bitPattern, waitMode,
+                           pResultPat ? *pResultPat : 0, pTimeout, ORBIS_OK);
+        executor_wait_watch =
+            BeginLiveEventFlagWaitWatch(ef, before, bitPattern, waitMode, pTimeout);
+        executor_wait_start = std::chrono::steady_clock::now();
+    }
 #endif
     const int result = ef->Wait(bitPattern, wait, clear, pResultPat, pTimeout);
-#ifdef __ANDROID__
-    if (executor_wait_watch) {
-        executor_wait_watch->store(true, std::memory_order_release);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    if (diagnostics_enabled) {
+        if (executor_wait_watch) {
+            executor_wait_watch->store(true, std::memory_order_release);
+        }
+        const auto executor_wait_end = std::chrono::steady_clock::now();
+        const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                                    executor_wait_end - executor_wait_start)
+                                    .count();
+        TraceLiveEventFlag("wait_return", ef, before, ef->DebugBits(), bitPattern, waitMode,
+                           pResultPat ? *pResultPat : 0, pTimeout, result);
+        TraceLiveEventFlagDuration(ef, result, elapsed_us, pTimeout);
+        if (ef->DebugName() == "resumeEvent" &&
+            executor_mono_wait_log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
+            __android_log_print(
+                ANDROID_LOG_INFO, "LSX4Native",
+                "[EXECUTOR_MONO_EVF_AUDIT] op=wait_return thread=%s ef=%p before=0x%llx "
+                "after=0x%llx bits=0x%llx waitMode=0x%x result=0x%llx timeout=%lld "
+                "elapsedUs=%lld ret=0x%x",
+                g_curthread ? g_curthread->name.c_str() : "<no-gcurthread>", ef,
+                static_cast<unsigned long long>(before),
+                static_cast<unsigned long long>(ef->DebugBits()),
+                static_cast<unsigned long long>(bitPattern), waitMode,
+                static_cast<unsigned long long>(pResultPat ? *pResultPat : 0),
+                pTimeout ? static_cast<long long>(*pTimeout) : -1LL,
+                static_cast<long long>(elapsed_us), static_cast<u32>(result));
+        }
     }
-    const auto executor_wait_end = std::chrono::steady_clock::now();
-    TraceLiveEventFlag("wait_return", ef, before, ef->DebugBits(), bitPattern, waitMode,
-                       pResultPat ? *pResultPat : 0, pTimeout, result);
-    TraceLiveEventFlagDuration(
-        ef, result,
-        std::chrono::duration_cast<std::chrono::microseconds>(executor_wait_end -
-                                                              executor_wait_start)
-            .count(),
-        pTimeout);
 #endif
     if (result != ORBIS_OK && result != ORBIS_KERNEL_ERROR_ETIMEDOUT) {
         LOG_DEBUG(Kernel_Event, "returned {:#x}", result);

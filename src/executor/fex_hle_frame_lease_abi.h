@@ -58,9 +58,9 @@ constexpr std::uint64_t ComputeProtocolFingerprint() noexcept {
 
 inline constexpr std::uint64_t ProtocolFingerprint =
     ComputeProtocolFingerprint();
-
-
-
+// The version occupies the more-significant part of the manifest tag so a
+// newer protocol remains numerically newer for FEX range stores. The low hash
+// bits still make an unversioned layout edit fail closed instead of aliasing.
 inline constexpr std::uint32_t ManifestProtocolTag =
     UINT32_C(0x4c000000) | (ProtocolVersion << 16) |
     static_cast<std::uint32_t>(ProtocolFingerprint & UINT64_C(0xffff));
@@ -164,11 +164,11 @@ inline bool IsCombinedManifestGeneration(
            IsCurrentManifestGeneration(generation.publication);
 }
 
-
-
-
-
-
+// A stateless max or sum cannot represent two independently changing 32-bit
+// source generations without aliases. Retain the exact source pair and issue
+// one monotonic publication id for each newly observed pair. Source rollback,
+// corrupt state, and publication exhaustion are rejected instead of reusing an
+// id. Callers serialize access to this state with their manifest lock.
 inline bool ComposeCombinedManifestGeneration(
     CombinedManifestGeneration& state, const std::uint64_t funnel_source,
     const std::uint64_t box64_source, std::uint64_t& publication) noexcept {
@@ -327,4 +327,4 @@ static_assert(offsetof(FrameMetadata, stub_begin) ==
               StubBeginOffset - OriginalReturnOffset);
 static_assert(sizeof(FrameMetadata) == FrameBytes - OriginalReturnOffset);
 
-}
+} // namespace Lsx4::FexHleLease

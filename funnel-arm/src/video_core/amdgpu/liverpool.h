@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "common/cpu_tuning_policy.h"
+
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -16,6 +18,7 @@
 #include <span>
 #include <thread>
 #include <tuple>
+#include <utility>
 #include <vector>
 #include <queue>
 
@@ -38,7 +41,7 @@ namespace AmdGpu {
 
 struct PM4CmdWaitRegMem;
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 void ExecutorEopTraceHleSubmit(std::span<const u32> dcb, std::span<const u32> ccb,
                                const char* label, u32 workload, u32 cbpair);
 void ExecutorEopTraceEqTrigger(u64 id, s64 eq);
@@ -128,7 +131,7 @@ public:
         GraphicsDirtyShaderUserData = 1u << 2,
     };
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     struct GraphicsDirtyTelemetrySnapshot {
         u64 other{};
         u64 shader_program{};
@@ -151,7 +154,7 @@ public:
             (dirty_sources & GraphicsDirtyShaderProgram) != 0;
         graphics_shader_user_data_generation +=
             (dirty_sources & GraphicsDirtyShaderUserData) != 0;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         if ((dirty_sources & GraphicsDirtyOther) != 0) {
             graphics_dirty_other.fetch_add(1, std::memory_order_relaxed);
         }
@@ -185,6 +188,8 @@ public:
         rasterizer = rasterizer_;
     }
 
+    [[nodiscard]] bool IsGpuThread() const noexcept;
+
     struct ExecutorPm4ParseStats {
         u32 packets;
         bool set_context_reg;
@@ -204,26 +209,89 @@ public:
 
     template <bool wait_done = false>
     void SendCommand(auto&& func) {
-        if (std::this_thread::get_id() == gpu_id || IsRendererTerminal()) {
+        if (IsRendererTerminal()) {
+            return;
+        }
+        // A protected guest-page access may invoke this path from GpuComm's
+        // signal handler.  On Android use the signal-safe kernel TID recorded
+        // by Process(): a stack-local wait semaphore here would otherwise make
+        // the sole command consumer wait for itself forever.
+        if (IsGpuThread()) {
             return func();
         }
+        const auto cpu_policy = Common::GetCpuTuningPolicy();
+        const bool serialize_cpu_gpu = cpu_policy.cpu_gpu_dual_thread == 0 ||
+                                       cpu_policy.cpu_gpu_sync == 0;
         if constexpr (wait_done) {
             std::binary_semaphore sem{0};
             {
                 std::scoped_lock lk{submit_mutex};
-                command_queue.emplace([&sem, &func] {
-                    func();
-                    sem.release();
-                });
+                if (IsRendererTerminal()) {
+                    return;
+                }
+                const u64 command_epoch = ++published_command_epoch;
+                command_queue.emplace(
+                    command_epoch,
+                    [this, &sem, &func] {
+                        if (!IsRendererTerminal()) {
+                            func();
+                        }
+                        sem.release();
+                    });
                 ++num_commands;
                 submit_cv.notify_one();
             }
             sem.acquire();
+        } else if (serialize_cpu_gpu) {
+            std::binary_semaphore sem{0};
+            {
+                std::scoped_lock lk{submit_mutex};
+                if (IsRendererTerminal()) {
+                    return;
+                }
+                const u64 command_epoch = ++published_command_epoch;
+                command_queue.emplace(
+                    command_epoch,
+                    [this, &sem, work = std::move(func)]() mutable {
+                        if (!IsRendererTerminal()) {
+                            work();
+                        }
+                        sem.release();
+                    });
+                ++num_commands;
+                submit_cv.notify_one();
+            }
+            sem.acquire();
+            Common::NoteCpuTuningEvent(Common::CpuTuningEvent::CpuGpuSyncs);
         } else {
-            std::scoped_lock lk{submit_mutex};
-            command_queue.emplace(std::move(func));
-            ++num_commands;
-            submit_cv.notify_one();
+            u32 published_command_count = 0;
+            {
+                std::scoped_lock lk{submit_mutex};
+                if (IsRendererTerminal()) {
+                    return;
+                }
+                const u64 command_epoch = ++published_command_epoch;
+                command_queue.emplace(
+                    command_epoch,
+                    [this, work = std::move(func)]() mutable {
+                        if (!IsRendererTerminal()) {
+                            work();
+                        }
+                    });
+                published_command_count =
+                    num_commands.fetch_add(1, std::memory_order_release) + 1;
+                submit_cv.notify_one();
+            }
+            if (cpu_policy.cpu_gpu_sync == 1 &&
+                published_command_count > AdaptiveCpuGpuQueueHighWater) {
+                std::unique_lock lk{submit_mutex};
+                submit_cv.wait(lk, [this] {
+                    return IsRendererTerminal() ||
+                           num_commands.load(std::memory_order_acquire) <=
+                               AdaptiveCpuGpuQueueLowWater;
+                });
+                Common::NoteCpuTuningEvent(Common::CpuTuningEvent::CpuGpuSyncs);
+            }
         }
     }
 
@@ -251,11 +319,18 @@ public:
     Common::SlotVector<AscQueueInfo> asc_queues{};
 
 private:
+    // Adaptive must bound pathological CPU run-ahead without turning the
+    // historically asynchronous renderer into a per-PM4-submit rendezvous.
+    // A high/low watermark also avoids immediately sleeping again after each
+    // retirement while the producer is faster than the command processor.
+    static constexpr u32 AdaptiveCpuGpuQueueHighWater = 64;
+    static constexpr u32 AdaptiveCpuGpuQueueLowWater = 32;
+
     u64 graphics_state_generation{1};
     u64 graphics_other_generation{1};
     u64 graphics_shader_program_generation{1};
     u64 graphics_shader_user_data_generation{1};
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     std::atomic<u64> graphics_dirty_other{};
     std::atomic<u64> graphics_dirty_shader_program{};
     std::atomic<u64> graphics_dirty_shader_user_data{};
@@ -326,8 +401,16 @@ private:
         VAddr trace_root_dcb{};
         u64 trace_root_hash{};
         u64 trace_semantic_sequence{};
+        u64 diff_submit_sequence{};
+        u64 diff_semantic_sequence{};
+        u64 diff_packet_prefix{};
         std::map<Pm4SnapshotKey, std::vector<u32>> submit_snapshots{};
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        // Shared by the root DCB and all of its indirect buffers.  Completion-only
+        // submissions use these bits to avoid waiting for a future render submit,
+        // while any real GPU work keeps the normal bounded publication policy.
+        bool graphics_gpu_work_recorded{};
+        bool cpu_visible_graphics_eop_queued{};
         // Completion addresses are sparse and a title can publish thousands
         // of them per frame. Index by address so replacing/consuming a fence
         // doesn't linearly scan every other completion in the submission.
@@ -335,6 +418,34 @@ private:
 #endif
     };
     using Pm4SubmissionStatePtr = std::shared_ptr<Pm4SubmissionState>;
+
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    enum class ExecutorGpuCompletionKind : u8 {
+        GraphicsEos,
+        GraphicsEop,
+        ComputeRelease,
+        ComputeIrq,
+    };
+
+    // Android's bounded renderer retires thousands of a small, closed set of
+    // PM4 completion operations.  Keep their data explicit so a marker-only
+    // fast path can batch records without allocating one type-erased callback
+    // per packet.  The generic callback route remains the fallback.
+    struct ExecutorGpuCompletionRecord {
+        Pm4SubmissionStatePtr state{};
+        u64 address{};
+        u64 value{};
+        u64 gpu_tick{};
+        u64 trace_dcb{};
+        u32 trace_dcb_dw{};
+        u32 trace_offset_dw{};
+        u32 data_select{};
+        u32 interrupt_select{};
+        u32 pipe_id{};
+        ExecutorGpuCompletionKind kind{};
+        bool invalidate_snapshot{};
+    };
+#endif
 
     struct Task {
         struct promise_type {
@@ -372,10 +483,10 @@ private:
     bool CopyGuestPm4Words(VAddr address, u32 num_words, std::vector<u32>& owned) const;
     bool CopyIndirectAtEncounter(Pm4Engine engine, VAddr address, u32 num_words,
                                  std::vector<u32>& owned,
-                                 const Pm4SubmissionStatePtr& state) const;
+                                 const Pm4SubmissionStatePtr& state, u32 depth) const;
     void InvalidateIndirectSnapshotsForWrite(const Pm4SubmissionStatePtr& state, VAddr address,
                                              u64 num_bytes) const;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     void RecordCompletionWriteForExecutor(const Pm4SubmissionStatePtr& state, Pm4Engine engine,
                                           VAddr address, u64 value, u32 num_bytes,
                                           u64 gpu_tick);
@@ -398,10 +509,17 @@ private:
     [[nodiscard]] static Pm4LayoutKey MakePm4LayoutKey(
         Pm4Engine engine, std::span<const u32> stream) noexcept;
     [[nodiscard]] static std::shared_ptr<const Pm4DescriptorPlan> BuildPm4DescriptorPlan(
-        const Pm4LayoutKey& key, std::span<const u32> stream);
+        const Pm4LayoutKey& key, std::span<const u32> stream,
+        bool* malformed = nullptr);
     [[nodiscard]] static bool ValidatePm4PacketDescriptor(
         const Pm4PacketDescriptor& descriptor, std::size_t offset_words,
         std::span<const u32> remaining_stream) noexcept;
+    [[nodiscard]] static bool ValidatePm4DescriptorPlan(
+        const Pm4DescriptorPlan& plan, std::span<const u32> stream) noexcept;
+    [[nodiscard]] static std::shared_ptr<const Pm4DescriptorPlan>
+    CapturePm4DescriptorPlan(const Pm4LayoutKey& key, std::span<const u32> stream,
+                             bool* malformed, bool* layout_mismatch,
+                             bool allow_layout_replacement = false);
     [[nodiscard]] std::shared_ptr<const Pm4DescriptorPlan> FindPm4DescriptorPlan(
         const Pm4LayoutKey& key, std::span<const u32> stream);
     [[nodiscard]] bool AdmitPm4DescriptorPlanBuild(
@@ -410,7 +528,8 @@ private:
     Task ProcessGraphics(std::span<const u32> dcb, std::span<const u32> ccb,
                          std::vector<u32> owned_dcb = {}, std::vector<u32> owned_ccb = {},
                          Pm4SubmissionStatePtr state = {}, u32 ib_depth = 0,
-                         Task* inherited_ce_task = nullptr, VAddr logical_dcb_base = 0);
+                         Task* inherited_ce_task = nullptr, VAddr logical_dcb_base = 0,
+                         std::shared_ptr<const Pm4DescriptorPlan> captured_root_plan = {});
     Task ProcessCeUpdate(std::span<const u32> ccb, std::vector<u32> owned_ccb = {},
                          Pm4SubmissionStatePtr state = {}, u32 ib_depth = 0);
     template <bool is_indirect = false>
@@ -423,20 +542,26 @@ private:
     [[nodiscard]] bool PublishSubmit(u32 qid, Task::Handle handle,
                                      u32* published_submit_count = nullptr);
     [[nodiscard]] u32 RecountQueuedSubmits();
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     [[nodiscard]] u64 ArmGpuCompletionTickForExecutor();
     void QueueGpuCompletionForExecutor(u64 gpu_tick,
                                        Common::UniqueFunction<void>&& completion);
+    void QueueTypedGpuCompletionForExecutor(ExecutorGpuCompletionRecord completion);
     void PublishGpuCompletionBatchForExecutor();
+    void PublishTypedGpuCompletionBatchForExecutor();
+    void ExecuteTypedGpuCompletionForExecutor(
+        const ExecutorGpuCompletionRecord& completion);
     void OrderGpuWorkAfterCompletionForExecutor(u64 gpu_tick);
     void FlushGpuCompletionBatchForExecutor(bool force, bool synchronization_wait);
 #endif
 
     class SubmitQueue {
         struct Node {
-            explicit Node(Task::Handle handle_ = {}) : handle{handle_} {}
+            explicit Node(Task::Handle handle_ = {}, u64 required_command_epoch_ = 0)
+                : handle{handle_}, required_command_epoch{required_command_epoch_} {}
             std::atomic<Node*> next{nullptr};
             Task::Handle handle{};
+            u64 required_command_epoch{};
         };
 
     public:
@@ -452,8 +577,8 @@ private:
         SubmitQueue(const SubmitQueue&) = delete;
         SubmitQueue& operator=(const SubmitQueue&) = delete;
 
-        void emplace(Task::Handle handle) {
-            auto* node = new Node{handle};
+        void emplace(Task::Handle handle, const u64 required_command_epoch) {
+            auto* node = new Node{handle, required_command_epoch};
             Node* previous = tail.exchange(node, std::memory_order_acq_rel);
             previous->next.store(node, std::memory_order_release);
             count.fetch_add(1, std::memory_order_release);
@@ -462,6 +587,11 @@ private:
         [[nodiscard]] Task::Handle front() const {
             Node* next = head->next.load(std::memory_order_acquire);
             return next != nullptr ? next->handle : Task::Handle{};
+        }
+
+        [[nodiscard]] u64 front_required_command_epoch() const {
+            Node* next = head->next.load(std::memory_order_acquire);
+            return next != nullptr ? next->required_command_epoch : 0;
         }
 
         [[nodiscard]] bool empty() const {
@@ -510,7 +640,7 @@ private:
     u64 pm4_descriptor_cache_bytes_not_hashed_{};
     std::atomic<u32> num_mapped_queues{1u};
     std::atomic<u64> submit_ready_mask{};
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     struct ExecutorParkedMemoryWait {
         VAddr address{};
         u32 function{};
@@ -552,7 +682,7 @@ private:
     std::atomic<u32> num_submits{};
     std::atomic<u32> num_commands{};
     std::atomic<bool> submit_done{};
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     struct ExecutorPendingCompletionWrite {
         VAddr address{};
         u64 value{};
@@ -568,6 +698,8 @@ private:
     };
     std::mutex executor_pending_completion_mutex;
     std::map<ExecutorPendingCompletionWrite, u32> executor_pending_completion_writes{};
+    std::map<ExecutorPendingCompletionWrite, u32>
+        executor_pending_completion_watched_writes{};
     std::map<VAddr, u32> executor_pending_completion_page_refs{};
     std::atomic<u64> executor_pending_read_flushes{};
     std::array<u64, 2> executor_async_frame_ticks{};
@@ -577,6 +709,7 @@ private:
     bool executor_completion_flush_pending{};
     u64 executor_completion_batch_tick{};
     std::vector<Common::UniqueFunction<void>> executor_completion_batch{};
+    std::vector<ExecutorGpuCompletionRecord> executor_typed_completion_batch{};
     u64 executor_guest_submit_count{};
     u64 executor_completion_point_count{};
     u32 executor_deferred_submit_boundaries{};
@@ -623,8 +756,16 @@ private:
 #endif
     std::mutex submit_mutex;
     std::condition_variable_any submit_cv;
-    std::queue<Common::UniqueFunction<void>> command_queue{};
+    std::queue<std::pair<u64, Common::UniqueFunction<void>>> command_queue{};
+    u64 published_command_epoch{};
+    u64 completed_command_epoch{};
     std::thread::id gpu_id;
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    static thread_local const Liverpool* gpu_command_thread_owner;
+    std::atomic<uintptr_t> gpu_command_thread_token{};
+    mutable bool executor_gpu_thread_token_first_hit{};
+    std::atomic<int> gpu_command_tid{};
+#endif
     s32 curr_qid{-1};
 };
 

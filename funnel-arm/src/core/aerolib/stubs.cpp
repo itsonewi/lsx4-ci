@@ -1,3 +1,8 @@
+#if defined(LSX4_APPLE_RUNTIME)
+#define LSX4_HOST_MINCORE Lsx4::Apple::Mincore
+#else
+#define LSX4_HOST_MINCORE ::mincore
+#endif
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -5,19 +10,25 @@
 #include "common/singleton.h"
 #include "core/aerolib/aerolib.h"
 #include "core/aerolib/stubs.h"
+#include "core/aerolib/hle_scratch_storage.h"
+#include <system_error>
 #include "core/file_sys/fs.h"
 #include "core/libraries/kernel/file_system.h"
 #include "core/libraries/kernel/kernel.h"
 #include "core/libraries/libc_internal/libc_internal_io.h"
 #include "core/memory.h"
 #include "executor/dynamic_translation/hle_thunk_identity.h"
+#include "executor/fex_hle_frame_lease_abi.h"
 #include "video_core/page_manager.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bitset>
 #include <cerrno>
+#include <condition_variable>
 #include <cstdarg>
 #include <cctype>
+#include <ctime>
 #include <cstdint>
 #include <cstddef>
 #include <cstdio>
@@ -56,16 +67,26 @@ static inline const char* dlerror() {
 #endif
 #else
 #include <dlfcn.h>
+#include <sys/resource.h>
+#endif
+#if defined(LSX4_APPLE_RUNTIME)
+#include "AppleHostServices.h"
+#include "executor/dynamic_translation/process_memory.h"
+#include <malloc/malloc.h>
 #endif
 #include <cmath>
 #include <unordered_set>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
-#ifdef __ANDROID__
+#include <string_view>
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 #include <android/log.h>
 #include <sys/mman.h>
+#if !defined(__APPLE__)
 #include <sys/syscall.h>
+#endif
 #include <sys/uio.h>
 #include <unistd.h>
 #include <pthread.h>
@@ -76,7 +97,7 @@ static inline const char* dlerror() {
 
 namespace Core::AeroLib {
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 extern "C" int executor_live_get_current_hle_call_site(std::uint64_t* guest_return,
                                                        std::uint64_t* return_off,
                                                        std::uint64_t* arg0,
@@ -86,6 +107,9 @@ extern "C" int executor_live_get_current_hle_call_site(std::uint64_t* guest_retu
                                                        std::size_t module_size)
     __attribute__((weak));
 extern "C" int executor_live_get_current_hle_guest_rsp(std::uint64_t* guest_rsp)
+    __attribute__((weak));
+extern "C" void executor_live_dump_current_hle_context(const char* reason,
+                                                        std::uint64_t focus)
     __attribute__((weak));
 extern "C" int executor_live_get_current_hle_floating_arguments(
     std::uint64_t* values, std::size_t capacity) __attribute__((weak));
@@ -99,11 +123,13 @@ extern "C" bool ExecutorJitWriteGuestBytes(std::uint64_t address, const void* sr
 extern "C" bool ExecutorJitIsReadableGuestRange(std::uint64_t address,
                                                        std::size_t size)
     __attribute__((weak));
+extern "C" void executor_lsx4_android_register_guest_readable_range(
+    const void* base, std::size_t size, const char* label) __attribute__((weak));
 
 static bool ExecutorReadGuestBytes(u64 ptr, void* out, u64 size);
 #endif
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 constexpr u32 MAX_STUBS = 8192;
 #else
 constexpr u32 MAX_STUBS = 2048;
@@ -123,16 +149,27 @@ static const NidEntry* stub_nids[MAX_STUBS];
 static std::string stub_nids_unknown[MAX_STUBS];
 static u32 UsedStubEntries;
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 static void* g_android_x64_zero_stub_slab = nullptr;
 static void* g_android_x64_hle_sideband_slab = nullptr;
-static constexpr std::size_t AndroidX64StubSize = 512;
-static constexpr std::size_t AndroidX64HleSidebandSlotSize = 96;
+static std::once_flag g_android_x64_zero_stub_slab_once;
+static std::once_flag g_android_x64_hle_sideband_slab_once;
+static constexpr std::size_t AndroidX64StubSize =
+    Lsx4::FexHleLease::StubCodeBytes;
+static constexpr std::size_t AndroidX64HleSidebandSlotSize = 160;
 static constexpr std::size_t AndroidX64HleSidebandBuckets = 64;
-static constexpr std::size_t AndroidX64HleSafePoolSize = 256 * 1024 * 1024;
-static constexpr u32 AndroidX64HleSafeSlotSize = 0x1000;
-static constexpr u32 AndroidX64HleSafeSlotRsp = 0x800;
+static constexpr std::size_t AndroidX64HleSafePoolSize =
+    Lsx4::FexHleLease::PoolSize;
+static constexpr u32 AndroidX64HleSafeSlotSize = Lsx4::FexHleLease::SlotSize;
+static constexpr u32 AndroidX64HleSafeSlotRsp = Lsx4::FexHleLease::FrameOffset;
 static constexpr u32 AndroidX64HleStackScratchSize = 0x1000;
+static constexpr u32 AndroidX64HleLeasePointerOffset =
+    Lsx4::FexHleLease::GuardPointerOffset;
+static_assert(AndroidX64HleLeasePointerOffset + sizeof(u64) <=
+              AndroidX64HleSidebandSlotSize);
+static_assert(MAX_STUBS == 8192, "Android x64 HLE manifest is an 8192-slot ABI");
+static_assert((AndroidX64HleSafePoolSize & (AndroidX64HleSafePoolSize - 1)) == 0);
+static_assert(AndroidX64HleSafePoolSize % AndroidX64HleSafeSlotSize == 0);
 static constexpr u32 ExecutorBox64HleBridgeSyscall = 0x5ad00001u;
 static std::mutex g_android_x64_hle_names_mutex;
 static std::unordered_map<u64, std::string> g_android_x64_hle_names_by_native;
@@ -141,18 +178,675 @@ static std::unordered_map<u64, u64> g_android_x64_hle_target_by_stub;
 static std::unordered_set<u64> g_android_x64_hle_return_zero_by_stub;
 static std::unordered_map<u64, u64> g_android_x64_hle_stub_by_native;
 static std::unordered_map<u64, u64> g_android_x64_return_zero_stub_by_native;
+struct AndroidX64HleAbiRecord {
+    AndroidX64HleAbiDescriptor descriptor{};
+    std::string name;
+    bool conflicting{};
+};
+static std::mutex g_android_x64_hle_abi_mutex;
+static std::atomic<u64> g_android_x64_hle_abi_generation{1};
+static std::condition_variable g_android_x64_hle_resolution_cv;
+static u32 g_android_x64_hle_resolutions_in_flight{};
+static std::unordered_map<u64, AndroidX64HleAbiRecord> g_android_x64_hle_abi_by_native;
+static std::unordered_map<u64, std::string> g_android_x64_resolved_hle_targets;
+static u64 g_android_x64_resolved_hle_generation{
+    Lsx4::FexHleLease::InitialManifestGeneration};
 static constexpr u32 AndroidX64FallbackStubSlot = MAX_STUBS - 1;
 static u32 g_android_x64_native_hle_next_slot = AndroidX64FallbackStubSlot;
 static std::mutex g_android_x64_low_stub_mutex;
 static std::unordered_map<std::string, u64> g_android_x64_low_stub_by_nid;
+static std::mutex g_android_x64_hle_generation_mutex;
+static std::mutex g_android_x64_stub_reservation_mutex;
+static std::condition_variable g_android_x64_stub_reservation_cv;
+static std::bitset<MAX_STUBS> g_android_x64_leased_hle_slots;
+static std::bitset<MAX_STUBS> g_android_x64_pending_leased_hle_slots;
+static u32 g_android_x64_pending_leased_hle_count{};
+static u64 g_android_x64_leased_hle_manifest_generation{
+    Lsx4::FexHleLease::InitialManifestGeneration};
+static std::atomic<std::size_t> g_android_x64_hle_max_emitted_bytes{};
+static std::atomic<u64> g_android_x64_hle_emission_canary_failures{};
+
+enum class AndroidX64LeasedHleManifestState : u8 {
+    Open,
+    Closing,
+    Sealed,
+};
+
+struct AndroidX64LeasedHleAbiObligation {
+    u64 native_function{};
+    u64 descriptor_id{};
+    AndroidX64HleInvokeFn invoke{};
+    std::string name;
+};
+
+// The state is read or written only while holding either the ABI mutex or the
+// reservation mutex.  Closing transitions hold both, making the transition a
+// single admission barrier for resolution scopes and leased reservations.
+static AndroidX64LeasedHleManifestState g_android_x64_leased_hle_manifest_state{
+    AndroidX64LeasedHleManifestState::Open};
+static std::array<AndroidX64LeasedHleAbiObligation, MAX_STUBS>
+    g_android_x64_leased_hle_abi_by_slot;
+
+enum class AndroidX64StubReservationFailure : u8 {
+    None,
+    Exhausted,
+    ManifestSealed,
+    Invalid,
+};
+
+struct AndroidX64StubReservation {
+    u32 slot{};
+    u32 count{};
+    bool leased{};
+    AndroidX64StubReservationFailure failure{AndroidX64StubReservationFailure::Invalid};
+
+    explicit operator bool() const noexcept {
+        return failure == AndroidX64StubReservationFailure::None;
+    }
+};
+
+struct AndroidX64StubCursorSnapshot {
+    u32 low{};
+    u32 high{};
+    u64 manifest_generation{};
+    bool manifest_sealed{};
+};
+
+class AndroidX64HleResolutionScope {
+public:
+    AndroidX64HleResolutionScope() {
+        std::scoped_lock lock(g_android_x64_hle_abi_mutex);
+        if (g_android_x64_leased_hle_manifest_state !=
+            AndroidX64LeasedHleManifestState::Open) {
+            return;
+        }
+        ++g_android_x64_hle_resolutions_in_flight;
+        admitted = true;
+    }
+
+    AndroidX64HleResolutionScope(const AndroidX64HleResolutionScope&) = delete;
+    AndroidX64HleResolutionScope& operator=(const AndroidX64HleResolutionScope&) = delete;
+
+    ~AndroidX64HleResolutionScope() {
+        if (!admitted) {
+            return;
+        }
+        std::scoped_lock lock(g_android_x64_hle_abi_mutex);
+        ASSERT(g_android_x64_hle_resolutions_in_flight != 0);
+        --g_android_x64_hle_resolutions_in_flight;
+        g_android_x64_hle_resolution_cv.notify_all();
+    }
+
+    explicit operator bool() const noexcept {
+        return admitted;
+    }
+
+private:
+    bool admitted{};
+};
+
+bool AdvanceAndroidX64LeasedManifestGenerationLocked() {
+    return Lsx4::FexHleLease::TryAdvanceManifestGeneration(
+        g_android_x64_leased_hle_manifest_generation);
+}
+
+AndroidX64StubCursorSnapshot SnapshotAndroidX64StubCursors() {
+    std::scoped_lock lock(g_android_x64_hle_abi_mutex,
+                          g_android_x64_stub_reservation_mutex);
+    return {UsedStubEntries, g_android_x64_native_hle_next_slot,
+            g_android_x64_leased_hle_manifest_generation,
+            g_android_x64_leased_hle_manifest_state ==
+                AndroidX64LeasedHleManifestState::Sealed};
+}
+
+AndroidX64StubReservation ReserveAndroidX64LowStub(const bool leased) {
+    std::scoped_lock lock(g_android_x64_stub_reservation_mutex);
+    if (leased && g_android_x64_leased_hle_manifest_state !=
+                      AndroidX64LeasedHleManifestState::Open) {
+        return {.failure = AndroidX64StubReservationFailure::ManifestSealed};
+    }
+    if (UsedStubEntries >= g_android_x64_native_hle_next_slot) {
+        return {.failure = AndroidX64StubReservationFailure::Exhausted};
+    }
+    const u32 slot = UsedStubEntries++;
+    if (leased) {
+        g_android_x64_pending_leased_hle_slots.set(slot);
+        ++g_android_x64_pending_leased_hle_count;
+    }
+    return {.slot = slot, .count = 1, .leased = leased,
+            .failure = AndroidX64StubReservationFailure::None};
+}
+
+AndroidX64StubReservation ReserveAndroidX64HighStubs(const u32 count,
+                                                      const bool leased) {
+    std::scoped_lock lock(g_android_x64_stub_reservation_mutex);
+    if (count == 0 || (leased && count != 1)) {
+        return {.failure = AndroidX64StubReservationFailure::Invalid};
+    }
+    if (leased && g_android_x64_leased_hle_manifest_state !=
+                      AndroidX64LeasedHleManifestState::Open) {
+        return {.failure = AndroidX64StubReservationFailure::ManifestSealed};
+    }
+    if (g_android_x64_native_hle_next_slot < UsedStubEntries ||
+        count > g_android_x64_native_hle_next_slot - UsedStubEntries) {
+        return {.failure = AndroidX64StubReservationFailure::Exhausted};
+    }
+    g_android_x64_native_hle_next_slot -= count;
+    const u32 slot = g_android_x64_native_hle_next_slot;
+    if (leased) {
+        g_android_x64_pending_leased_hle_slots.set(slot);
+        ++g_android_x64_pending_leased_hle_count;
+    }
+    return {.slot = slot, .count = count, .leased = leased,
+            .failure = AndroidX64StubReservationFailure::None};
+}
+
+bool CompleteAndroidX64LeasedStubReservation(
+    const AndroidX64StubReservation& reservation, const bool emitted,
+    const u64 native_function = 0, const std::string_view name = {}) {
+    if (!reservation || !reservation.leased || reservation.count != 1 ||
+        reservation.slot >= MAX_STUBS) {
+        return false;
+    }
+    std::scoped_lock lock(g_android_x64_stub_reservation_mutex);
+    if (!g_android_x64_pending_leased_hle_slots.test(reservation.slot) ||
+        g_android_x64_pending_leased_hle_count == 0) {
+        return false;
+    }
+    g_android_x64_pending_leased_hle_slots.reset(reservation.slot);
+    --g_android_x64_pending_leased_hle_count;
+    const auto descriptor_it =
+        g_android_x64_hle_abi_by_native.find(native_function);
+    const u64 descriptor_id =
+        descriptor_it != g_android_x64_hle_abi_by_native.end()
+            ? descriptor_it->second.descriptor.descriptor_id
+            : 0;
+    const AndroidX64HleInvokeFn invoke =
+        descriptor_it != g_android_x64_hle_abi_by_native.end()
+            ? descriptor_it->second.descriptor.invoke
+            : nullptr;
+    if (emitted && !g_android_x64_leased_hle_slots.test(reservation.slot)) {
+        if (native_function == 0) {
+            g_android_x64_stub_reservation_cv.notify_all();
+            return false;
+        }
+        if (!AdvanceAndroidX64LeasedManifestGenerationLocked()) {
+            g_android_x64_stub_reservation_cv.notify_all();
+            return false;
+        }
+        g_android_x64_leased_hle_slots.set(reservation.slot);
+        g_android_x64_leased_hle_abi_by_slot[reservation.slot] = {
+            .native_function = native_function,
+            .descriptor_id = descriptor_id,
+            .invoke = invoke,
+            .name = std::string{name},
+        };
+    } else if (emitted) {
+        const auto& obligation =
+            g_android_x64_leased_hle_abi_by_slot[reservation.slot];
+        if (obligation.native_function != native_function ||
+            (obligation.descriptor_id != 0 &&
+             obligation.descriptor_id != descriptor_id) ||
+            (obligation.invoke != nullptr && obligation.invoke != invoke)) {
+            g_android_x64_stub_reservation_cv.notify_all();
+            return false;
+        }
+    }
+    g_android_x64_stub_reservation_cv.notify_all();
+    return true;
+}
+
+bool ValidateAndroidX64LeasedManifestLocked(std::string* error) {
+    const auto fail = [&](const char* message) {
+        if (error != nullptr) {
+            *error = message;
+        }
+        return false;
+    };
+    if (!Lsx4::FexHleLease::IsCurrentManifestGeneration(
+            g_android_x64_leased_hle_manifest_generation)) {
+        return fail("Android x64 leased-HLE manifest protocol generation is invalid");
+    }
+    if (UsedStubEntries > AndroidX64FallbackStubSlot ||
+        g_android_x64_native_hle_next_slot > AndroidX64FallbackStubSlot ||
+        UsedStubEntries > g_android_x64_native_hle_next_slot) {
+        return fail("Android x64 stub reservation cursors overlap or exceed the slab");
+    }
+    if (g_android_x64_pending_leased_hle_slots.count() !=
+        g_android_x64_pending_leased_hle_count) {
+        return fail("Android x64 leased-HLE pending count is inconsistent");
+    }
+    if ((g_android_x64_pending_leased_hle_slots &
+         g_android_x64_leased_hle_slots).any()) {
+        return fail("Android x64 leased-HLE slot is both pending and published");
+    }
+    if (g_android_x64_pending_leased_hle_slots.test(
+            AndroidX64FallbackStubSlot) ||
+        g_android_x64_leased_hle_slots.test(AndroidX64FallbackStubSlot)) {
+        return fail("Android x64 fallback stub was classified as leased HLE");
+    }
+    for (u32 slot = 0; slot < MAX_STUBS; ++slot) {
+        if (!g_android_x64_pending_leased_hle_slots.test(slot) &&
+            !g_android_x64_leased_hle_slots.test(slot)) {
+            continue;
+        }
+        const bool low_allocated = slot < UsedStubEntries;
+        const bool high_allocated =
+            slot >= g_android_x64_native_hle_next_slot &&
+            slot < AndroidX64FallbackStubSlot;
+        if (!low_allocated && !high_allocated) {
+            return fail("Android x64 leased-HLE manifest references an unreserved slot");
+        }
+        if (g_android_x64_leased_hle_slots.test(slot) &&
+            g_android_x64_leased_hle_abi_by_slot[slot].native_function == 0) {
+            return fail("Android x64 leased-HLE slot has no persistent ABI obligation");
+        }
+    }
+    if (error != nullptr) {
+        error->clear();
+    }
+    return true;
+}
 
 bool ExecutorRuntimeFlagExists(const char* filename);
+
+void RegisterAndroidX64HleAbiDescriptor(
+    u64 native_function, const char* name,
+    const AndroidX64HleAbiDescriptor& descriptor) {
+    if (native_function == 0) {
+        return;
+    }
+    std::scoped_lock lock(g_android_x64_hle_abi_mutex);
+    auto [it, inserted] = g_android_x64_hle_abi_by_native.try_emplace(
+        native_function,
+        AndroidX64HleAbiRecord{descriptor, name ? name : "", false});
+    if (!inserted) {
+        auto& record = it->second;
+        if (record.descriptor.descriptor_id != descriptor.descriptor_id ||
+            record.descriptor.invoke != descriptor.invoke) {
+            record.conflicting = true;
+        }
+        if (record.name.empty() && name != nullptr) {
+            record.name = name;
+        }
+    }
+    // ResolveAndroidX64HleAbiDescriptor caches both successful and rejected
+    // lookups per thread. Publish every registry mutation so stale negative or
+    // newly conflicting entries are discarded without taking the hot mutex.
+    g_android_x64_hle_abi_generation.fetch_add(1, std::memory_order_release);
+}
+
+bool ResolveAndroidX64HleAbiDescriptor(
+    u64 native_function, AndroidX64HleAbiDescriptor* descriptor) {
+    struct CacheEntry {
+        u64 native_function{};
+        u64 generation{};
+        const AndroidX64HleAbiDescriptor* descriptor{};
+    };
+    static constexpr std::size_t CacheSize = 128;
+    static thread_local std::array<CacheEntry, CacheSize> cache{};
+
+    const u64 generation =
+        g_android_x64_hle_abi_generation.load(std::memory_order_acquire);
+    const u64 mixed = (native_function >> 4) ^ (native_function >> 17) ^
+                      (native_function >> 31);
+    CacheEntry& entry = cache[static_cast<std::size_t>(mixed) & (CacheSize - 1)];
+    if (entry.native_function == native_function &&
+        entry.generation == generation) {
+        if (entry.descriptor != nullptr && descriptor != nullptr) {
+            *descriptor = *entry.descriptor;
+        }
+        return entry.descriptor != nullptr;
+    }
+
+    const AndroidX64HleAbiDescriptor* resolved = nullptr;
+    u64 resolved_generation = generation;
+    {
+        std::scoped_lock lock(g_android_x64_hle_abi_mutex);
+        const auto it = g_android_x64_hle_abi_by_native.find(native_function);
+        if (it != g_android_x64_hle_abi_by_native.end() &&
+            !it->second.conflicting && it->second.descriptor.supported &&
+            it->second.descriptor.invoke != nullptr) {
+            resolved = &it->second.descriptor;
+        }
+        resolved_generation =
+            g_android_x64_hle_abi_generation.load(std::memory_order_relaxed);
+    }
+    entry = {native_function, resolved_generation, resolved};
+    if (resolved == nullptr) {
+        return false;
+    }
+    if (descriptor != nullptr) {
+        *descriptor = *resolved;
+    }
+    return true;
+}
+
+bool InvokeAndroidX64HleTypedTargetResolved(
+    const AndroidX64HleAbiDescriptor& descriptor,
+    const AndroidX64HleRawCall& call, AndroidX64HleRawResult* result) {
+    if (call.native_function == 0 || result == nullptr ||
+        !descriptor.supported || descriptor.invoke == nullptr) {
+        return false;
+    }
+    AndroidX64HleRawResult typed_result{};
+    typed_result.abi_descriptor_id = descriptor.descriptor_id;
+    typed_result.return_class = descriptor.return_class;
+    typed_result.return_eightbyte_count = descriptor.return_eightbyte_count;
+    typed_result.sret_flags = descriptor.sret_flags;
+    typed_result.sret_size = descriptor.sret_flags != 0 ? descriptor.return_size : 0;
+    if (descriptor.sret_flags != 0) {
+        typed_result.sret_address = call.gpr[0];
+    }
+    if (!descriptor.invoke(call.native_function, call, typed_result)) {
+        return false;
+    }
+    *result = typed_result;
+    return true;
+}
+
+bool InvokeAndroidX64HleTypedTarget(
+    const AndroidX64HleRawCall& call, AndroidX64HleRawResult* result) {
+    if (call.native_function == 0 || result == nullptr) {
+        return false;
+    }
+    AndroidX64HleAbiDescriptor descriptor{};
+    if (!ResolveAndroidX64HleAbiDescriptor(call.native_function, &descriptor)) {
+        return false;
+    }
+    return InvokeAndroidX64HleTypedTargetResolved(descriptor, call, result);
+}
+
+void MarkAndroidX64ResolvedHleTargetLocked(u64 native_function,
+                                           const char* name) {
+    auto [it, inserted] = g_android_x64_resolved_hle_targets.try_emplace(
+        native_function, name ? name : "");
+    if (!inserted && it->second.empty() && name != nullptr) {
+        it->second = name;
+    }
+}
+
+void MarkAndroidX64ResolvedHleTargetAdmitted(u64 native_function,
+                                             const char* name) {
+    if (native_function == 0) {
+        return;
+    }
+    std::scoped_lock lock(g_android_x64_hle_abi_mutex);
+    MarkAndroidX64ResolvedHleTargetLocked(native_function, name);
+}
+
+void MarkAndroidX64ResolvedHleTarget(u64 native_function, const char* name) {
+    if (native_function == 0) {
+        return;
+    }
+    std::scoped_lock lock(g_android_x64_hle_abi_mutex);
+    if (g_android_x64_leased_hle_manifest_state !=
+        AndroidX64LeasedHleManifestState::Open) {
+        return;
+    }
+    MarkAndroidX64ResolvedHleTargetLocked(native_function, name);
+}
+
+std::vector<std::string> InvalidAndroidX64ResolvedHleAbisLocked() {
+    std::unordered_map<u64, std::string> required_targets =
+        g_android_x64_resolved_hle_targets;
+    for (u32 slot = 0; slot < MAX_STUBS; ++slot) {
+        if (!g_android_x64_leased_hle_slots.test(slot)) {
+            continue;
+        }
+        const auto& obligation = g_android_x64_leased_hle_abi_by_slot[slot];
+        auto [it, inserted] = required_targets.try_emplace(
+            obligation.native_function, obligation.name);
+        if (!inserted && it->second.empty() && !obligation.name.empty()) {
+            it->second = obligation.name;
+        }
+    }
+    std::vector<std::string> invalid;
+    invalid.reserve(required_targets.size());
+    for (const auto& [native_function, resolved_name] :
+         required_targets) {
+        const auto it = g_android_x64_hle_abi_by_native.find(native_function);
+        if (it != g_android_x64_hle_abi_by_native.end() &&
+            !it->second.conflicting && it->second.descriptor.supported &&
+            it->second.descriptor.invoke != nullptr &&
+            it->second.descriptor.descriptor_id != 0) {
+            continue;
+        }
+        std::string description = resolved_name.empty() ? "<unnamed>" : resolved_name;
+        if (it == g_android_x64_hle_abi_by_native.end()) {
+            description += ":missing";
+        } else if (it->second.conflicting) {
+            description += ":conflicting";
+        } else {
+            description += ":unsupported";
+        }
+        invalid.emplace_back(std::move(description));
+    }
+    for (u32 slot = 0; slot < MAX_STUBS; ++slot) {
+        if (!g_android_x64_leased_hle_slots.test(slot)) {
+            continue;
+        }
+        const auto& obligation = g_android_x64_leased_hle_abi_by_slot[slot];
+        if (obligation.descriptor_id == 0 && obligation.invoke == nullptr) {
+            continue;
+        }
+        const auto it =
+            g_android_x64_hle_abi_by_native.find(obligation.native_function);
+        if (it == g_android_x64_hle_abi_by_native.end() ||
+            it->second.conflicting || !it->second.descriptor.supported ||
+            it->second.descriptor.invoke == nullptr ||
+            it->second.descriptor.descriptor_id == 0) {
+            continue;
+        }
+        if (it->second.descriptor.descriptor_id == obligation.descriptor_id &&
+            it->second.descriptor.invoke == obligation.invoke) {
+            continue;
+        }
+        std::string description = obligation.name.empty()
+                                      ? "<unnamed>"
+                                      : obligation.name;
+        description += ":changed";
+        invalid.emplace_back(std::move(description));
+    }
+    std::sort(invalid.begin(), invalid.end());
+    invalid.erase(std::unique(invalid.begin(), invalid.end()), invalid.end());
+    return invalid;
+}
+
+void FormatInvalidAndroidX64ResolvedHleAbis(
+    const std::vector<std::string>& invalid, std::string* error) {
+    if (error == nullptr) {
+        return;
+    }
+    if (invalid.empty()) {
+        error->clear();
+        return;
+    }
+    *error = "untyped resolved HLE targets (" + std::to_string(invalid.size()) + "): ";
+    constexpr std::size_t MaxReported = 24;
+    const std::size_t report_count = std::min(invalid.size(), MaxReported);
+    for (std::size_t index = 0; index < report_count; ++index) {
+        if (index != 0) {
+            error->append(", ");
+        }
+        error->append(invalid[index]);
+    }
+    if (invalid.size() > report_count) {
+        error->append(", ...");
+    }
+}
+
+bool SnapshotAndroidX64TypedHleTargets(
+    std::vector<AndroidX64TypedHleTarget>* targets, std::string* error) {
+    if (targets == nullptr) {
+        if (error != nullptr) {
+            *error = "null Android x64 typed-HLE inventory output";
+        }
+        return false;
+    }
+
+    std::scoped_lock lock(g_android_x64_hle_abi_mutex);
+    targets->clear();
+    targets->reserve(g_android_x64_hle_abi_by_native.size());
+    std::vector<std::string> invalid;
+    for (const auto& [native_function, record] :
+         g_android_x64_hle_abi_by_native) {
+        if (native_function == 0 || record.conflicting ||
+            !record.descriptor.supported || record.descriptor.invoke == nullptr ||
+            record.descriptor.descriptor_id == 0) {
+            std::string description =
+                record.name.empty() ? "<unnamed>" : record.name;
+            if (native_function == 0) {
+                description += ":null";
+            } else if (record.conflicting) {
+                description += ":conflicting";
+            } else {
+                description += ":unsupported";
+            }
+            invalid.emplace_back(std::move(description));
+            continue;
+        }
+        targets->push_back({native_function, record.name});
+    }
+    if (!invalid.empty()) {
+        std::sort(invalid.begin(), invalid.end());
+        invalid.erase(std::unique(invalid.begin(), invalid.end()), invalid.end());
+        FormatInvalidAndroidX64ResolvedHleAbis(invalid, error);
+        targets->clear();
+        return false;
+    }
+    std::sort(targets->begin(), targets->end(),
+              [](const AndroidX64TypedHleTarget& lhs,
+                 const AndroidX64TypedHleTarget& rhs) {
+                  if (lhs.native_function != rhs.native_function) {
+                      return lhs.native_function < rhs.native_function;
+                  }
+                  return lhs.name < rhs.name;
+              });
+    if (error != nullptr) {
+        error->clear();
+    }
+    return true;
+}
+
+u64 BeginAndroidX64ResolvedHleGeneration() {
+    std::scoped_lock generation_lock(g_android_x64_hle_generation_mutex);
+    {
+        std::scoped_lock admission_lock(g_android_x64_hle_abi_mutex,
+                                        g_android_x64_stub_reservation_mutex);
+        g_android_x64_leased_hle_manifest_state =
+            AndroidX64LeasedHleManifestState::Closing;
+    }
+    std::unique_lock abi_lock(g_android_x64_hle_abi_mutex);
+    g_android_x64_hle_resolution_cv.wait(abi_lock, [] {
+        return g_android_x64_hle_resolutions_in_flight == 0;
+    });
+    abi_lock.unlock();
+    std::unique_lock reservation_lock(g_android_x64_stub_reservation_mutex);
+    g_android_x64_stub_reservation_cv.wait(reservation_lock, [] {
+        return g_android_x64_pending_leased_hle_count == 0;
+    });
+    reservation_lock.unlock();
+    std::scoped_lock reset_lock(g_android_x64_hle_abi_mutex,
+                                g_android_x64_stub_reservation_mutex);
+    u64 next_resolved_generation = g_android_x64_resolved_hle_generation;
+    u64 next_manifest_generation =
+        g_android_x64_leased_hle_manifest_generation;
+    if (!Lsx4::FexHleLease::TryAdvanceManifestGeneration(
+            next_resolved_generation) ||
+        !Lsx4::FexHleLease::TryAdvanceManifestGeneration(
+            next_manifest_generation)) {
+        g_android_x64_leased_hle_manifest_state =
+            AndroidX64LeasedHleManifestState::Sealed;
+        return 0;
+    }
+    g_android_x64_resolved_hle_targets.clear();
+    g_android_x64_resolved_hle_generation = next_resolved_generation;
+    g_android_x64_leased_hle_manifest_generation = next_manifest_generation;
+    g_android_x64_leased_hle_manifest_state =
+        AndroidX64LeasedHleManifestState::Open;
+    return g_android_x64_resolved_hle_generation;
+}
+
+bool ValidateAndroidX64ResolvedHleAbis(std::string* error) {
+    std::scoped_lock lock(g_android_x64_hle_abi_mutex,
+                          g_android_x64_stub_reservation_mutex);
+    const std::vector<std::string> invalid = InvalidAndroidX64ResolvedHleAbisLocked();
+    if (invalid.empty()) {
+        if (error != nullptr) {
+            error->clear();
+        }
+        return true;
+    }
+    FormatInvalidAndroidX64ResolvedHleAbis(invalid, error);
+    return false;
+}
+
+bool SealAndroidX64ResolvedHleGeneration(std::string* error) {
+    std::scoped_lock generation_lock(g_android_x64_hle_generation_mutex);
+    bool already_sealed = false;
+    {
+        std::scoped_lock admission_lock(g_android_x64_hle_abi_mutex,
+                                        g_android_x64_stub_reservation_mutex);
+        already_sealed = g_android_x64_leased_hle_manifest_state ==
+                         AndroidX64LeasedHleManifestState::Sealed;
+        if (g_android_x64_leased_hle_manifest_state ==
+            AndroidX64LeasedHleManifestState::Open) {
+            g_android_x64_leased_hle_manifest_state =
+                AndroidX64LeasedHleManifestState::Closing;
+        }
+    }
+    std::unique_lock abi_lock(g_android_x64_hle_abi_mutex);
+    g_android_x64_hle_resolution_cv.wait(abi_lock, [] {
+        return g_android_x64_hle_resolutions_in_flight == 0;
+    });
+    abi_lock.unlock();
+    std::unique_lock reservation_lock(g_android_x64_stub_reservation_mutex);
+    g_android_x64_stub_reservation_cv.wait(reservation_lock, [] {
+        return g_android_x64_pending_leased_hle_count == 0;
+    });
+    reservation_lock.unlock();
+    std::scoped_lock seal_lock(g_android_x64_hle_abi_mutex,
+                               g_android_x64_stub_reservation_mutex);
+    const std::vector<std::string> invalid = InvalidAndroidX64ResolvedHleAbisLocked();
+    if (!invalid.empty()) {
+        FormatInvalidAndroidX64ResolvedHleAbis(invalid, error);
+        return false;
+    }
+    if (!ValidateAndroidX64LeasedManifestLocked(error)) {
+        return false;
+    }
+    if (!already_sealed &&
+        !AdvanceAndroidX64LeasedManifestGenerationLocked()) {
+        g_android_x64_leased_hle_manifest_state =
+            AndroidX64LeasedHleManifestState::Sealed;
+        if (error != nullptr) {
+            *error = "Android x64 leased-HLE manifest generation exhausted";
+        }
+        return false;
+    }
+    g_android_x64_leased_hle_manifest_state =
+        AndroidX64LeasedHleManifestState::Sealed;
+    if (error != nullptr) {
+        error->clear();
+    }
+    return true;
+}
 
 bool ExecutorJitActiveForStubGeneration() {
     using Fn = int (*)();
     static Fn fn = reinterpret_cast<Fn>(
         dlsym(RTLD_DEFAULT, "executor_lsx4_android_runtime_jit_active"));
     return fn != nullptr && fn() != 0;
+}
+
+bool ExecutorFexActiveForStubGeneration() {
+    using Fn = int (*)();
+    static Fn fn = reinterpret_cast<Fn>(
+        dlsym(RTLD_DEFAULT, "executor_lsx4_android_fault_signal_owner"));
+    // FaultSignalOwner::Fex is deliberately kept as a numeric wire value so
+    // funnel does not depend on the executor's private C++ enum.
+    return fn != nullptr && fn() == 2;
 }
 
 using ExecutorFexRegisterGuestExecutableRangeFn = int (*)(std::uint64_t address,
@@ -174,6 +868,8 @@ void RegisterAndroidX64StubSlabWithFex() {
     if (!g_android_x64_zero_stub_slab) {
         return;
     }
+    static std::mutex s_registration_mutex;
+    std::scoped_lock registration_lock(s_registration_mutex);
     static void* s_registered_base = nullptr;
     if (s_registered_base == g_android_x64_zero_stub_slab) {
         return;
@@ -194,13 +890,17 @@ void RegisterAndroidX64StubSlabWithFex() {
 }
 
 void* EnsureAndroidX64StubSlab() {
-    if (!g_android_x64_zero_stub_slab) {
+    std::call_once(g_android_x64_zero_stub_slab_once, [] {
         const std::size_t slab_size = MAX_STUBS * AndroidX64StubSize;
-        g_android_x64_zero_stub_slab = mmap(nullptr, slab_size, PROT_READ | PROT_WRITE | PROT_EXEC,
+        g_android_x64_zero_stub_slab = mmap(nullptr, slab_size, PROT_READ | PROT_WRITE
+#if !defined(LSX4_APPLE_RUNTIME)
+                                            | PROT_EXEC
+#endif
+                                            ,
                                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (g_android_x64_zero_stub_slab == MAP_FAILED) {
             g_android_x64_zero_stub_slab = nullptr;
-            return nullptr;
+            return;
         }
         auto* code = static_cast<u8*>(g_android_x64_zero_stub_slab);
         for (u32 i = 0; i < MAX_STUBS; ++i) {
@@ -215,8 +915,15 @@ void* EnsureAndroidX64StubSlab() {
         }
         __builtin___clear_cache(reinterpret_cast<char*>(code),
                                 reinterpret_cast<char*>(code + slab_size));
+    });
+    bool manifest_open = false;
+    {
+        std::scoped_lock lock(g_android_x64_stub_reservation_mutex);
+        manifest_open = g_android_x64_leased_hle_manifest_state ==
+                        AndroidX64LeasedHleManifestState::Open;
     }
-    if (!ExecutorJitActiveForStubGeneration()) {
+    if (!ExecutorJitActiveForStubGeneration() &&
+        !ExecutorFexActiveForStubGeneration() && manifest_open) {
         RegisterAndroidX64StubSlabWithFex();
     }
     return g_android_x64_zero_stub_slab;
@@ -226,16 +933,19 @@ u64 GetAndroidX64HleSidebandSlot(u32 slot) {
     if (slot >= MAX_STUBS) {
         slot = MAX_STUBS - 1;
     }
-    if (!g_android_x64_hle_sideband_slab) {
+    std::call_once(g_android_x64_hle_sideband_slab_once, [] {
         const std::size_t slab_size =
             MAX_STUBS * AndroidX64HleSidebandBuckets * AndroidX64HleSidebandSlotSize;
         g_android_x64_hle_sideband_slab = mmap(nullptr, slab_size, PROT_READ | PROT_WRITE,
                                                MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         if (g_android_x64_hle_sideband_slab == MAP_FAILED) {
             g_android_x64_hle_sideband_slab = nullptr;
-            return 0;
+            return;
         }
         std::memset(g_android_x64_hle_sideband_slab, 0, slab_size);
+    });
+    if (g_android_x64_hle_sideband_slab == nullptr) {
+        return 0;
     }
     auto* slot_ptr = static_cast<u8*>(g_android_x64_hle_sideband_slab) +
                      slot * AndroidX64HleSidebandBuckets * AndroidX64HleSidebandSlotSize;
@@ -284,24 +994,136 @@ bool ShouldAndroidX64ReturnZeroDirectly(const char* name) {
            n.find("QcteRwbsnV0") != std::string_view::npos;
 }
 
-u64 GetAndroidX64HleStub(u32 slot, u64 native_function) {
+struct AndroidX64HleSafePoolState {
+    u64 base{};
+    u64 cursor{};
+    u64 token_counter{};
+};
+
+const AndroidX64HleSafePoolState& GetAndroidX64HleSafePool() {
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0x100000
+#endif
+    static const AndroidX64HleSafePoolState state = [] {
+        const auto allocate_safe = [](const std::size_t size) -> void* {
+            for (u64 base = 0x400000000ULL; base < 0x5c0000000ULL;
+                 base += 0x40000000ULL) {
+                #if defined(LSX4_APPLE_RUNTIME)
+                void* mapping = Lsx4::Apple::ReserveFixedHostRange(base, size);
+#else
+                void* mapping = mmap(reinterpret_cast<void*>(base), size,
+                                     PROT_READ | PROT_WRITE,
+                                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE |
+                                         MAP_FIXED_NOREPLACE,
+                                     -1, 0);
+#endif
+                if (mapping == reinterpret_cast<void*>(base)) {
+                    return mapping;
+                }
+                if (mapping != MAP_FAILED) {
+                    munmap(mapping, size);
+                }
+            }
+            for (int attempt = 0; attempt < 8; ++attempt) {
+                void* mapping = mmap(nullptr, size, PROT_READ | PROT_WRITE,
+                                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
+                                     -1, 0);
+                if (mapping == MAP_FAILED) {
+                    break;
+                }
+                const u64 address = reinterpret_cast<u64>(mapping);
+                if (address < 0x200000000ULL || address >= 0x300000000ULL) {
+                    return mapping;
+                }
+                munmap(mapping, size);
+            }
+            return MAP_FAILED;
+        };
+
+        void* pool = allocate_safe(AndroidX64HleSafePoolSize);
+        void* cursor = allocate_safe(4096);
+        if (pool == MAP_FAILED || cursor == MAP_FAILED) {
+            if (pool != MAP_FAILED) {
+                munmap(pool, AndroidX64HleSafePoolSize);
+            }
+            if (cursor != MAP_FAILED) {
+                munmap(cursor, 4096);
+            }
+            return AndroidX64HleSafePoolState{};
+        }
+        std::memset(cursor, 0, 4096);
+        const AndroidX64HleSafePoolState result{
+            reinterpret_cast<u64>(pool), reinterpret_cast<u64>(cursor),
+            reinterpret_cast<u64>(cursor) + sizeof(u64)};
+        std::fprintf(stderr,
+                     "[EXECUTOR_HLE_STUB_SAFE_POOL] base=0x%llx cursor=0x%llx\n",
+                     static_cast<unsigned long long>(result.base),
+                     static_cast<unsigned long long>(result.cursor));
+        return result;
+    }();
+    return state;
+}
+
+bool GetAndroidX64HleSafePoolGeometry(AndroidX64HleSafePoolGeometry* geometry) {
+    if (geometry == nullptr) {
+        return false;
+    }
+    const auto& pool = GetAndroidX64HleSafePool();
+    *geometry = {
+        .base = pool.base,
+        .cursor = pool.cursor,
+        .size = AndroidX64HleSafePoolSize,
+        .slot_size = AndroidX64HleSafeSlotSize,
+        .stack_pointer_offset = AndroidX64HleSafeSlotRsp,
+        .lease_pointer_offset = AndroidX64HleLeasePointerOffset,
+        .slot_count = static_cast<u32>(
+            AndroidX64HleSafePoolSize / AndroidX64HleSafeSlotSize),
+    };
+    return pool.base != 0 && pool.cursor != 0;
+}
+
+u64 GetAndroidX64LegacyHleStub(u32 slot, u64 native_function) {
     auto* code = GetAndroidX64StubSlot(slot);
     if (!code) {
+#if defined(LSX4_APPLE_RUNTIME)
+        throw std::system_error(errno ? errno : ENOMEM, std::generic_category(),
+                                "Apple required HLE dispatch-token slab allocation");
+#else
         return 0;
+#endif
     }
+#if defined(LSX4_APPLE_RUNTIME)
+    if (ExecutorJitActiveForStubGeneration()) {
+        // Current resolves the process-lifetime stub->native registration at
+        // CALL/JMP and dispatcher boundaries. It never needs the legacy x64
+        // scratch wrapper. Keep missed routing fail-closed, without reducing
+        // the old ring's capacity or risking reuse of an outstanding frame.
+        if (native_function == 0 ||
+            !Detail::EmitCurrentHleDispatchToken(code, AndroidX64StubSize)) {
+            throw std::runtime_error("Apple required HLE dispatch token is invalid");
+        }
+        return reinterpret_cast<u64>(code);
+    }
+#endif
 
     static u64 s_hle_pool_base = 0;
     static u64 s_hle_pool_cursor = 0;
+    static std::mutex s_hle_pool_mutex;
+    std::lock_guard pool_lock(s_hle_pool_mutex);
     if (s_hle_pool_base == 0) {
 #ifndef MAP_FIXED_NOREPLACE
 #define MAP_FIXED_NOREPLACE 0x100000
 #endif
         auto alloc_safe = [](std::size_t sz) -> void* {
             for (u64 base = 0x400000000ULL; base < 0x5c0000000ULL; base += 0x40000000ULL) {
+                #if defined(LSX4_APPLE_RUNTIME)
+                void* m = Lsx4::Apple::ReserveFixedHostRange(base, sz);
+#else
                 void* m = mmap(reinterpret_cast<void*>(base), sz, PROT_READ | PROT_WRITE,
                                MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE |
                                    MAP_FIXED_NOREPLACE,
                                -1, 0);
+#endif
                 if (m == reinterpret_cast<void*>(base)) return m;
                 if (m != MAP_FAILED) munmap(m, sz);
             }
@@ -315,14 +1137,24 @@ u64 GetAndroidX64HleStub(u32 slot, u64 native_function) {
             }
             return MAP_FAILED;
         };
-        void* pool = alloc_safe(AndroidX64HleSafePoolSize);
-        void* cur = alloc_safe(4096);
-        if (pool == MAP_FAILED || cur == MAP_FAILED) {
+        const auto storage = Detail::AllocateHleScratchStorage(
+            AndroidX64HleSafePoolSize, 4096, alloc_safe,
+            [](void* address, std::size_t bytes) noexcept { munmap(address, bytes); });
+        if (!storage) {
+            std::fprintf(stderr,
+                         "[EXECUTOR_HLE_STUB_SAFE_POOL_FAILED] stage=%s poolBytes=%zu "
+                         "cursorBytes=4096 errno=%d\n", storage.failed_stage,
+                         AndroidX64HleSafePoolSize, storage.error);
+#if defined(LSX4_APPLE_RUNTIME)
+            throw std::system_error(storage.error ? storage.error : ENOMEM,
+                                    std::generic_category(),
+                                    std::string("Apple required HLE scratch ") + storage.failed_stage);
+#else
             return 0;
+#endif
         }
-        s_hle_pool_base = reinterpret_cast<u64>(pool);
-        s_hle_pool_cursor = reinterpret_cast<u64>(cur);
-        *reinterpret_cast<volatile u64*>(cur) = 0;
+        s_hle_pool_base = reinterpret_cast<u64>(storage.pool);
+        s_hle_pool_cursor = reinterpret_cast<u64>(storage.cursor);
         std::fprintf(stderr, "[EXECUTOR_HLE_STUB_SAFE_POOL] base=0x%llx cursor=0x%llx\n",
                      static_cast<unsigned long long>(s_hle_pool_base),
                      static_cast<unsigned long long>(s_hle_pool_cursor));
@@ -642,34 +1474,917 @@ bool AndroidHasLowStubSlot() {
     return UsedStubEntries < g_android_x64_native_hle_next_slot;
 }
 
+bool UseFexTypedTimeThunk(const std::string_view name) {
+    return name == "posix_gettimeofday" || name == "n88vx3C5nW8" ||
+           name == "sceKernelGettimeofday" || name == "ejekcaNQNq0";
+}
+
+u64 GetAndroidX64HleStub(const AndroidX64StubReservation& reservation,
+                         u64 native_function, const std::string_view name) {
+    if (!reservation || !reservation.leased || reservation.count != 1) {
+        return 0;
+    }
+    auto* slot_code = GetAndroidX64StubSlot(reservation.slot);
+    if (!slot_code) {
+        CompleteAndroidX64LeasedStubReservation(reservation, false);
+        return 0;
+    }
+    std::array<u8, AndroidX64StubSize * 2> staged_code{};
+    std::fill(staged_code.begin(), staged_code.end(), u8{0xa5});
+    std::fill_n(staged_code.begin(), AndroidX64StubSize, u8{0xcc});
+    auto* const code = staged_code.data();
+    const u64 slot_address = reinterpret_cast<u64>(slot_code);
+
+    const auto& safe_pool = GetAndroidX64HleSafePool();
+    if (safe_pool.base == 0 || safe_pool.cursor == 0) {
+        CompleteAndroidX64LeasedStubReservation(reservation, false);
+        return 0;
+    }
+
+    std::size_t cursor = 0;
+    // SysV uses AL as an upper bound for vector-register arguments on a
+    // variadic call.  Preserve the complete incoming RAX before the stack
+    // classifier below reuses RAX; BridgeThunk publishes it as input_rax.
+    code[cursor++] = 0x49;
+    code[cursor++] = 0x89;
+    code[cursor++] = 0xc3;
+    // XMM14/XMM15 are SysV caller-clobbered and preserve the two incoming
+    // values needed while the lease CAS protocol uses RCX/R11 as scratch.
+    code[cursor++] = 0x66;
+    code[cursor++] = 0x4d;
+    code[cursor++] = 0x0f;
+    code[cursor++] = 0x6e;
+    code[cursor++] = 0xfb;
+    code[cursor++] = 0x66;
+    code[cursor++] = 0x4c;
+    code[cursor++] = 0x0f;
+    code[cursor++] = 0x6e;
+    code[cursor++] = 0xf1;
+    code[cursor++] = 0x48;
+    code[cursor++] = 0x89;
+    code[cursor++] = 0xe0;
+    code[cursor++] = 0x48;
+    code[cursor++] = 0xc1;
+    code[cursor++] = 0xe8;
+    code[cursor++] = 0x20;
+    code[cursor++] = 0x85;
+    code[cursor++] = 0xc0;
+    code[cursor++] = 0x0f;
+    code[cursor++] = 0x84;
+    const std::size_t je_stack_zero_rel_pos = cursor;
+    {
+        std::int32_t rel = 0;
+        std::memcpy(code + cursor, &rel, sizeof(rel));
+        cursor += sizeof(rel);
+    }
+    code[cursor++] = 0x83;
+    code[cursor++] = 0xf8;
+    code[cursor++] = 0x07;
+    code[cursor++] = 0x0f;
+    code[cursor++] = 0x84;
+    const std::size_t je_stack_7_rel_pos = cursor;
+    {
+        std::int32_t rel = 0;
+        std::memcpy(code + cursor, &rel, sizeof(rel));
+        cursor += sizeof(rel);
+    }
+    code[cursor++] = 0xe9;
+    const std::size_t jmp_pool_rel_pos = cursor;
+    {
+        std::int32_t rel = 0;
+        std::memcpy(code + cursor, &rel, sizeof(rel));
+        cursor += sizeof(rel);
+    }
+
+    const std::size_t stack_path = cursor;
+    {
+        const std::int32_t rel = static_cast<std::int32_t>(
+            reinterpret_cast<u64>(code + stack_path) -
+            reinterpret_cast<u64>(code + je_stack_zero_rel_pos + sizeof(std::int32_t)));
+        std::memcpy(code + je_stack_zero_rel_pos, &rel, sizeof(rel));
+    }
+    {
+        const std::int32_t rel = static_cast<std::int32_t>(
+            reinterpret_cast<u64>(code + stack_path) -
+            reinterpret_cast<u64>(code + je_stack_7_rel_pos + sizeof(std::int32_t)));
+        std::memcpy(code + je_stack_7_rel_pos, &rel, sizeof(rel));
+    }
+    code[cursor++] = 0x48;
+    code[cursor++] = 0x81;
+    code[cursor++] = 0xec;
+    {
+        const u32 stack_slot = AndroidX64HleStackScratchSize;
+        std::memcpy(code + cursor, &stack_slot, sizeof(stack_slot));
+        cursor += sizeof(stack_slot);
+    }
+    // Leave one return-address slot inside the reserved scratch interval.
+    // This also keeps RSP 16-byte aligned immediately before the helper CALL.
+    code[cursor++] = 0x48;
+    code[cursor++] = 0x8d;
+    code[cursor++] = 0x44;
+    code[cursor++] = 0x24;
+    code[cursor++] = 0x08;
+    code[cursor++] = 0x4c;
+    code[cursor++] = 0x8d;
+    code[cursor++] = 0x94;
+    code[cursor++] = 0x24;
+    {
+        const u32 stack_slot = AndroidX64HleStackScratchSize;
+        std::memcpy(code + cursor, &stack_slot, sizeof(stack_slot));
+        cursor += sizeof(stack_slot);
+    }
+    code[cursor++] = 0x4c;
+    code[cursor++] = 0x89;
+    code[cursor++] = 0x50;
+    code[cursor++] = 0x40;
+    // Stack fallback has no lease.  Clear every complete metadata qword so a
+    // prefilling caller can never manufacture a guard/token from stale high
+    // halves.  The original return word is populated on the common path.
+    code[cursor++] = 0x45;
+    code[cursor++] = 0x31;
+    code[cursor++] = 0xd2;
+    for (const u32 metadata_offset : {
+             Lsx4::FexHleLease::OriginalReturnOffset,
+             Lsx4::FexHleLease::GuardPointerOffset,
+             Lsx4::FexHleLease::LeaseTokenOffset,
+             Lsx4::FexHleLease::StubBeginOffset}) {
+        code[cursor++] = 0x4c;
+        code[cursor++] = 0x89;
+        code[cursor++] = 0x90;
+        std::memcpy(code + cursor, &metadata_offset, sizeof(metadata_offset));
+        cursor += sizeof(metadata_offset);
+    }
+    code[cursor++] = 0xe9;
+    const std::size_t jmp_ready_rel_pos = cursor;
+    {
+        std::int32_t rel = 0;
+        std::memcpy(code + cursor, &rel, sizeof(rel));
+        cursor += sizeof(rel);
+    }
+
+    const std::size_t pool_path = cursor;
+    {
+        const std::int32_t rel = static_cast<std::int32_t>(
+            reinterpret_cast<u64>(code + pool_path) -
+            reinterpret_cast<u64>(code + jmp_pool_rel_pos + sizeof(std::int32_t)));
+        std::memcpy(code + jmp_pool_rel_pos, &rel, sizeof(rel));
+    }
+    // Allocate one process-unique token with a saturating CAS loop.  Once the
+    // counter reaches UINT64_MAX it can never wrap to a reusable owner id.
+    code[cursor++] = 0x49;
+    code[cursor++] = 0xba;
+    std::memcpy(code + cursor, &safe_pool.token_counter,
+                sizeof(safe_pool.token_counter));
+    cursor += sizeof(safe_pool.token_counter);
+    code[cursor++] = 0x49;
+    code[cursor++] = 0x8b;
+    code[cursor++] = 0x02;
+    code[cursor++] = 0xb9;
+    {
+        const u32 attempts = Lsx4::FexHleLease::MaxTokenAllocateAttempts;
+        std::memcpy(code + cursor, &attempts, sizeof(attempts));
+        cursor += sizeof(attempts);
+    }
+    const std::size_t token_retry_path = cursor;
+    code[cursor++] = 0x48;
+    code[cursor++] = 0x83;
+    code[cursor++] = 0xf8;
+    code[cursor++] = 0xff;
+    code[cursor++] = 0x0f;
+    code[cursor++] = 0x84;
+    const std::size_t token_exhausted_rel_pos = cursor;
+    cursor += sizeof(std::int32_t);
+    code[cursor++] = 0x4c;
+    code[cursor++] = 0x8d;
+    code[cursor++] = 0x58;
+    code[cursor++] = 0x01;
+    code[cursor++] = 0xf0;
+    code[cursor++] = 0x4d;
+    code[cursor++] = 0x0f;
+    code[cursor++] = 0xb1;
+    code[cursor++] = 0x1a;
+    code[cursor++] = 0x0f;
+    code[cursor++] = 0x84;
+    const std::size_t token_acquired_rel_pos = cursor;
+    cursor += sizeof(std::int32_t);
+    code[cursor++] = 0xff;
+    code[cursor++] = 0xc9;
+    code[cursor++] = 0x0f;
+    code[cursor++] = 0x85;
+    {
+        const std::int32_t rel = static_cast<std::int32_t>(
+            reinterpret_cast<u64>(code + token_retry_path) -
+            reinterpret_cast<u64>(code + cursor + sizeof(std::int32_t)));
+        std::memcpy(code + cursor, &rel, sizeof(rel));
+        cursor += sizeof(rel);
+    }
+    code[cursor++] = 0xe9;
+    const std::size_t token_contended_exhausted_rel_pos = cursor;
+    cursor += sizeof(std::int32_t);
+    const std::size_t token_acquired_path = cursor;
+    {
+        const std::int32_t rel = static_cast<std::int32_t>(
+            reinterpret_cast<u64>(code + token_acquired_path) -
+            reinterpret_cast<u64>(code + token_acquired_rel_pos +
+                                  sizeof(std::int32_t)));
+        std::memcpy(code + token_acquired_rel_pos, &rel, sizeof(rel));
+    }
+    code[cursor++] = 0xb9;
+    {
+        const u32 attempts = Lsx4::FexHleLease::MaxAcquireAttempts;
+        std::memcpy(code + cursor, &attempts, sizeof(attempts));
+        cursor += sizeof(attempts);
+    }
+    const std::size_t pool_retry_path = cursor;
+    code[cursor++] = 0x48;
+    code[cursor++] = 0xb8;
+    std::memcpy(code + cursor, &safe_pool.cursor, sizeof(safe_pool.cursor));
+    cursor += sizeof(safe_pool.cursor);
+    code[cursor++] = 0x41;
+    code[cursor++] = 0xba;
+    {
+        const u32 slot_sz = AndroidX64HleSafeSlotSize;
+        std::memcpy(code + cursor, &slot_sz, sizeof(slot_sz));
+        cursor += sizeof(slot_sz);
+    }
+    code[cursor++] = 0xf0;
+    code[cursor++] = 0x4c;
+    code[cursor++] = 0x0f;
+    code[cursor++] = 0xc1;
+    code[cursor++] = 0x10;
+    code[cursor++] = 0x49;
+    code[cursor++] = 0x81;
+    code[cursor++] = 0xe2;
+    {
+        const u32 mask = static_cast<u32>(AndroidX64HleSafePoolSize - 1);
+        std::memcpy(code + cursor, &mask, sizeof(mask));
+        cursor += sizeof(mask);
+    }
+    code[cursor++] = 0x48;
+    code[cursor++] = 0xb8;
+    std::memcpy(code + cursor, &safe_pool.base, sizeof(safe_pool.base));
+    cursor += sizeof(safe_pool.base);
+    code[cursor++] = 0x4c;
+    code[cursor++] = 0x01;
+    code[cursor++] = 0xd0;
+    code[cursor++] = 0x49;
+    code[cursor++] = 0x89;
+    code[cursor++] = 0xc2;
+    code[cursor++] = 0x31;
+    code[cursor++] = 0xc0;
+    code[cursor++] = 0xf0;
+    code[cursor++] = 0x4d;
+    code[cursor++] = 0x0f;
+    code[cursor++] = 0xb1;
+    code[cursor++] = 0x1a;
+    code[cursor++] = 0x0f;
+    code[cursor++] = 0x84;
+    const std::size_t pool_acquired_rel_pos = cursor;
+    cursor += sizeof(std::int32_t);
+    code[cursor++] = 0xff;
+    code[cursor++] = 0xc9;
+    code[cursor++] = 0x0f;
+    code[cursor++] = 0x85;
+    {
+        const std::int32_t rel = static_cast<std::int32_t>(
+            reinterpret_cast<u64>(code + pool_retry_path) -
+            reinterpret_cast<u64>(code + cursor + sizeof(std::int32_t)));
+        std::memcpy(code + cursor, &rel, sizeof(rel));
+        cursor += sizeof(rel);
+    }
+    const std::size_t pool_exhausted_path = cursor;
+    // Deliberate bounded fail-closed landing.  The FEX signal owner classifies
+    // guest UD2 as synchronous SIGILL and returns a controlled mapped-entry
+    // error when the guest has no handler; the native JIT likewise treats UD2
+    // as a synchronous dispatcher boundary.  Never redirect this pool-routed
+    // stack to the low-address fallback: its RSP failed that safety classifier.
+    code[cursor++] = 0x0f;
+    code[cursor++] = 0x0b;
+    for (const std::size_t exhausted_rel_pos : {
+             token_exhausted_rel_pos,
+             token_contended_exhausted_rel_pos}) {
+        const std::int32_t rel = static_cast<std::int32_t>(
+            reinterpret_cast<u64>(code + pool_exhausted_path) -
+            reinterpret_cast<u64>(code + exhausted_rel_pos +
+                                  sizeof(std::int32_t)));
+        std::memcpy(code + exhausted_rel_pos, &rel, sizeof(rel));
+    }
+    const std::size_t pool_acquired_path = cursor;
+    {
+        const std::int32_t rel = static_cast<std::int32_t>(
+            reinterpret_cast<u64>(code + pool_acquired_path) -
+            reinterpret_cast<u64>(code + pool_acquired_rel_pos +
+                                  sizeof(std::int32_t)));
+        std::memcpy(code + pool_acquired_rel_pos, &rel, sizeof(rel));
+    }
+    code[cursor++] = 0x4c;
+    code[cursor++] = 0x89;
+    code[cursor++] = 0xd0;
+    code[cursor++] = 0x48;
+    code[cursor++] = 0x05;
+    {
+        const u32 rsp_off = AndroidX64HleSafeSlotRsp;
+        std::memcpy(code + cursor, &rsp_off, sizeof(rsp_off));
+        cursor += sizeof(rsp_off);
+    }
+    code[cursor++] = 0x48;
+    code[cursor++] = 0x89;
+    code[cursor++] = 0x60;
+    code[cursor++] = 0x40;
+    code[cursor++] = 0x4c;
+    code[cursor++] = 0x89;
+    code[cursor++] = 0x90;
+    {
+        const u32 lease_pointer_offset = AndroidX64HleLeasePointerOffset;
+        std::memcpy(code + cursor, &lease_pointer_offset,
+                    sizeof(lease_pointer_offset));
+        cursor += sizeof(lease_pointer_offset);
+    }
+    code[cursor++] = 0x4c;
+    code[cursor++] = 0x89;
+    code[cursor++] = 0x98;
+    {
+        const u32 token_offset = Lsx4::FexHleLease::LeaseTokenOffset;
+        std::memcpy(code + cursor, &token_offset, sizeof(token_offset));
+        cursor += sizeof(token_offset);
+    }
+    code[cursor++] = 0x49;
+    code[cursor++] = 0xba;
+    const u64 stub_begin = slot_address;
+    std::memcpy(code + cursor, &stub_begin, sizeof(stub_begin));
+    cursor += sizeof(stub_begin);
+    code[cursor++] = 0x4c;
+    code[cursor++] = 0x89;
+    code[cursor++] = 0x90;
+    {
+        const u32 stub_offset = Lsx4::FexHleLease::StubBeginOffset;
+        std::memcpy(code + cursor, &stub_offset, sizeof(stub_offset));
+        cursor += sizeof(stub_offset);
+    }
+
+    const std::size_t sideband_ready = cursor;
+    {
+        const std::int32_t rel = static_cast<std::int32_t>(
+            reinterpret_cast<u64>(code + sideband_ready) -
+            reinterpret_cast<u64>(code + jmp_ready_rel_pos + sizeof(std::int32_t)));
+        std::memcpy(code + jmp_ready_rel_pos, &rel, sizeof(rel));
+    }
+    code[cursor++] = 0x66;
+    code[cursor++] = 0x4d;
+    code[cursor++] = 0x0f;
+    code[cursor++] = 0x7e;
+    code[cursor++] = 0xfb;
+    code[cursor++] = 0x66;
+    code[cursor++] = 0x4c;
+    code[cursor++] = 0x0f;
+    code[cursor++] = 0x7e;
+    code[cursor++] = 0xf1;
+    code[cursor++] = 0x4c;
+    code[cursor++] = 0x89;
+    code[cursor++] = 0x18;
+    code[cursor++] = 0x4c;
+    code[cursor++] = 0x89;
+    code[cursor++] = 0x58;
+    code[cursor++] = 0x48;
+    code[cursor++] = 0x4c;
+    code[cursor++] = 0x8b;
+    code[cursor++] = 0x50;
+    code[cursor++] = 0x40;
+    code[cursor++] = 0x4d;
+    code[cursor++] = 0x8b;
+    code[cursor++] = 0x12;
+    code[cursor++] = 0x4c;
+    code[cursor++] = 0x89;
+    code[cursor++] = 0x90;
+    {
+        const u32 ret_off = 0x80;
+        std::memcpy(code + cursor, &ret_off, sizeof(ret_off));
+        cursor += sizeof(ret_off);
+    }
+    code[cursor++] = 0x48;
+    code[cursor++] = 0x89;
+    code[cursor++] = 0x58;
+    code[cursor++] = 0x50;
+    code[cursor++] = 0x48;
+    code[cursor++] = 0x89;
+    code[cursor++] = 0x68;
+    code[cursor++] = 0x58;
+    code[cursor++] = 0x4c;
+    code[cursor++] = 0x89;
+    code[cursor++] = 0x60;
+    code[cursor++] = 0x60;
+    code[cursor++] = 0x4c;
+    code[cursor++] = 0x89;
+    code[cursor++] = 0x68;
+    code[cursor++] = 0x68;
+    code[cursor++] = 0x4c;
+    code[cursor++] = 0x89;
+    code[cursor++] = 0x70;
+    code[cursor++] = 0x70;
+    code[cursor++] = 0x4c;
+    code[cursor++] = 0x89;
+    code[cursor++] = 0x78;
+    code[cursor++] = 0x78;
+    code[cursor++] = 0x48;
+    code[cursor++] = 0x89;
+    code[cursor++] = 0xc4;
+    code[cursor++] = 0x49;
+    code[cursor++] = 0xbb;
+    std::memcpy(code + cursor, &native_function, sizeof(native_function));
+    cursor += sizeof(native_function);
+    code[cursor++] = 0x4c;
+    code[cursor++] = 0x89;
+    code[cursor++] = 0x58;
+    code[cursor++] = 0x08;
+    code[cursor++] = 0x48;
+    code[cursor++] = 0x89;
+    code[cursor++] = 0x78;
+    code[cursor++] = 0x10;
+    code[cursor++] = 0x48;
+    code[cursor++] = 0x89;
+    code[cursor++] = 0x70;
+    code[cursor++] = 0x18;
+    code[cursor++] = 0x48;
+    code[cursor++] = 0x89;
+    code[cursor++] = 0x50;
+    code[cursor++] = 0x20;
+    code[cursor++] = 0x48;
+    code[cursor++] = 0x89;
+    code[cursor++] = 0x48;
+    code[cursor++] = 0x28;
+    code[cursor++] = 0x4c;
+    code[cursor++] = 0x89;
+    code[cursor++] = 0x40;
+    code[cursor++] = 0x30;
+    code[cursor++] = 0x4c;
+    code[cursor++] = 0x89;
+    code[cursor++] = 0x48;
+    code[cursor++] = 0x38;
+    code[cursor++] = 0x48;
+    code[cursor++] = 0x89;
+    code[cursor++] = 0xc7;
+    const std::size_t call_pos = cursor;
+    code[cursor++] = 0xe8;
+    const std::size_t rel_pos = cursor;
+    std::int32_t rel32 = 0;
+    std::memcpy(code + cursor, &rel32, sizeof(rel32));
+    cursor += sizeof(rel32);
+    code[cursor++] = 0x48;
+    code[cursor++] = 0x8b;
+    code[cursor++] = 0x04;
+    code[cursor++] = 0x24;
+    code[cursor++] = 0x4c;
+    code[cursor++] = 0x8b;
+    code[cursor++] = 0x5c;
+    code[cursor++] = 0x24;
+    code[cursor++] = 0x48;
+    code[cursor++] = 0x48;
+    code[cursor++] = 0x8b;
+    code[cursor++] = 0x5c;
+    code[cursor++] = 0x24;
+    code[cursor++] = 0x50;
+    code[cursor++] = 0x48;
+    code[cursor++] = 0x8b;
+    code[cursor++] = 0x6c;
+    code[cursor++] = 0x24;
+    code[cursor++] = 0x58;
+    code[cursor++] = 0x4c;
+    code[cursor++] = 0x8b;
+    code[cursor++] = 0x64;
+    code[cursor++] = 0x24;
+    code[cursor++] = 0x60;
+    code[cursor++] = 0x4c;
+    code[cursor++] = 0x8b;
+    code[cursor++] = 0x6c;
+    code[cursor++] = 0x24;
+    code[cursor++] = 0x68;
+    code[cursor++] = 0x4c;
+    code[cursor++] = 0x8b;
+    code[cursor++] = 0x74;
+    code[cursor++] = 0x24;
+    code[cursor++] = 0x70;
+    code[cursor++] = 0x4c;
+    code[cursor++] = 0x8b;
+    code[cursor++] = 0x7c;
+    code[cursor++] = 0x24;
+    code[cursor++] = 0x78;
+    code[cursor++] = 0x4c;
+    code[cursor++] = 0x8b;
+    code[cursor++] = 0x54;
+    code[cursor++] = 0x24;
+    code[cursor++] = 0x40;
+    code[cursor++] = 0x48;
+    code[cursor++] = 0x8b;
+    code[cursor++] = 0x8c;
+    code[cursor++] = 0x24;
+    {
+        const u32 ret_off = 0x80;
+        std::memcpy(code + cursor, &ret_off, sizeof(ret_off));
+        cursor += sizeof(ret_off);
+    }
+    code[cursor++] = 0x49;
+    code[cursor++] = 0x39;
+    code[cursor++] = 0x0a;
+    code[cursor++] = 0x74;
+    code[cursor++] = 0x03;
+    code[cursor++] = 0x49;
+    code[cursor++] = 0x89;
+    code[cursor++] = 0x0a;
+    // Preserve the result while CMPXCHG consumes RAX as its expected token.
+    code[cursor++] = 0x49;
+    code[cursor++] = 0x89;
+    code[cursor++] = 0xc3;
+    code[cursor++] = 0x48;
+    code[cursor++] = 0x8b;
+    code[cursor++] = 0x94;
+    code[cursor++] = 0x24;
+    {
+        const u32 guard_offset = Lsx4::FexHleLease::GuardPointerOffset;
+        std::memcpy(code + cursor, &guard_offset, sizeof(guard_offset));
+        cursor += sizeof(guard_offset);
+    }
+    code[cursor++] = 0x48;
+    code[cursor++] = 0x85;
+    code[cursor++] = 0xd2;
+    code[cursor++] = 0x0f;
+    code[cursor++] = 0x84;
+    const std::size_t stack_cleanup_rel_pos = cursor;
+    cursor += sizeof(std::int32_t);
+    code[cursor++] = 0x48;
+    code[cursor++] = 0x8b;
+    code[cursor++] = 0x84;
+    code[cursor++] = 0x24;
+    {
+        const u32 token_offset = Lsx4::FexHleLease::LeaseTokenOffset;
+        std::memcpy(code + cursor, &token_offset, sizeof(token_offset));
+        cursor += sizeof(token_offset);
+    }
+    code[cursor++] = 0x48;
+    code[cursor++] = 0x85;
+    code[cursor++] = 0xc0;
+    code[cursor++] = 0x0f;
+    code[cursor++] = 0x84;
+    const std::size_t token_zero_rel_pos = cursor;
+    cursor += sizeof(std::int32_t);
+    code[cursor++] = 0x4c;
+    code[cursor++] = 0x8d;
+    code[cursor++] = 0x84;
+    code[cursor++] = 0x24;
+    {
+        const std::int32_t negative_frame_offset =
+            -static_cast<std::int32_t>(Lsx4::FexHleLease::FrameOffset);
+        std::memcpy(code + cursor, &negative_frame_offset,
+                    sizeof(negative_frame_offset));
+        cursor += sizeof(negative_frame_offset);
+    }
+    code[cursor++] = 0x4c;
+    code[cursor++] = 0x39;
+    code[cursor++] = 0xc2;
+    code[cursor++] = 0x0f;
+    code[cursor++] = 0x85;
+    const std::size_t frame_mismatch_rel_pos = cursor;
+    cursor += sizeof(std::int32_t);
+    code[cursor++] = 0x49;
+    code[cursor++] = 0xb9;
+    std::memcpy(code + cursor, &safe_pool.base, sizeof(safe_pool.base));
+    cursor += sizeof(safe_pool.base);
+    code[cursor++] = 0x4d;
+    code[cursor++] = 0x29;
+    code[cursor++] = 0xc8;
+    code[cursor++] = 0x49;
+    code[cursor++] = 0x81;
+    code[cursor++] = 0xf8;
+    {
+        const u32 pool_size = static_cast<u32>(AndroidX64HleSafePoolSize);
+        std::memcpy(code + cursor, &pool_size, sizeof(pool_size));
+        cursor += sizeof(pool_size);
+    }
+    code[cursor++] = 0x0f;
+    code[cursor++] = 0x83;
+    const std::size_t pool_range_rel_pos = cursor;
+    cursor += sizeof(std::int32_t);
+    code[cursor++] = 0x49;
+    code[cursor++] = 0xf7;
+    code[cursor++] = 0xc0;
+    {
+        const u32 slot_mask = Lsx4::FexHleLease::SlotSize - 1;
+        std::memcpy(code + cursor, &slot_mask, sizeof(slot_mask));
+        cursor += sizeof(slot_mask);
+    }
+    code[cursor++] = 0x0f;
+    code[cursor++] = 0x85;
+    const std::size_t alignment_rel_pos = cursor;
+    cursor += sizeof(std::int32_t);
+    code[cursor++] = 0x49;
+    code[cursor++] = 0xb9;
+    const u64 expected_stub_begin = slot_address;
+    std::memcpy(code + cursor, &expected_stub_begin,
+                sizeof(expected_stub_begin));
+    cursor += sizeof(expected_stub_begin);
+    code[cursor++] = 0x4c;
+    code[cursor++] = 0x39;
+    code[cursor++] = 0x8c;
+    code[cursor++] = 0x24;
+    {
+        const u32 stub_offset = Lsx4::FexHleLease::StubBeginOffset;
+        std::memcpy(code + cursor, &stub_offset, sizeof(stub_offset));
+        cursor += sizeof(stub_offset);
+    }
+    code[cursor++] = 0x0f;
+    code[cursor++] = 0x85;
+    const std::size_t stub_mismatch_rel_pos = cursor;
+    cursor += sizeof(std::int32_t);
+    code[cursor++] = 0x45;
+    code[cursor++] = 0x31;
+    code[cursor++] = 0xc0;
+    code[cursor++] = 0xf0;
+    code[cursor++] = 0x4c;
+    code[cursor++] = 0x0f;
+    code[cursor++] = 0xb1;
+    code[cursor++] = 0x02;
+    code[cursor++] = 0x0f;
+    code[cursor++] = 0x85;
+    const std::size_t stale_owner_rel_pos = cursor;
+    cursor += sizeof(std::int32_t);
+    for (const u32 metadata_offset : {
+             Lsx4::FexHleLease::GuardPointerOffset,
+             Lsx4::FexHleLease::LeaseTokenOffset,
+             Lsx4::FexHleLease::StubBeginOffset}) {
+        code[cursor++] = 0x4c;
+        code[cursor++] = 0x89;
+        code[cursor++] = 0x84;
+        code[cursor++] = 0x24;
+        std::memcpy(code + cursor, &metadata_offset, sizeof(metadata_offset));
+        cursor += sizeof(metadata_offset);
+    }
+    code[cursor++] = 0xe9;
+    const std::size_t cleanup_done_rel_pos = cursor;
+    cursor += sizeof(std::int32_t);
+
+    const std::size_t stack_cleanup_path = cursor;
+    {
+        const std::int32_t rel = static_cast<std::int32_t>(
+            reinterpret_cast<u64>(code + stack_cleanup_path) -
+            reinterpret_cast<u64>(code + stack_cleanup_rel_pos +
+                                  sizeof(std::int32_t)));
+        std::memcpy(code + stack_cleanup_rel_pos, &rel, sizeof(rel));
+    }
+    std::array<std::size_t, 2> corrupt_stack_rel_positions{};
+    std::size_t corrupt_stack_index = 0;
+    for (const u32 metadata_offset : {
+             Lsx4::FexHleLease::LeaseTokenOffset,
+             Lsx4::FexHleLease::StubBeginOffset}) {
+        code[cursor++] = 0x48;
+        code[cursor++] = 0x83;
+        code[cursor++] = 0xbc;
+        code[cursor++] = 0x24;
+        std::memcpy(code + cursor, &metadata_offset, sizeof(metadata_offset));
+        cursor += sizeof(metadata_offset);
+        code[cursor++] = 0x00;
+        code[cursor++] = 0x0f;
+        code[cursor++] = 0x85;
+        corrupt_stack_rel_positions[corrupt_stack_index++] = cursor;
+        cursor += sizeof(std::int32_t);
+    }
+    const std::size_t cleanup_done_path = cursor;
+    {
+        const std::int32_t rel = static_cast<std::int32_t>(
+            reinterpret_cast<u64>(code + cleanup_done_path) -
+            reinterpret_cast<u64>(code + cleanup_done_rel_pos +
+                                  sizeof(std::int32_t)));
+        std::memcpy(code + cleanup_done_rel_pos, &rel, sizeof(rel));
+    }
+    code[cursor++] = 0x4c;
+    code[cursor++] = 0x89;
+    code[cursor++] = 0xd8;
+    code[cursor++] = 0x4c;
+    code[cursor++] = 0x89;
+    code[cursor++] = 0xd4;
+    code[cursor++] = 0xc3;
+    const std::size_t cleanup_fail_path = cursor;
+    code[cursor++] = 0x0f;
+    code[cursor++] = 0x0b;
+    for (const std::size_t rel_pos : {
+             token_zero_rel_pos, frame_mismatch_rel_pos, pool_range_rel_pos,
+             alignment_rel_pos, stub_mismatch_rel_pos, stale_owner_rel_pos}) {
+        const std::int32_t rel = static_cast<std::int32_t>(
+            reinterpret_cast<u64>(code + cleanup_fail_path) -
+            reinterpret_cast<u64>(code + rel_pos + sizeof(std::int32_t)));
+        std::memcpy(code + rel_pos, &rel, sizeof(rel));
+    }
+    for (const std::size_t rel_pos : corrupt_stack_rel_positions) {
+        const std::int32_t rel = static_cast<std::int32_t>(
+            reinterpret_cast<u64>(code + cleanup_fail_path) -
+            reinterpret_cast<u64>(code + rel_pos + sizeof(std::int32_t)));
+        std::memcpy(code + rel_pos, &rel, sizeof(rel));
+    }
+    const u64 helper = slot_address + cursor;
+    rel32 = static_cast<std::int32_t>(helper - (slot_address + call_pos + 5));
+    std::memcpy(code + rel_pos, &rel32, sizeof(rel32));
+    code[cursor++] = 0x0f;
+    code[cursor++] = 0x3f;
+    const auto& hle_hash = ExecutorJitActiveForStubGeneration()
+        ? Lsx4::Translation::TranslationThunkIdentity
+        : (UseFexTypedTimeThunk(name)
+               ? Lsx4::Translation::FexTypedThunkIdentity
+               : Lsx4::Translation::FexThunkIdentity);
+    std::memcpy(code + cursor, hle_hash.data(), hle_hash.size());
+    cursor += hle_hash.size();
+    const std::size_t emitted_bytes = cursor;
+    const bool canary_intact = std::all_of(
+        staged_code.begin() + AndroidX64StubSize,
+        staged_code.begin() + AndroidX64StubSize +
+            Lsx4::FexHleLease::StubEmissionCanaryBytes,
+        [](const u8 byte) { return byte == 0xa5; });
+    if (!canary_intact) {
+        g_android_x64_hle_emission_canary_failures.fetch_add(
+            1, std::memory_order_relaxed);
+    }
+    if (!canary_intact ||
+        emitted_bytes > AndroidX64StubSize -
+                            Lsx4::FexHleLease::MinimumStubSpareBytes) {
+        __android_log_print(
+            ANDROID_LOG_FATAL, "LSX4Native",
+            "[EXECUTOR_FEX_HLE_STUB_OVERSIZE] slot=%u size=%zu capacity=%zu "
+            "spare=%zu canary=%d",
+            reservation.slot, emitted_bytes, AndroidX64StubSize,
+            Lsx4::FexHleLease::MinimumStubSpareBytes,
+            canary_intact ? 1 : 0);
+        CompleteAndroidX64LeasedStubReservation(reservation, false);
+        return 0;
+    }
+    std::size_t observed =
+        g_android_x64_hle_max_emitted_bytes.load(std::memory_order_relaxed);
+    while (observed < emitted_bytes &&
+           !g_android_x64_hle_max_emitted_bytes.compare_exchange_weak(
+               observed, emitted_bytes, std::memory_order_relaxed,
+               std::memory_order_relaxed)) {
+    }
+    while (cursor < AndroidX64StubSize) {
+        code[cursor++] = 0xcc;
+    }
+    std::memcpy(slot_code, code, AndroidX64StubSize);
+    __builtin___clear_cache(reinterpret_cast<char*>(slot_code),
+                            reinterpret_cast<char*>(slot_code + AndroidX64StubSize));
+    if (!CompleteAndroidX64LeasedStubReservation(
+            reservation, true, native_function, name)) {
+        __android_log_print(
+            ANDROID_LOG_FATAL, "LSX4Native",
+            "[EXECUTOR_FEX_HLE_MANIFEST_COMMIT_REJECT] slot=%u",
+            reservation.slot);
+        return 0;
+    }
+    return slot_address;
+}
+
 u64 GetAndroidX64NativeHleStub(const char* name, u64 native_function, const char* tag) {
     if (!native_function) {
         return GetAndroidX64ZeroStub(AndroidX64FallbackStubSlot);
     }
     std::scoped_lock lock(g_android_x64_hle_names_mutex);
+    if (ExecutorJitActiveForStubGeneration()) {
+        g_android_x64_hle_names_by_native[native_function] = name ? name : "";
+        const bool direct_return_zero = ShouldAndroidX64ReturnZeroDirectly(name);
+        auto& cache = direct_return_zero ? g_android_x64_return_zero_stub_by_native
+                                         : g_android_x64_hle_stub_by_native;
+        if (const auto cached = cache.find(native_function); cached != cache.end()) {
+            if (name != nullptr &&
+                g_android_x64_hle_names_by_stub[cached->second].empty()) {
+                g_android_x64_hle_names_by_stub[cached->second] = name;
+            }
+            return cached->second;
+        }
+        const AndroidX64StubReservation reservation =
+            ReserveAndroidX64HighStubs(1, false);
+        if (!reservation) {
+            const auto cursors = SnapshotAndroidX64StubCursors();
+            std::fprintf(
+                stderr,
+                "[EXECUTOR_AEROLIB_NATIVE_HLE_EXHAUSTED] tag=%s name=%s low=%u high=%u\n",
+                tag ? tag : "?", name ? name : "<unnamed>", cursors.low,
+                cursors.high);
+            std::fflush(stderr);
+            return GetAndroidX64ZeroStub(AndroidX64FallbackStubSlot);
+        }
+        const u32 slot = reservation.slot;
+        stub_nids[slot] = nullptr;
+        stub_nids_unknown[slot] = name ? name : "<native-hle>";
+        const u64 address =
+            direct_return_zero
+                ? GetAndroidX64ReturnZeroStub(slot)
+                : GetAndroidX64LegacyHleStub(slot, native_function);
+        if (address != 0) {
+            cache.emplace(native_function, address);
+            g_android_x64_hle_names_by_stub[address] = name ? name : "";
+            if (direct_return_zero) {
+                g_android_x64_hle_return_zero_by_stub.insert(address);
+            } else {
+                g_android_x64_hle_target_by_stub[address] = native_function;
+            }
+        }
+        const auto cursors = SnapshotAndroidX64StubCursors();
+        std::fprintf(
+            stderr,
+            "[EXECUTOR_AEROLIB_NATIVE_HLE] backend=current tag=%s index=%u name=%s "
+            "address=%p target=%p directReturnZero=%d low=%u high_next=%u\n",
+            tag ? tag : "?", slot, name ? name : "<unnamed>",
+            reinterpret_cast<void*>(address),
+            reinterpret_cast<void*>(native_function), direct_return_zero ? 1 : 0,
+            cursors.low, cursors.high);
+        std::fflush(stderr);
+        return address;
+    }
+    // Seal must observe the whole resolution as one transaction.  In
+    // particular it may not validate the ABI in the old window between target
+    // publication and leased-slot reservation.
+    const AndroidX64HleResolutionScope resolution_scope;
     g_android_x64_hle_names_by_native[native_function] = name ? name : "";
-    const bool direct_return_zero = ShouldAndroidX64ReturnZeroDirectly(name);
+    bool direct_return_zero = ShouldAndroidX64ReturnZeroDirectly(name);
+    if (direct_return_zero) {
+        AndroidX64HleAbiDescriptor descriptor{};
+        const bool scalar_integer_zero =
+            ResolveAndroidX64HleAbiDescriptor(native_function, &descriptor) &&
+            descriptor.sret_flags == 0 && descriptor.return_eightbyte_count <= 1 &&
+            descriptor.return_class[0] ==
+                static_cast<u8>(AndroidX64SysVClass::Integer) &&
+            descriptor.return_class[1] ==
+                static_cast<u8>(AndroidX64SysVClass::NoClass);
+        if (!scalar_integer_zero) {
+            direct_return_zero = false;
+            __android_log_print(
+                ANDROID_LOG_WARN, "LSX4Native",
+                "[EXECUTOR_FEX_DIRECT_ZERO_REJECT] name=%s target=%p reason=non_integer_abi",
+                name != nullptr ? name : "<unnamed>",
+                reinterpret_cast<void*>(native_function));
+        }
+    }
     auto& cache = direct_return_zero ? g_android_x64_return_zero_stub_by_native
                                      : g_android_x64_hle_stub_by_native;
     if (const auto cached = cache.find(native_function); cached != cache.end()) {
+        AndroidX64HleAbiDescriptor cached_descriptor{};
+        if (!direct_return_zero &&
+            !ResolveAndroidX64HleAbiDescriptor(native_function,
+                                                &cached_descriptor)) {
+            std::fprintf(
+                stderr,
+                "[EXECUTOR_AEROLIB_NATIVE_HLE_CACHE_ABI_REJECT] tag=%s "
+                "name=%s target=%p\n",
+                tag ? tag : "?", name ? name : "<unnamed>",
+                reinterpret_cast<void*>(native_function));
+            std::fflush(stderr);
+            return 0;
+        }
+        if (resolution_scope) {
+            MarkAndroidX64ResolvedHleTargetAdmitted(native_function, name);
+        }
         if (name != nullptr && g_android_x64_hle_names_by_stub[cached->second].empty()) {
             g_android_x64_hle_names_by_stub[cached->second] = name;
         }
         return cached->second;
     }
-    if (g_android_x64_native_hle_next_slot <= UsedStubEntries) {
+    if (!resolution_scope) {
+        const auto cursors = SnapshotAndroidX64StubCursors();
+        std::fprintf(
+            stderr,
+            "[EXECUTOR_AEROLIB_NATIVE_HLE_LATE_REJECT] tag=%s name=%s "
+            "generation=%llu low=%u high=%u\n",
+            tag ? tag : "?", name ? name : "<unnamed>",
+            static_cast<unsigned long long>(cursors.manifest_generation),
+            cursors.low, cursors.high);
+        std::fflush(stderr);
+        return 0;
+    }
+    MarkAndroidX64ResolvedHleTargetAdmitted(native_function, name);
+    const AndroidX64StubReservation reservation =
+        ReserveAndroidX64HighStubs(1, !direct_return_zero);
+    if (!reservation) {
+        const auto cursors = SnapshotAndroidX64StubCursors();
+        if (reservation.failure ==
+            AndroidX64StubReservationFailure::ManifestSealed) {
+            std::fprintf(
+                stderr,
+                "[EXECUTOR_AEROLIB_NATIVE_HLE_LATE_REJECT] tag=%s name=%s "
+                "generation=%llu low=%u high=%u\n",
+                tag ? tag : "?", name ? name : "<unnamed>",
+                static_cast<unsigned long long>(cursors.manifest_generation),
+                cursors.low, cursors.high);
+            std::fflush(stderr);
+            return 0;
+        }
         std::fprintf(stderr,
                      "[EXECUTOR_AEROLIB_NATIVE_HLE_EXHAUSTED] tag=%s name=%s low=%u high=%u\n",
-                     tag ? tag : "?", name ? name : "<unnamed>", UsedStubEntries,
-                     g_android_x64_native_hle_next_slot);
+                     tag ? tag : "?", name ? name : "<unnamed>", cursors.low,
+                     cursors.high);
         std::fflush(stderr);
         return GetAndroidX64ZeroStub(AndroidX64FallbackStubSlot);
     }
-    const u32 slot = --g_android_x64_native_hle_next_slot;
+    const u32 slot = reservation.slot;
     stub_nids[slot] = nullptr;
     stub_nids_unknown[slot] = name ? name : "<native-hle>";
     const u64 address = direct_return_zero ? GetAndroidX64ReturnZeroStub(slot)
-                                           : GetAndroidX64HleStub(slot, native_function);
+                                           : GetAndroidX64HleStub(
+                                                 reservation, native_function,
+                                                 name != nullptr ? name : "<native-hle>");
     if (address != 0) {
         cache.emplace(native_function, address);
         g_android_x64_hle_names_by_stub[address] = name ? name : "";
@@ -679,14 +2394,23 @@ u64 GetAndroidX64NativeHleStub(const char* name, u64 native_function, const char
             g_android_x64_hle_target_by_stub[address] = native_function;
         }
     }
+    const auto cursors = SnapshotAndroidX64StubCursors();
     std::fprintf(stderr,
                  "[EXECUTOR_AEROLIB_NATIVE_HLE] tag=%s index=%u name=%s address=%p target=%p "
                  "directReturnZero=%d low=%u high_next=%u\n",
                  tag ? tag : "?", slot, name ? name : "<unnamed>",
                  reinterpret_cast<void*>(address), reinterpret_cast<void*>(native_function),
-                 direct_return_zero ? 1 : 0, UsedStubEntries, g_android_x64_native_hle_next_slot);
+                 direct_return_zero ? 1 : 0, cursors.low, cursors.high);
     std::fflush(stderr);
     return address;
+}
+
+template <typename Fn>
+    requires(std::is_pointer_v<Fn> && std::is_function_v<std::remove_pointer_t<Fn>>)
+u64 GetAndroidX64NativeHleStub(const char* name, Fn function, const char* tag) {
+    const u64 native_function = reinterpret_cast<u64>(function);
+    RegisterAndroidX64TypedHleTarget(name, native_function, function);
+    return GetAndroidX64NativeHleStub(name, native_function, tag);
 }
 
 u64 EnsureAndroidX64ZeroStubSlab() {
@@ -699,6 +2423,83 @@ u64 GetAndroidX64ZeroStubSlabBase() {
 
 u64 GetAndroidX64ZeroStubSlabSize() {
     return g_android_x64_zero_stub_slab ? MAX_STUBS * AndroidX64StubSize : 0;
+}
+
+u64 GetAndroidX64HleStubSlotSize() {
+    return AndroidX64StubSize;
+}
+
+u64 GetAndroidX64HleMaxEmittedBytes() {
+    return g_android_x64_hle_max_emitted_bytes.load(std::memory_order_relaxed);
+}
+
+u64 GetAndroidX64HleEmissionCanaryFailures() {
+    return g_android_x64_hle_emission_canary_failures.load(
+        std::memory_order_relaxed);
+}
+
+u64 GetAndroidX64HleProtocolFingerprint() {
+    return Lsx4::FexHleLease::ProtocolFingerprint;
+}
+
+bool SnapshotAndroidX64LeasedHleStubManifest(
+    std::vector<AndroidX64LeasedHleStubSpan>* spans, u64* generation,
+    std::string* error) {
+    if (spans == nullptr) {
+        if (error != nullptr) {
+            *error = "null Android x64 leased-HLE manifest output";
+        }
+        return false;
+    }
+    const u64 slab = reinterpret_cast<u64>(EnsureAndroidX64StubSlab());
+    std::scoped_lock lock(g_android_x64_hle_abi_mutex,
+                          g_android_x64_stub_reservation_mutex);
+    spans->clear();
+    if (!ValidateAndroidX64LeasedManifestLocked(error)) {
+        return false;
+    }
+    if (g_android_x64_leased_hle_manifest_state !=
+        AndroidX64LeasedHleManifestState::Sealed) {
+        if (error != nullptr) {
+            *error = g_android_x64_leased_hle_manifest_state ==
+                             AndroidX64LeasedHleManifestState::Closing
+                         ? "Android x64 leased-HLE manifest is closing"
+                         : "Android x64 leased-HLE manifest is still open";
+        }
+        return false;
+    }
+    if (g_android_x64_pending_leased_hle_count != 0 ||
+        g_android_x64_pending_leased_hle_slots.any()) {
+        if (error != nullptr) {
+            *error = "Android x64 leased-HLE manifest has pending emissions";
+        }
+        return false;
+    }
+    if (g_android_x64_leased_hle_slots.any() && slab == 0) {
+        if (error != nullptr) {
+            *error = "Android x64 leased-HLE manifest has no backing slab";
+        }
+        return false;
+    }
+    spans->reserve(g_android_x64_leased_hle_slots.count());
+    for (u32 slot = 0; slot < MAX_STUBS; ++slot) {
+        if (!g_android_x64_leased_hle_slots.test(slot)) {
+            continue;
+        }
+        spans->push_back({
+            .address = slab + static_cast<u64>(slot) * AndroidX64StubSize,
+            .size = AndroidX64StubSize,
+            .slot = slot,
+            .reserved = 0,
+        });
+    }
+    if (generation != nullptr) {
+        *generation = g_android_x64_leased_hle_manifest_generation;
+    }
+    if (error != nullptr) {
+        error->clear();
+    }
+    return true;
 }
 
 std::string GetAndroidX64HleNameForNative(u64 native_function) {
@@ -771,14 +2572,17 @@ u64 GetAndroidX64FastGuestLibcStringStub(const char* name) {
         return 0;
     }
     std::scoped_lock lock(g_android_x64_hle_names_mutex);
-    if (g_android_x64_native_hle_next_slot <= UsedStubEntries) {
+    const AndroidX64StubReservation reservation =
+        ReserveAndroidX64HighStubs(1, false);
+    if (!reservation) {
+        const auto cursors = SnapshotAndroidX64StubCursors();
         std::fprintf(stderr,
                      "[EXECUTOR_FAST_LIBC_STRING_STUB_EXHAUSTED] name=%s low=%u high=%u\n",
-                     name ? name : "<null>", UsedStubEntries, g_android_x64_native_hle_next_slot);
+                     name ? name : "<null>", cursors.low, cursors.high);
         std::fflush(stderr);
         return 0;
     }
-    const u32 slot = --g_android_x64_native_hle_next_slot;
+    const u32 slot = reservation.slot;
     stub_nids[slot] = nullptr;
     stub_nids_unknown[slot] = name ? name : "<fast-libc-string>";
     u8* code = GetAndroidX64StubSlot(slot);
@@ -875,10 +2679,11 @@ u64 GetAndroidX64FastGuestLibcStringStub(const char* name) {
                             reinterpret_cast<char*>(code + AndroidX64StubSize));
     const u64 address = reinterpret_cast<u64>(code);
     g_android_x64_hle_names_by_stub[address] = name ? name : "";
+    const auto cursors = SnapshotAndroidX64StubCursors();
     std::fprintf(stderr,
                  "[EXECUTOR_FAST_LIBC_STRING_STUB] index=%u name=%s address=%p low=%u high_next=%u\n",
-                 slot, name ? name : "<null>", reinterpret_cast<void*>(address), UsedStubEntries,
-                 g_android_x64_native_hle_next_slot);
+                 slot, name ? name : "<null>", reinterpret_cast<void*>(address), cursors.low,
+                 cursors.high);
     std::fflush(stderr);
     __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
                         "[EXECUTOR_FAST_LIBC_STRING_STUB] index=%u name=%s address=0x%llx",
@@ -890,7 +2695,7 @@ u64 GetAndroidX64FastGuestLibcStringStub(const char* name) {
 
 constexpr u64 ExecutorDefaultMspaceHandle = 0x5eec00000001ULL;
 constexpr u64 ExecutorMspaceHandleBase = 0x5eec00001000ULL;
-constexpr u64 ExecutorLazyLibcMspaceBase = Core::EXECUTOR_LIBC_MSPACE_BASE;
+inline u64 ExecutorLazyLibcMspaceBase() { return Core::ExecutorLibcMspaceBase(); }
 constexpr u64 ExecutorLazyLibcMspaceSize = Core::EXECUTOR_LIBC_MSPACE_INITIAL_SIZE;
 constexpr std::size_t ExecutorAllocRedzoneSize = 64;
 constexpr std::size_t ExecutorAllocGuardPageDefaultThreshold = static_cast<std::size_t>(-1);
@@ -1045,7 +2850,7 @@ bool ExecutorComputeSonyMspaceGeometry(u64 base, u64 size, u64* handle, u64* top
     *top_size = first_top_size;
     return true;
 }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 constexpr std::size_t ExecutorArenaMappingSentinel = static_cast<std::size_t>(-1);
 constexpr std::size_t ExecutorAndroidGuestHeapArenaSize = 256 * 1024 * 1024;
 constexpr std::uint8_t ExecutorGuestMallocUninitializedFill = 0xAF;
@@ -1080,7 +2885,7 @@ std::size_t g_executor_arena_size = 0;
 
 
 extern "C" std::uint64_t executor_aot_got_install(std::uint64_t amodule);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 void ExecutorStartVtZeroPoller();
 #endif
 
@@ -1128,13 +2933,13 @@ u64 ExecutorEnsureDefaultGuestMspaceLocked() {
     if (g_executor_default_mspace_handle != 0) {
         return g_executor_default_mspace_handle;
     }
-    const u64 handle = ExecutorMakeGuestMspaceLocked(ExecutorLazyLibcMspaceBase,
+    const u64 handle = ExecutorMakeGuestMspaceLocked(ExecutorLazyLibcMspaceBase(),
                                                      ExecutorLazyLibcMspaceSize, 0);
     if (handle == 0) {
         return 0;
     }
     g_executor_default_mspace_handle = handle;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorStartVtZeroPoller();
 #endif
     return g_executor_default_mspace_handle;
@@ -1460,7 +3265,7 @@ void ExecutorStartVtZeroPoller() {
 }
 #endif
 
-#ifndef __ANDROID__
+#if !defined(__ANDROID__) && !defined(LSX4_APPLE_RUNTIME)
 bool ExecutorMemsetVtableGuardEnabled() {
     return false;
 }
@@ -1501,7 +3306,7 @@ u64 ExecutorMakeGuestMspaceLocked(u64 base, u64 size, u64 flags) {
 u64 ExecutorEnsureDefaultGuestMspaceLocked() {
     if (g_executor_default_mspace_handle == 0) {
         g_executor_default_mspace_handle = ExecutorMakeGuestMspaceLocked(
-            ExecutorLazyLibcMspaceBase, ExecutorLazyLibcMspaceSize, 0);
+            ExecutorLazyLibcMspaceBase(), ExecutorLazyLibcMspaceSize, 0);
     }
     return g_executor_default_mspace_handle;
 }
@@ -1517,7 +3322,7 @@ u64 ExecutorFindMspaceByBaseLocked(u64 base) {
 #endif
 
 std::size_t ExecutorPageSize() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     const long page_size = sysconf(_SC_PAGESIZE);
     return page_size > 0 ? static_cast<std::size_t>(page_size) : 4096;
 #else
@@ -1537,18 +3342,33 @@ std::uintptr_t AlignDownAddress(std::uintptr_t value, std::size_t alignment) {
     return value & ~(static_cast<std::uintptr_t>(alignment) - 1);
 }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 void* ExecutorArenaAllocAligned(const std::size_t alignment, const std::size_t size) {
     std::scoped_lock lk{g_executor_arena_mutex};
+#if defined(LSX4_APPLE_RUNTIME)
+    if (size > std::numeric_limits<std::size_t>::max() - alignment) return nullptr;
+#endif
     if (g_executor_arena_base == nullptr) {
+#if defined(LSX4_APPLE_RUNTIME)
+        std::size_t mapped_size{};
+        void* mapping = Lsx4::Apple::MapGuestHeapChunk(
+            size + alignment, ExecutorAndroidGuestHeapArenaSize, mapped_size);
+#else
+        const auto mapped_size = ExecutorAndroidGuestHeapArenaSize;
         void* mapping = mmap(nullptr, ExecutorAndroidGuestHeapArenaSize, PROT_READ | PROT_WRITE,
                              MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+#endif
         if (mapping == MAP_FAILED) {
             return nullptr;
         }
         g_executor_arena_base = static_cast<std::uint8_t*>(mapping);
-        g_executor_arena_size = ExecutorAndroidGuestHeapArenaSize;
+        g_executor_arena_size = mapped_size;
         g_executor_arena_offset = 0;
+        if (executor_lsx4_android_register_guest_readable_range != nullptr) {
+            executor_lsx4_android_register_guest_readable_range(
+                g_executor_arena_base, g_executor_arena_size,
+                "aerolib_guest_heap_arena");
+        }
         std::fprintf(stderr, "[EXECUTOR_AEROLIB_ALLOC_ARENA] mmap base=%p size=%zu\n",
                      g_executor_arena_base, g_executor_arena_size);
         std::fflush(stderr);
@@ -1573,14 +3393,25 @@ void* ExecutorArenaAllocAligned(const std::size_t alignment, const std::size_t s
             const std::size_t page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
             chunk_size = (needed + page - 1) & ~(page - 1);
         }
+#if defined(LSX4_APPLE_RUNTIME)
+        std::size_t mapped_size{};
+        void* mapping = Lsx4::Apple::MapGuestHeapChunk(needed, chunk_size, mapped_size);
+        chunk_size = mapped_size;
+#else
         void* mapping = mmap(nullptr, chunk_size, PROT_READ | PROT_WRITE,
                              MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+#endif
         if (mapping == MAP_FAILED) {
             return nullptr;
         }
         g_executor_arena_base = static_cast<std::uint8_t*>(mapping);
         g_executor_arena_size = chunk_size;
         g_executor_arena_offset = 0;
+        if (executor_lsx4_android_register_guest_readable_range != nullptr) {
+            executor_lsx4_android_register_guest_readable_range(
+                g_executor_arena_base, g_executor_arena_size,
+                "aerolib_guest_heap_arena_growth");
+        }
         static std::atomic<int> grow_log_budget{16};
         if (grow_log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
             __android_log_print(ANDROID_LOG_ERROR, "LSX4Native",
@@ -1604,7 +3435,7 @@ void* ExecutorArenaAllocAligned(const std::size_t alignment, const std::size_t s
 #endif
 
 bool ExecutorRuntimeFlagExists(const char* filename) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (filename == nullptr || filename[0] == '\0') {
         return false;
     }
@@ -1617,7 +3448,7 @@ bool ExecutorRuntimeFlagExists(const char* filename) {
 #endif
 }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 bool ExecutorVerboseAerolibAllocLogsEnabled() {
     static const bool enabled = [] {
         if ((ExecutorRuntimeFlagExists("run-light-oracle") ||
@@ -1666,8 +3497,32 @@ bool ExecutorVerboseLibcFormattedLogsEnabled() {
 }
 #endif
 
+bool ExecutorVerboseAerolibIoLogsEnabled() {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    static const bool enabled = [] {
+        const char* const value = std::getenv("EXECUTOR_VERBOSE_AEROLIB_IO_LOGS");
+        return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
+    }();
+    return enabled;
+#else
+    return true;
+#endif
+}
+
+bool ExecutorVerboseAerolibSyslockLogsEnabled() {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    static const bool enabled = [] {
+        const char* const value = std::getenv("EXECUTOR_VERBOSE_AEROLIB_SYSLOCK_LOGS");
+        return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
+    }();
+    return enabled;
+#else
+    return true;
+#endif
+}
+
 bool ExecutorLeakGuardPageFreesEnabled(std::size_t requested_size) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     static const int configured = [] {
         const char* env = std::getenv("EXECUTOR_AEROLIB_LEAK_GUARD_PAGE_FREES");
         if (env == nullptr || env[0] == '\0') {
@@ -1686,7 +3541,7 @@ bool ExecutorLeakGuardPageFreesEnabled(std::size_t requested_size) {
 }
 
 std::size_t ExecutorGuardPageThreshold() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     static const std::size_t threshold = [] {
         const char* env = std::getenv("EXECUTOR_AEROLIB_GUARD_PAGE_THRESHOLD");
         if (env != nullptr && env[0] != '\0') {
@@ -1711,7 +3566,7 @@ std::size_t ExecutorGuardPageThreshold() {
 }
 
 std::size_t ExecutorGuardSmallMax() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     static const std::size_t small_max = [] {
         const char* env = std::getenv("EXECUTOR_AEROLIB_GUARD_PAGE_SMALL_MAX");
         if (env != nullptr && env[0] != '\0') {
@@ -1733,7 +3588,7 @@ std::size_t ExecutorGuardSmallMax() {
 }
 
 bool ExecutorValidateMspaceReuseEnabled() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     static const bool enabled = [] {
         const char* env = std::getenv("EXECUTOR_VALIDATE_MSPACE_REUSE");
         return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
@@ -1745,7 +3600,7 @@ bool ExecutorValidateMspaceReuseEnabled() {
 }
 
 bool ExecutorShouldUseGuardPage(std::size_t normalized_size) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     const std::size_t small_max = ExecutorGuardSmallMax();
     if (small_max > 0 && normalized_size >= 1 && normalized_size <= small_max) {
         return true;
@@ -1758,7 +3613,7 @@ bool ExecutorShouldUseGuardPage(std::size_t normalized_size) {
 }
 
 void ExecutorAllocLog(bool png_path, u64 size_hint, const char* format, ...) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (!ExecutorVerboseAerolibAllocLogsEnabled()) {
         return;
     }
@@ -1773,7 +3628,7 @@ void ExecutorAllocLog(bool png_path, u64 size_hint, const char* format, ...) {
 
     va_list args;
     va_start(args, format);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     __android_log_vprint(ANDROID_LOG_INFO, "LSX4Native", format, args);
 #else
     std::vfprintf(stderr, format, args);
@@ -1797,7 +3652,7 @@ void ExecutorAllocFailLog(const char* format, ...) {
 
     std::fprintf(stderr, "%s\n", buffer);
     std::fflush(stderr);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     __android_log_print(ANDROID_LOG_ERROR, "LSX4Native", "%s", buffer);
 #endif
 }
@@ -1859,7 +3714,7 @@ bool RememberExecutorAllocation(void* ptr, void* base = nullptr, std::size_t map
     };
     const auto existing = g_executor_allocations.find(ptr);
     if (existing != g_executor_allocations.end()) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         static std::atomic<int> s_duplicate_log_budget{64};
         if (s_duplicate_log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
             __android_log_print(
@@ -1884,7 +3739,7 @@ bool RememberExecutorAllocation(void* ptr, void* base = nullptr, std::size_t map
     u64 overlap_size = 0;
     if (ExecutorFindLiveMspaceOverlapLocked(mspace_handle, begin, live_size, &overlap_begin,
                                             &overlap_size)) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         static std::atomic<int> s_interval_log_budget{64};
         if (s_interval_log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
             __android_log_print(
@@ -1920,7 +3775,7 @@ bool ExecutorValidateAllocationGuards(void* ptr, const ExecutorAllocationInfo& i
     if (!ptr || !info.base || info.allocated_size == 0) {
         return true;
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (info.mapping_size == ExecutorArenaMappingSentinel) {
         return true;
     }
@@ -2006,7 +3861,7 @@ bool ForgetExecutorAllocation(void* ptr, ExecutorAllocationInfo* info = nullptr,
         return false;
     }
     if (expected_mspace_handle != 0 && it->second.mspace_handle != expected_mspace_handle) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         static std::atomic<int> s_wrong_owner_log_budget{64};
         if (s_wrong_owner_log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
             __android_log_print(
@@ -2021,7 +3876,7 @@ bool ForgetExecutorAllocation(void* ptr, ExecutorAllocationInfo* info = nullptr,
         return false;
     }
     if (it->second.fios_cache_pinned) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         static std::atomic<int> s_fios_pin_free_log_budget{128};
         if (s_fios_pin_free_log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
             __android_log_print(
@@ -2072,7 +3927,7 @@ bool ExecutorPinFiosCacheAllocation(void* buffer, std::size_t request, const cha
         }
         const bool first_pin = !it->second.fios_cache_pinned;
         it->second.fios_cache_pinned = true;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         static std::atomic<int> s_fios_pin_log_budget{128};
         if (first_pin && s_fios_pin_log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
             __android_log_print(
@@ -2197,7 +4052,7 @@ std::size_t GetExecutorAllocationUsableSize(void* ptr) {
     return 0;
 }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 bool DescribeExecutorAllocation(u64 guest_ptr, ExecutorAllocationSnapshot* out) {
     if (out == nullptr) {
         return false;
@@ -2286,7 +4141,7 @@ bool ResizeExecutorAllocationInPlace(void* ptr, std::size_t requested_size,
         return false;
     }
     info.requested_size = requested_size;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     static std::atomic<int> s_inplace_log_budget{128};
     if (ExecutorVerboseAerolibAllocLogsEnabled() &&
         s_inplace_log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
@@ -2378,7 +4233,7 @@ bool ExecutorRecycleMspaceAllocation(void* ptr, const ExecutorAllocationInfo& in
         if (ExecutorFindLiveMspaceOverlapLocked(handle, user_addr,
                                                 static_cast<u64>(info.allocated_size),
                                                 &live_begin, &live_size)) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             static std::atomic<int> s_same_mspace_overlap_log_budget{64};
             if (s_same_mspace_overlap_log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
                 __android_log_print(
@@ -2405,7 +4260,7 @@ bool ExecutorRecycleMspaceAllocation(void* ptr, const ExecutorAllocationInfo& in
             }
             const u64 live_end = live_begin + live_size;
             if (addr < live_end && live_begin < addr_end) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                 static std::atomic<int> s_live_overlap_log_budget{64};
                 if (s_live_overlap_log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
                     __android_log_print(
@@ -2423,7 +4278,7 @@ bool ExecutorRecycleMspaceAllocation(void* ptr, const ExecutorAllocationInfo& in
 
     auto next = mspace.free_blocks.lower_bound(addr);
     if (next != mspace.free_blocks.end() && addr_end > next->first) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         static std::atomic<int> s_overlap_log_budget{64};
         if (s_overlap_log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
             __android_log_print(
@@ -2439,7 +4294,7 @@ bool ExecutorRecycleMspaceAllocation(void* ptr, const ExecutorAllocationInfo& in
     if (next != mspace.free_blocks.begin()) {
         const auto prev = std::prev(next);
         if (prev->first + prev->second > addr) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             static std::atomic<int> s_overlap_log_budget{64};
             if (s_overlap_log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
                 __android_log_print(
@@ -2474,7 +4329,7 @@ bool ExecutorRecycleMspaceAllocation(void* ptr, const ExecutorAllocationInfo& in
         mspace.top_chunk = merged_begin;
         mspace.offset = mspace.top_chunk - mspace.base;
         *reinterpret_cast<u64*>(mspace.top_chunk + sizeof(u64)) = mspace.top_size | 0x1ULL;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         if (handle >= mspace.base && handle - mspace.base <= mspace.size - sizeof(u64) * 6) {
             auto* hdr = reinterpret_cast<u64*>(handle);
             if (hdr[0] == kExecutorGuestMspaceMagic && hdr[2] == mspace.base) {
@@ -2485,7 +4340,7 @@ bool ExecutorRecycleMspaceAllocation(void* ptr, const ExecutorAllocationInfo& in
     } else {
         mspace.free_blocks.emplace(merged_begin, merged_end - merged_begin);
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     static std::atomic<int> s_recycle_log_budget{256};
     if (ExecutorVerboseAerolibAllocLogsEnabled() &&
         s_recycle_log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
@@ -2503,7 +4358,7 @@ bool ExecutorAllocFromMspace(u64 handle, u64 alignment, u64 size, void** out) {
         *out = nullptr;
     }
     if (handle == 0) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         std::scoped_lock lk{g_executor_mspace_mutex};
         handle = ExecutorEnsureDefaultGuestMspaceLocked();
 #else
@@ -2526,7 +4381,7 @@ bool ExecutorAllocFromMspace(u64 handle, u64 alignment, u64 size, void** out) {
                                                &requested_chunk_size)) {
         return true;
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     std::unique_lock lk{g_executor_mspace_mutex};
 #else
     std::scoped_lock lk{g_executor_mspace_mutex};
@@ -2585,7 +4440,7 @@ bool ExecutorAllocFromMspace(u64 handle, u64 alignment, u64 size, void** out) {
                 }
             }
             if (overlaps_live) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                 static std::atomic<int> s_reuse_overlap_log_budget{64};
                 if (s_reuse_overlap_log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
                     __android_log_print(
@@ -2620,7 +4475,7 @@ bool ExecutorAllocFromMspace(u64 handle, u64 alignment, u64 size, void** out) {
             *reinterpret_cast<u64*>(chunk_begin + sizeof(u64)) =
                 allocation_chunk_size | 0x3ULL;
             auto* ptr = reinterpret_cast<void*>(user_addr);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             const bool remembered =
                 RememberExecutorAllocation(ptr, ptr, ExecutorArenaMappingSentinel,
                                            normalized_size, static_cast<std::size_t>(usable_size),
@@ -2634,7 +4489,7 @@ bool ExecutorAllocFromMspace(u64 handle, u64 alignment, u64 size, void** out) {
                                            static_cast<std::size_t>(allocation_chunk_size));
 #endif
             if (!remembered) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                 static std::atomic<int> s_reuse_commit_log_budget{64};
                 if (s_reuse_commit_log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
                     __android_log_print(
@@ -2649,7 +4504,7 @@ bool ExecutorAllocFromMspace(u64 handle, u64 alignment, u64 size, void** out) {
                 free_it = mspace.free_blocks.lower_bound(suffix_ptr);
                 continue;
             }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             if (ExecutorShouldPoisonGuestMalloc()) {
                 std::memset(ptr, ExecutorGuestMallocUninitializedFill, normalized_size);
             }
@@ -2661,7 +4516,7 @@ bool ExecutorAllocFromMspace(u64 handle, u64 alignment, u64 size, void** out) {
                              normalized_size, ptr, reinterpret_cast<void*>(old_block.first),
                              static_cast<unsigned long long>(old_block.second),
                              mspace.free_blocks.size());
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             static std::atomic<int> s_reuse_log_budget{256};
             if (ExecutorVerboseAerolibAllocLogsEnabled() &&
                 s_reuse_log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
@@ -2703,7 +4558,7 @@ bool ExecutorAllocFromMspace(u64 handle, u64 alignment, u64 size, void** out) {
     const u64 required_top = prefix + requested_chunk_size;
 
     if (required_top >= mspace.top_size && handle == g_executor_default_mspace_handle &&
-        mspace.base == ExecutorLazyLibcMspaceBase) {
+        mspace.base == ExecutorLazyLibcMspaceBase()) {
         const u64 top_offset = mspace.top_chunk - mspace.base;
         u64 required_capacity = 0;
         if (top_offset <= std::numeric_limits<u64>::max() - required_top &&
@@ -2725,7 +4580,7 @@ bool ExecutorAllocFromMspace(u64 handle, u64 alignment, u64 size, void** out) {
                                     (kExecutorSonyMspaceTopFootSize - sizeof(u64))) =
                 kExecutorSonyMspaceTopFootSize;
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             if (handle >= mspace.base && handle - mspace.base <= mspace.size - sizeof(u64) * 4) {
                 auto* hdr = reinterpret_cast<u64*>(handle);
                 if (hdr[0] == kExecutorGuestMspaceMagic && hdr[2] == mspace.base) {
@@ -2751,7 +4606,7 @@ bool ExecutorAllocFromMspace(u64 handle, u64 alignment, u64 size, void** out) {
                      static_cast<unsigned long long>(mspace.top_size), normalized_alignment,
                      normalized_size, static_cast<unsigned long long>(requested_chunk_size));
         std::fflush(stderr);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         {
             static std::atomic<int> s_mspace_oom_log_budget{64};
             if (s_mspace_oom_log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
@@ -2778,7 +4633,7 @@ bool ExecutorAllocFromMspace(u64 handle, u64 alignment, u64 size, void** out) {
     const u64 usable_size = requested_chunk_size - kExecutorSonyMspaceChunkOverhead;
     const auto aligned = static_cast<std::uintptr_t>(aligned_user);
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (ExecutorValidateMspaceReuseEnabled() && normalized_size >= 0x1000) {
         static std::atomic<int> s_overlap_budget{64};
         const std::uintptr_t a0 = aligned, a1 = aligned + normalized_size;
@@ -2803,7 +4658,7 @@ bool ExecutorAllocFromMspace(u64 handle, u64 alignment, u64 size, void** out) {
 #endif
 
     auto* ptr = reinterpret_cast<void*>(aligned);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     const bool remembered =
         RememberExecutorAllocation(ptr, ptr, ExecutorArenaMappingSentinel, normalized_size,
                                    static_cast<std::size_t>(usable_size), handle, chunk_begin,
@@ -2815,7 +4670,7 @@ bool ExecutorAllocFromMspace(u64 handle, u64 alignment, u64 size, void** out) {
                                    static_cast<std::size_t>(requested_chunk_size));
 #endif
     if (!remembered) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         static std::atomic<int> s_bump_commit_log_budget{64};
         if (s_bump_commit_log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
             __android_log_print(
@@ -2835,7 +4690,7 @@ bool ExecutorAllocFromMspace(u64 handle, u64 alignment, u64 size, void** out) {
     mspace.top_chunk = new_top;
     mspace.top_size = new_top_size;
     mspace.offset = new_top - mspace.base;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (handle >= mspace.base && handle - mspace.base <= mspace.size - sizeof(u64) * 6) {
         auto* hdr = reinterpret_cast<u64*>(handle);
         if (hdr[0] == kExecutorGuestMspaceMagic && hdr[2] == mspace.base) {
@@ -2843,7 +4698,7 @@ bool ExecutorAllocFromMspace(u64 handle, u64 alignment, u64 size, void** out) {
         }
     }
 #endif
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (ExecutorShouldPoisonGuestMalloc()) {
         std::memset(ptr, ExecutorGuestMallocUninitializedFill, normalized_size);
     }
@@ -2899,7 +4754,7 @@ void* ExecutorReallocUsingAllocator(u64 handle, void* old, u64 size, u64 alignme
     return ptr;
 }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 static std::size_t ExecutorCopyUntrackedReallocBytes(void* dst, const void* old,
                                                      std::size_t request_size) {
     if (dst == nullptr || old == nullptr || request_size == 0) {
@@ -2954,7 +4809,7 @@ void* ExecutorReallocPossiblyInterior(u64 handle, void* old, u64 size, u64 align
         const std::size_t old_usable =
             old_info.allocated_size > offset ? old_info.allocated_size - offset : 0;
         if (old_usable != 0 && new_size <= old_usable) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             static std::atomic<int> s_interior_inplace_log_budget{128};
             if (s_interior_inplace_log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
                 __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
@@ -2985,7 +4840,7 @@ void* ExecutorReallocPossiblyInterior(u64 handle, void* old, u64 size, u64 align
         return ptr;
     }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (ExecutorIsPlausibleGuestPointer(reinterpret_cast<u64>(old))) {
         if (old_offset != nullptr) {
             *old_offset = SIZE_MAX;
@@ -3021,7 +4876,7 @@ void* ExecutorAllocAligned(const u64 alignment, const u64 size) {
         return nullptr;
     }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     const std::size_t guard_page_threshold = ExecutorGuardPageThreshold();
     const std::size_t guard_small_max = ExecutorGuardSmallMax();
     if (ExecutorShouldUseGuardPage(normalized_size)) {
@@ -3084,7 +4939,7 @@ void* ExecutorAllocAligned(const u64 alignment, const u64 size) {
     const std::size_t allocated_size =
         normalized_size + normalized_alignment + (ExecutorAllocRedzoneSize * 2);
     ExecutorValidateAllAllocationGuards("pre-alloc");
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     void* arena_user = ExecutorArenaAllocAligned(normalized_alignment, normalized_size);
     if (arena_user != nullptr) {
         if (ExecutorShouldPoisonGuestMalloc()) {
@@ -3109,7 +4964,7 @@ void* ExecutorAllocAligned(const u64 alignment, const u64 size) {
     auto* user = reinterpret_cast<std::uint8_t*>(user_addr);
     std::memset(user - ExecutorAllocRedzoneSize, ExecutorAllocPrefixGuard,
                 ExecutorAllocRedzoneSize);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (ExecutorShouldPoisonGuestMalloc()) {
         std::memset(user, ExecutorGuestMallocUninitializedFill, normalized_size);
     }
@@ -3128,7 +4983,7 @@ void* ExecutorAlloc(const u64 size, const bool zero = false) {
 }
 
 void ExecutorFree(void* ptr, const ExecutorAllocationInfo& info) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (info.mapping_size == ExecutorArenaMappingSentinel) {
         ExecutorValidateAllocationGuards(ptr, info, "free");
         return;
@@ -3188,7 +5043,7 @@ u64 ExecutorMspaceCreate(u64 name, u64 base, u64 size) {
                     *reinterpret_cast<u64*>(existing.base + existing.size -
                                             (kExecutorSonyMspaceTopFootSize - sizeof(u64))) =
                         kExecutorSonyMspaceTopFootSize;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                     auto* hdr = reinterpret_cast<u64*>(handle);
                     if (hdr[0] == kExecutorGuestMspaceMagic && hdr[2] == existing.base) {
                         hdr[3] = existing.size;
@@ -3216,7 +5071,7 @@ u64 ExecutorMspaceCreate(u64 name, u64 base, u64 size) {
                          reinterpret_cast<void*>(old_default), reinterpret_cast<void*>(handle),
                          reinterpret_cast<void*>(base), static_cast<unsigned long long>(size));
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (ExecutorVerboseAerolibAllocLogsEnabled()) {
         static std::atomic<int> s_mspace_create_log_budget{64};
         if (s_mspace_create_log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
@@ -3271,7 +5126,7 @@ u64 ExecutorMspaceDestroy(u64 handle) {
     ExecutorAllocLog(false, 0,
                      "[EXECUTOR_AEROLIB_ALLOC] sceLibcMspaceDestroy handle=%p return=0",
                      reinterpret_cast<void*>(handle));
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (ExecutorVerboseAerolibAllocLogsEnabled())
 #endif
     {
@@ -3295,7 +5150,7 @@ u64 ExecutorMspaceMalloc(u64 handle, u64 size) {
     }
     ExecutorAllocLog(false, size, "[EXECUTOR_AEROLIB_ALLOC] sceLibcMspaceMalloc size=%llu return=%p",
                      static_cast<unsigned long long>(size), ptr);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (ExecutorVerboseAerolibAllocLogsEnabled())
 #endif
     {
@@ -3337,7 +5192,7 @@ u64 ExecutorMspaceCalloc(u64 handle, u64 count, u64 size) {
                      "[EXECUTOR_AEROLIB_ALLOC] sceLibcMspaceCalloc count=%llu size=%llu bytes=%llu return=%p",
                      static_cast<unsigned long long>(count), static_cast<unsigned long long>(size),
                      static_cast<unsigned long long>(bytes), ptr);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (ExecutorVerboseAerolibAllocLogsEnabled())
 #endif
     {
@@ -3366,11 +5221,16 @@ u64 ExecutorMspaceRealloc(u64 handle, u64 old_ptr, u64 size) {
                      "[EXECUTOR_AEROLIB_ALLOC] sceLibcMspaceRealloc old=%p size=%llu return=%p known_old=%d old_offset=%zu",
                      reinterpret_cast<void*>(old_ptr), static_cast<unsigned long long>(size), ptr,
                      known_old ? 1 : 0, old_offset);
-    std::fprintf(stderr,
-                 "[EXECUTOR_AEROLIB_ALLOC] sceLibcMspaceRealloc old=%p size=%llu return=%p known_old=%d old_offset=%zu\n",
-                 reinterpret_cast<void*>(old_ptr), static_cast<unsigned long long>(size), ptr,
-                 known_old ? 1 : 0, old_offset);
-    std::fflush(stderr);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    if (ExecutorVerboseAerolibAllocLogsEnabled())
+#endif
+    {
+        std::fprintf(stderr,
+                     "[EXECUTOR_AEROLIB_ALLOC] sceLibcMspaceRealloc old=%p size=%llu return=%p known_old=%d old_offset=%zu\n",
+                     reinterpret_cast<void*>(old_ptr), static_cast<unsigned long long>(size), ptr,
+                     known_old ? 1 : 0, old_offset);
+        std::fflush(stderr);
+    }
     return reinterpret_cast<u64>(ptr);
 }
 
@@ -3392,12 +5252,17 @@ u64 ExecutorMspaceReallocalign(u64 handle, u64 old_ptr, u64 size, u64 alignment)
                      reinterpret_cast<void*>(old_ptr), static_cast<unsigned long long>(size),
                      static_cast<unsigned long long>(alignment), ptr, known_old ? 1 : 0,
                      old_offset);
-    std::fprintf(stderr,
-                 "[EXECUTOR_AEROLIB_ALLOC] sceLibcMspaceReallocalign old=%p size=%llu align=%llu return=%p known_old=%d old_offset=%zu\n",
-                 reinterpret_cast<void*>(old_ptr), static_cast<unsigned long long>(size),
-                 static_cast<unsigned long long>(alignment), ptr, known_old ? 1 : 0,
-                 old_offset);
-    std::fflush(stderr);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    if (ExecutorVerboseAerolibAllocLogsEnabled())
+#endif
+    {
+        std::fprintf(stderr,
+                     "[EXECUTOR_AEROLIB_ALLOC] sceLibcMspaceReallocalign old=%p size=%llu align=%llu return=%p known_old=%d old_offset=%zu\n",
+                     reinterpret_cast<void*>(old_ptr), static_cast<unsigned long long>(size),
+                     static_cast<unsigned long long>(alignment), ptr, known_old ? 1 : 0,
+                     old_offset);
+        std::fflush(stderr);
+    }
     return reinterpret_cast<u64>(ptr);
 }
 
@@ -3421,7 +5286,7 @@ u64 ExecutorMspaceFree(u64 handle, u64 ptr) {
     ExecutorAllocLog(!known && value != nullptr, 0,
                      "[EXECUTOR_AEROLIB_ALLOC] sceLibcMspaceFree ptr=%p known=%d return=0",
                      value, known ? 1 : 0);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (ExecutorVerboseAerolibAllocLogsEnabled())
 #endif
     {
@@ -3448,7 +5313,7 @@ u64 ExecutorMspaceMemalign(u64 handle, u64 alignment, u64 size) {
                      "[EXECUTOR_AEROLIB_ALLOC] sceLibcMspaceMemalign align=%llu size=%llu return=%p",
                      static_cast<unsigned long long>(alignment),
                      static_cast<unsigned long long>(size), ptr);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (ExecutorVerboseAerolibAllocLogsEnabled())
 #endif
     {
@@ -3488,21 +5353,31 @@ u64 ExecutorMspacePosixMemalign(u64 handle, u64 out_ptr, u64 alignment, u64 size
                      reinterpret_cast<void*>(out_ptr), static_cast<unsigned long long>(alignment),
                      static_cast<unsigned long long>(size), ptr,
                      static_cast<unsigned long long>(result));
-    std::fprintf(stderr,
-                 "[EXECUTOR_AEROLIB_ALLOC] sceLibcMspacePosixMemalign out=%p align=%llu size=%llu ptr=%p return=%llu\n",
-                 reinterpret_cast<void*>(out_ptr), static_cast<unsigned long long>(alignment),
-                 static_cast<unsigned long long>(size), ptr, static_cast<unsigned long long>(result));
-    std::fflush(stderr);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    if (ExecutorVerboseAerolibAllocLogsEnabled())
+#endif
+    {
+        std::fprintf(stderr,
+                     "[EXECUTOR_AEROLIB_ALLOC] sceLibcMspacePosixMemalign out=%p align=%llu size=%llu ptr=%p return=%llu\n",
+                     reinterpret_cast<void*>(out_ptr), static_cast<unsigned long long>(alignment),
+                     static_cast<unsigned long long>(size), ptr,
+                     static_cast<unsigned long long>(result));
+        std::fflush(stderr);
+    }
     return result;
 }
 
 u64 ExecutorMspaceMallocUsableSize(u64, u64 ptr) {
-#if defined(__ANDROID__) || defined(__linux__)
+#if defined(__ANDROID__) || defined(__linux__) || defined(LSX4_APPLE_RUNTIME)
     void* value = reinterpret_cast<void*>(ptr);
     std::size_t size = value ? GetExecutorAllocationUsableSize(value) : 0;
-#ifndef __ANDROID__
+#if !defined(__ANDROID__) && !defined(LSX4_APPLE_RUNTIME)
     if (size == 0 && value && IsExecutorAllocation(value)) {
+        #if defined(LSX4_APPLE_RUNTIME)
+        size = malloc_size(value);
+#else
         size = malloc_usable_size(value);
+#endif
     }
 #endif
 #else
@@ -3511,35 +5386,60 @@ u64 ExecutorMspaceMallocUsableSize(u64, u64 ptr) {
     ExecutorAllocLog(false, size,
                      "[EXECUTOR_AEROLIB_ALLOC] sceLibcMspaceMallocUsableSize ptr=%p return=%zu",
                      reinterpret_cast<void*>(ptr), size);
-    std::fprintf(stderr,
-                 "[EXECUTOR_AEROLIB_ALLOC] sceLibcMspaceMallocUsableSize ptr=%p return=%zu\n",
-                 reinterpret_cast<void*>(ptr), size);
-    std::fflush(stderr);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    if (ExecutorVerboseAerolibAllocLogsEnabled())
+#endif
+    {
+        std::fprintf(stderr,
+                     "[EXECUTOR_AEROLIB_ALLOC] sceLibcMspaceMallocUsableSize ptr=%p return=%zu\n",
+                     reinterpret_cast<void*>(ptr), size);
+        std::fflush(stderr);
+    }
     return static_cast<u64>(size);
 }
 
 u64 ExecutorMspaceNoopStats() {
-    std::fprintf(stderr, "[EXECUTOR_AEROLIB_ALLOC] mspace stats noop return=0\n");
-    std::fflush(stderr);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    if (ExecutorVerboseAerolibAllocLogsEnabled())
+#endif
+    {
+        std::fprintf(stderr, "[EXECUTOR_AEROLIB_ALLOC] mspace stats noop return=0\n");
+        std::fflush(stderr);
+    }
     return 0;
 }
 
 u64 ExecutorMspaceNoopTrim(u64, u64 pad) {
-    std::fprintf(stderr, "[EXECUTOR_AEROLIB_ALLOC] mspace trim pad=%llu return=0\n",
-                 static_cast<unsigned long long>(pad));
-    std::fflush(stderr);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    if (ExecutorVerboseAerolibAllocLogsEnabled())
+#endif
+    {
+        std::fprintf(stderr, "[EXECUTOR_AEROLIB_ALLOC] mspace trim pad=%llu return=0\n",
+                     static_cast<unsigned long long>(pad));
+        std::fflush(stderr);
+    }
     return 0;
 }
 
 u64 ExecutorMallocNoopStats() {
-    std::fprintf(stderr, "[EXECUTOR_AEROLIB_ALLOC] malloc stats noop return=0\n");
-    std::fflush(stderr);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    if (ExecutorVerboseAerolibAllocLogsEnabled())
+#endif
+    {
+        std::fprintf(stderr, "[EXECUTOR_AEROLIB_ALLOC] malloc stats noop return=0\n");
+        std::fflush(stderr);
+    }
     return 0;
 }
 
 u64 ExecutorMspaceIsHeapEmpty(u64) {
-    std::fprintf(stderr, "[EXECUTOR_AEROLIB_ALLOC] sceLibcMspaceIsHeapEmpty return=0\n");
-    std::fflush(stderr);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    if (ExecutorVerboseAerolibAllocLogsEnabled())
+#endif
+    {
+        std::fprintf(stderr, "[EXECUTOR_AEROLIB_ALLOC] sceLibcMspaceIsHeapEmpty return=0\n");
+        std::fflush(stderr);
+    }
     return 0;
 }
 
@@ -3548,7 +5448,7 @@ u64 ExecutorMspaceFooterValue() {
 }
 
 static std::atomic<int> g_mono_loadhook_ready{0};
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 void ExecutorMaybeInstallMonoLoadHookLogger();
 #else
 void ExecutorMaybeInstallMonoLoadHookLogger() {}
@@ -3566,7 +5466,7 @@ u64 ExecutorLibcMalloc(u64 size) {
     }
     ExecutorAllocLog(false, size, "[EXECUTOR_AEROLIB_ALLOC] malloc size=%llu return=%p",
                      static_cast<unsigned long long>(size), ptr);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (ExecutorVerboseAerolibAllocLogsEnabled())
 #endif
     {
@@ -3600,7 +5500,7 @@ u64 ExecutorLibcCalloc(u64 count, u64 size) {
                      "[EXECUTOR_AEROLIB_ALLOC] calloc count=%llu size=%llu return=%p",
                      static_cast<unsigned long long>(count), static_cast<unsigned long long>(size),
                      ptr);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (ExecutorVerboseAerolibAllocLogsEnabled())
 #endif
     {
@@ -3627,11 +5527,16 @@ u64 ExecutorLibcRealloc(u64 old_ptr, u64 size) {
                      "[EXECUTOR_AEROLIB_ALLOC] realloc old=%p size=%llu return=%p known_old=%d old_offset=%zu",
                      old, static_cast<unsigned long long>(size), ptr, known_old ? 1 : 0,
                      old_offset);
-    std::fprintf(stderr,
-                 "[EXECUTOR_AEROLIB_ALLOC] realloc old=%p size=%llu return=%p known_old=%d old_offset=%zu\n",
-                 old, static_cast<unsigned long long>(size), ptr, known_old ? 1 : 0,
-                 old_offset);
-    std::fflush(stderr);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    if (ExecutorVerboseAerolibAllocLogsEnabled())
+#endif
+    {
+        std::fprintf(stderr,
+                     "[EXECUTOR_AEROLIB_ALLOC] realloc old=%p size=%llu return=%p known_old=%d old_offset=%zu\n",
+                     old, static_cast<unsigned long long>(size), ptr, known_old ? 1 : 0,
+                     old_offset);
+        std::fflush(stderr);
+    }
     return reinterpret_cast<u64>(ptr);
 }
 
@@ -3652,11 +5557,17 @@ u64 ExecutorLibcReallocalign(u64 old_ptr, u64 size, u64 alignment) {
                      old, static_cast<unsigned long long>(size),
                      static_cast<unsigned long long>(alignment), ptr, known_old ? 1 : 0,
                      old_offset);
-    std::fprintf(stderr,
-                 "[EXECUTOR_AEROLIB_ALLOC] reallocalign old=%p size=%llu align=%llu return=%p known_old=%d old_offset=%zu\n",
-                 old, static_cast<unsigned long long>(size),
-                 static_cast<unsigned long long>(alignment), ptr, known_old ? 1 : 0, old_offset);
-    std::fflush(stderr);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    if (ExecutorVerboseAerolibAllocLogsEnabled())
+#endif
+    {
+        std::fprintf(stderr,
+                     "[EXECUTOR_AEROLIB_ALLOC] reallocalign old=%p size=%llu align=%llu return=%p known_old=%d old_offset=%zu\n",
+                     old, static_cast<unsigned long long>(size),
+                     static_cast<unsigned long long>(alignment), ptr, known_old ? 1 : 0,
+                     old_offset);
+        std::fflush(stderr);
+    }
     return reinterpret_cast<u64>(ptr);
 }
 
@@ -3672,7 +5583,7 @@ u64 ExecutorLibcFree(u64 ptr) {
     ExecutorAllocLog(!known && value != nullptr, 0,
                      "[EXECUTOR_AEROLIB_ALLOC] free ptr=%p known=%d return=0", value,
                      known ? 1 : 0);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (ExecutorVerboseAerolibAllocLogsEnabled())
 #endif
     {
@@ -3683,7 +5594,7 @@ u64 ExecutorLibcFree(u64 ptr) {
     return 0;
 }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 static bool ExecutorLibcCopyTraceEnabled() {
     static const bool enabled = [] {
         const char* env = std::getenv("EXECUTOR_TRACE_LIBC_COPY");
@@ -3794,24 +5705,14 @@ static void ExecutorMaybeLogLibcCopy(const char* op, u64 dest, u64 src, u64 size
 static void ExecutorMaybeLogLibcCopy(const char*, u64, u64, u64) {}
 #endif
 
-static inline void ExecutorWatchGateWrite(const char* who, u64 dest, u64 size, u64 val) {
-#ifdef __ANDROID__
-    if (dest < 0x800345ac0ull && dest + size > 0x8003452b0ull) {
-        __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
-                            "[EXECUTOR_GATE_WRITE] who=%s dest=0x%llx size=%llu val=0x%llx "
-                            "covers_0x8003452d0=%d",
-                            who, static_cast<unsigned long long>(dest),
-                            static_cast<unsigned long long>(size),
-                            static_cast<unsigned long long>(val),
-                            (dest <= 0x8003452d0ull && dest + size > 0x8003452d0ull) ? 1 : 0);
-    }
-#else
-    (void)who; (void)dest; (void)size; (void)val;
-#endif
-}
-
 static bool ExecutorLibcOwnHostImageRange(u64& lo, u64& hi) {
-#if defined(__ANDROID__) || defined(__linux__)
+#if defined(LSX4_APPLE_RUNTIME)
+    std::uint64_t first{}, last{};
+    const bool found = Lsx4::Translation::QueryProcessImageBounds(first, last);
+    lo = first;
+    hi = last;
+    return found;
+#elif defined(__ANDROID__) || defined(__linux__)
     static u64 s_lo = 0, s_hi = 0;
     static std::once_flag s_once;
     std::call_once(s_once, [] {
@@ -3883,7 +5784,7 @@ extern "C" std::uint64_t ExecutorGetLastHleGuestRsp();
 u64 ExecutorLibcMemcpy(u64 dest, u64 src, u64 size) {
     if (ExecutorLibcRejectHostImageWrite("memcpy", dest, size))
         return dest;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     constexpr u64 kMaximumSingleGuestLibcCopy = 1ull << 30;
     if (size >= kMaximumSingleGuestLibcCopy) {
         std::uint64_t guest_return = 0;
@@ -3897,9 +5798,10 @@ u64 ExecutorLibcMemcpy(u64 dest, u64 src, u64 size) {
                 sizeof(module));
         }
         const std::uint64_t guest_rsp = ExecutorGetLastHleGuestRsp();
-        if (guest_return == 0 && guest_rsp >= 0x10000) {
-            std::memcpy(&guest_return, reinterpret_cast<const void*>(guest_rsp),
-                        sizeof(guest_return));
+        if (guest_return == 0 && guest_rsp >= 0x10000 &&
+            ExecutorJitReadGuestBytes != nullptr) {
+            (void)ExecutorJitReadGuestBytes(guest_rsp, &guest_return,
+                                            sizeof(guest_return));
         }
         __android_log_print(
             ANDROID_LOG_ERROR, "LSX4Native",
@@ -3939,13 +5841,13 @@ u64 ExecutorLibcMemcpy(u64 dest, u64 src, u64 size) {
     VideoCore::PageManager::PrepareBulkGuestRead(src, size);
     VideoCore::PageManager::PrepareBulkGuestWrite(dest, size);
     VideoCore::PageManager::EnterBulkGuestWrite(dest, size);
-    VideoCore::BeginBulkGuestWrite(dest, size);
+    auto* const bulk_write_state =
+        VideoCore::ResolveBulkGuestWriteThreadState();
+    VideoCore::BeginBulkGuestWrite(bulk_write_state, dest, size);
     std::memcpy(reinterpret_cast<void*>(dest), reinterpret_cast<const void*>(src),
                 static_cast<std::size_t>(size));
     VideoCore::PageManager::LeaveBulkGuestWrite(dest, size);
-    VideoCore::EndBulkGuestWrite();
-    ExecutorWatchGateWrite("memcpy", dest, size,
-                           size >= 8 ? *reinterpret_cast<const u64*>(src) : 0);
+    VideoCore::EndBulkGuestWrite(bulk_write_state);
     ExecutorMaybeLogLibcCopy("memcpy", dest, src, size);
     return dest;
 }
@@ -3956,13 +5858,13 @@ u64 ExecutorLibcMemmove(u64 dest, u64 src, u64 size) {
     VideoCore::PageManager::PrepareBulkGuestRead(src, size);
     VideoCore::PageManager::PrepareBulkGuestWrite(dest, size);
     VideoCore::PageManager::EnterBulkGuestWrite(dest, size);
-    VideoCore::BeginBulkGuestWrite(dest, size);
+    auto* const bulk_write_state =
+        VideoCore::ResolveBulkGuestWriteThreadState();
+    VideoCore::BeginBulkGuestWrite(bulk_write_state, dest, size);
     std::memmove(reinterpret_cast<void*>(dest), reinterpret_cast<const void*>(src),
                  static_cast<std::size_t>(size));
     VideoCore::PageManager::LeaveBulkGuestWrite(dest, size);
-    VideoCore::EndBulkGuestWrite();
-    ExecutorWatchGateWrite("memmove", dest, size,
-                           size >= 8 ? *reinterpret_cast<const u64*>(dest) : 0);
+    VideoCore::EndBulkGuestWrite(bulk_write_state);
     ExecutorMaybeLogLibcCopy("memmove", dest, src, size);
     return dest;
 }
@@ -3973,7 +5875,6 @@ u64 ExecutorLibcMemset(u64 dest, u64 val, u64 size) {
     if (ExecutorLibcRejectHostImageWrite("memset", dest, size))
         return dest;
     const std::uint8_t fill = static_cast<std::uint8_t>(val & 0xffu);
-    ExecutorWatchGateWrite("memset", dest, size, fill);
     if (ExecutorMemsetVtableGuardEnabled() && fill == 0 && dest >= 0x200000000ull &&
         dest < 0x220000000ull && size >= 8 && size <= 0x20000ull) {
         std::uintptr_t a = dest;
@@ -3987,7 +5888,7 @@ u64 ExecutorLibcMemset(u64 dest, u64 val, u64 size) {
                 if (klass >= 0x200000000ull && klass < 0x810000000ull) {
                     g_memset_guard_hits.fetch_add(1, std::memory_order_relaxed);
                     if (g_memset_guard_log.fetch_sub(1, std::memory_order_relaxed) > 0) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                         __android_log_print(
                             ANDROID_LOG_ERROR, "LSX4Native",
                             "[MEMSET_GUARD] protected vtable=0x%llx @0x%llx in memset(dest=0x%llx "
@@ -4013,12 +5914,14 @@ u64 ExecutorLibcMemset(u64 dest, u64 val, u64 size) {
         }
         return dest;
     }
-    VideoCore::PageManager::PrepareBulkGuestWrite(dest, size);
+    VideoCore::PageManager::PrepareBulkGuestWriteForMemset(dest, size);
     VideoCore::PageManager::EnterBulkGuestWrite(dest, size);
-    VideoCore::BeginBulkGuestWrite(dest, size);
+    auto* const bulk_write_state =
+        VideoCore::ResolveBulkGuestWriteThreadState();
+    VideoCore::BeginBulkGuestWrite(bulk_write_state, dest, size);
     std::memset(reinterpret_cast<void*>(dest), fill, static_cast<std::size_t>(size));
     VideoCore::PageManager::LeaveBulkGuestWrite(dest, size);
-    VideoCore::EndBulkGuestWrite();
+    VideoCore::EndBulkGuestWrite(bulk_write_state);
     return dest;
 }
 
@@ -4041,7 +5944,7 @@ u64 ExecutorLibcMemalign(u64 alignment, u64 size) {
                      "[EXECUTOR_AEROLIB_ALLOC] memalign align=%llu size=%llu return=%p",
                      static_cast<unsigned long long>(alignment),
                      static_cast<unsigned long long>(size), ptr);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (ExecutorVerboseAerolibAllocLogsEnabled())
 #endif
     {
@@ -4073,16 +5976,22 @@ u64 ExecutorLibcPosixMemalign(u64 out_ptr, u64 alignment, u64 size) {
                      reinterpret_cast<void*>(out_ptr), static_cast<unsigned long long>(alignment),
                      static_cast<unsigned long long>(size), ptr,
                      static_cast<unsigned long long>(result));
-    std::fprintf(stderr,
-                 "[EXECUTOR_AEROLIB_ALLOC] posix_memalign out=%p align=%llu size=%llu ptr=%p return=%llu\n",
-                 reinterpret_cast<void*>(out_ptr), static_cast<unsigned long long>(alignment),
-                 static_cast<unsigned long long>(size), ptr, static_cast<unsigned long long>(result));
-    std::fflush(stderr);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    if (ExecutorVerboseAerolibAllocLogsEnabled())
+#endif
+    {
+        std::fprintf(stderr,
+                     "[EXECUTOR_AEROLIB_ALLOC] posix_memalign out=%p align=%llu size=%llu ptr=%p return=%llu\n",
+                     reinterpret_cast<void*>(out_ptr), static_cast<unsigned long long>(alignment),
+                     static_cast<unsigned long long>(size), ptr,
+                     static_cast<unsigned long long>(result));
+        std::fflush(stderr);
+    }
     return result;
 }
 
 u64 ExecutorLibcMallocUsableSize(u64 ptr) {
-#if defined(__ANDROID__) || defined(__linux__)
+#if defined(__ANDROID__) || defined(__linux__) || defined(LSX4_APPLE_RUNTIME)
     void* value = reinterpret_cast<void*>(ptr);
     const std::size_t size = value ? GetExecutorAllocationUsableSize(value) : 0;
 #else
@@ -4090,13 +5999,19 @@ u64 ExecutorLibcMallocUsableSize(u64 ptr) {
 #endif
     ExecutorAllocLog(false, size, "[EXECUTOR_AEROLIB_ALLOC] malloc_usable_size ptr=%p return=%zu",
                      reinterpret_cast<void*>(ptr), size);
-    std::fprintf(stderr, "[EXECUTOR_AEROLIB_ALLOC] malloc_usable_size ptr=%p return=%zu\n",
-                 reinterpret_cast<void*>(ptr), size);
-    std::fflush(stderr);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    if (ExecutorVerboseAerolibAllocLogsEnabled())
+#endif
+    {
+        std::fprintf(stderr,
+                     "[EXECUTOR_AEROLIB_ALLOC] malloc_usable_size ptr=%p return=%zu\n",
+                     reinterpret_cast<void*>(ptr), size);
+        std::fflush(stderr);
+    }
     return static_cast<u64>(size);
 }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 static u64 ExecutorUntagHostPointer(u64 ptr) {
 #if defined(__aarch64__)
     constexpr u64 TopByteMask = 0xff00000000000000ull;
@@ -4124,7 +6039,7 @@ static bool ExecutorDirectReadableGuestAddress(u64 ptr) {
     const std::size_t page_size = ExecutorHostPageSize();
     const auto page = static_cast<uintptr_t>(ptr) & ~(static_cast<uintptr_t>(page_size) - 1u);
     unsigned char vec = 0;
-    return mincore(reinterpret_cast<void*>(page), page_size, &vec) == 0;
+    return LSX4_HOST_MINCORE(reinterpret_cast<void*>(page), page_size, &vec) == 0;
 }
 
 static bool ExecutorDirectReadableGuestRange(u64 ptr, u64 size) {
@@ -4145,7 +6060,7 @@ static bool ExecutorDirectReadableGuestRange(u64 ptr, u64 size) {
     const u64 last_page = (ptr + size - 1) & ~page_mask;
     for (u64 page = first_page;; page += page_size) {
         unsigned char vec = 0;
-        if (mincore(reinterpret_cast<void*>(page), page_size, &vec) != 0) {
+        if (LSX4_HOST_MINCORE(reinterpret_cast<void*>(page), page_size, &vec) != 0) {
             return false;
         }
         if (page == last_page) {
@@ -4169,7 +6084,9 @@ static bool ExecutorFindHostReadableRange(u64 address, u64& range_begin, u64& ra
     if (address == 0) {
         return false;
     }
-#if defined(__ANDROID__) || defined(__linux__)
+#if defined(LSX4_APPLE_RUNTIME)
+    return Lsx4::Apple::QueryReadableHostRange(address, range_begin, range_end);
+#elif defined(__ANDROID__) || defined(__linux__)
     std::ifstream maps("/proc/self/maps");
     std::string line;
     while (std::getline(maps, line)) {
@@ -4243,6 +6160,40 @@ static std::size_t ExecutorTrackedFallbackReadablePrefix(u64 address, std::size_
         std::min<u64>(requested, begin + size - address));
 }
 
+#if defined(LSX4_APPLE_RUNTIME)
+// Native self-test arrays can lie below the guest-address cutoff on Apple.
+// Expose only these exact local objects, on this thread, for their lexical lifetime.
+// Never publish them as guest mappings or GC roots.
+class ScopedAppleMonoSelfcheckObjects {
+    struct Range { u64 first; std::size_t bytes; };
+    std::array<Range, 12> ranges{};
+    std::size_t count{};
+    ScopedAppleMonoSelfcheckObjects* previous{};
+    inline static thread_local ScopedAppleMonoSelfcheckObjects* active{};
+public:
+    ScopedAppleMonoSelfcheckObjects() : previous(active) {
+        const char* control = std::getenv("LSX4_APPLE_MONO_SELFCHECK_OBJECTS");
+        if (!control || std::strcmp(control, "0") != 0) active = this;
+    }
+    ~ScopedAppleMonoSelfcheckObjects() { active = previous; }
+    ScopedAppleMonoSelfcheckObjects(const ScopedAppleMonoSelfcheckObjects&) = delete;
+    ScopedAppleMonoSelfcheckObjects& operator=(const ScopedAppleMonoSelfcheckObjects&) = delete;
+    template<class T> void Own(const T& value) {
+        if (count < ranges.size()) ranges[count++] = {reinterpret_cast<u64>(&value), sizeof(value)};
+    }
+    static std::size_t Prefix(u64 address, std::size_t requested) {
+        for (auto* scope = active; scope; scope = scope->previous) {
+            for (std::size_t i = 0; i < scope->count; ++i) {
+                const auto& r = scope->ranges[i];
+                if (address >= r.first && address - r.first < r.bytes)
+                    return std::min<std::size_t>(requested, r.bytes - (address - r.first));
+            }
+        }
+        return 0;
+    }
+};
+#endif
+
 class ExecutorGuestPageReader {
 public:
     bool ReadSpan(u64 ptr, u64 requested, ExecutorGuestReadSpan& out) {
@@ -4258,6 +6209,12 @@ public:
             page_size - static_cast<std::size_t>(host_ptr & page_mask);
         std::size_t candidate = static_cast<std::size_t>(
             std::min<u64>(requested, static_cast<u64>(page_remaining)));
+#if defined(LSX4_APPLE_RUNTIME)
+        if (const auto bytes = ScopedAppleMonoSelfcheckObjects::Prefix(host_ptr, candidate)) {
+            out = {reinterpret_cast<const unsigned char*>(host_ptr), bytes, true};
+            return true;
+        }
+#endif
         constexpr u64 GuestAddressLimit = 0x10000000000ull;
         if (ExecutorJitIsReadableGuestRange != nullptr) {
             const bool complete_registered_span =
@@ -4502,6 +6459,30 @@ static bool ExecutorWriteGuestQword(u64 ptr, u64 value) {
     return false;
 }
 
+static bool ExecutorWriteGuestBytes(u64 ptr, const void* source, u64 size) {
+    if (ptr == 0 || source == nullptr) {
+        return false;
+    }
+    if (size == 0) {
+        return true;
+    }
+    if (size - 1 > std::numeric_limits<u64>::max() - ptr) {
+        return false;
+    }
+    if (ExecutorDirectReadableGuestAddress(ptr) &&
+        ExecutorDirectReadableGuestAddress(ptr + size - 1)) {
+        std::memcpy(reinterpret_cast<void*>(ExecutorUntagHostPointer(ptr)), source,
+                    static_cast<std::size_t>(size));
+        return true;
+    }
+    auto* memory = Core::Memory::Instance();
+    if (memory && memory->IsValidMapping(ptr, size)) {
+        return memory->TryWriteBacking(reinterpret_cast<void*>(ptr), source,
+                                       static_cast<std::size_t>(size));
+    }
+    return false;
+}
+
 static bool ExecutorReadableGuestAddress(u64 ptr) {
     unsigned char ignored = 0;
     return ExecutorReadGuestByte(ptr, ignored);
@@ -4607,7 +6588,7 @@ static int ExecutorSafeStrcmp(const char* func, u64 lhs, u64 rhs, u64 limit, boo
 #endif
 
 u64 ExecutorLibcStrlen(u64 str) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     str = ExecutorCanonicalizeTruncatedMspaceCString("strlen", str);
     const ExecutorGuestCStringScan scan = ExecutorScanGuestCString(str);
     const u64 len = scan.length;
@@ -4621,7 +6602,7 @@ u64 ExecutorLibcStrlen(u64 str) {
     const char* text = reinterpret_cast<const char*>(str);
     const u64 len = text ? static_cast<u64>(std::strlen(text)) : 0;
 #endif
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     static std::atomic<int> log_budget{128};
     if (ExecutorVerboseLibcStringLogsEnabled() &&
         log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
@@ -4647,7 +6628,7 @@ u64 ExecutorLibcStrlen(u64 str) {
     return len;
 }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 static std::string ExecutorReadGuestNumericString(u64 ptr, std::size_t limit) {
     std::string out;
     if (ptr == 0 || limit == 0) {
@@ -4666,7 +6647,7 @@ static std::string ExecutorReadGuestNumericString(u64 ptr, std::size_t limit) {
 #endif
 
 u64 ExecutorLibcStrtoull(u64 str, u64 endptr, u64 base) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     str = ExecutorCanonicalizeTruncatedMspaceCString("strtoull", str);
     std::string text = ExecutorReadGuestNumericString(str, 4096);
     if (text.empty()) {
@@ -4707,7 +6688,7 @@ u64 ExecutorLibcStrtoull(u64 str, u64 endptr, u64 base) {
 }
 
 s64 ExecutorLibcStrtoll(u64 str, u64 endptr, u64 base) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     str = ExecutorCanonicalizeTruncatedMspaceCString("strtoll", str);
     std::string text = ExecutorReadGuestNumericString(str, 4096);
     if (text.empty()) {
@@ -4764,7 +6745,7 @@ s64 ExecutorLibcMemcmp(u64 lhs, u64 rhs, u64 size) {
         return a == b ? 0 : (a ? 1 : -1);
     }
     int result = 0;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     auto* memory = Core::Memory::Instance();
     const bool lhs_direct = ExecutorDirectReadableGuestRange(lhs, size);
     if (!lhs_direct && (!memory || !memory->IsValidMapping(lhs, size))) {
@@ -4776,21 +6757,25 @@ s64 ExecutorLibcMemcmp(u64 lhs, u64 rhs, u64 size) {
         ExecutorLogInvalidLibcPtr("memcmp", rhs);
         return -1;
     }
+    const bool trace_memcmp = ExecutorVerboseLibcStringLogsEnabled();
 
     constexpr std::size_t CompareChunkSize = 1024;
     std::array<unsigned char, CompareChunkSize> lhs_chunk{};
     std::array<unsigned char, CompareChunkSize> rhs_chunk{};
-    std::array<unsigned char, 16> lhs_preview_bytes{};
-    std::array<unsigned char, 16> rhs_preview_bytes{};
+    std::array<unsigned char, 16> lhs_preview_bytes;
+    std::array<unsigned char, 16> rhs_preview_bytes;
     if (lhs_direct && rhs_direct) {
         const auto* direct_lhs = reinterpret_cast<const unsigned char*>(
             ExecutorUntagHostPointer(lhs));
         const auto* direct_rhs = reinterpret_cast<const unsigned char*>(
             ExecutorUntagHostPointer(rhs));
         result = std::memcmp(direct_lhs, direct_rhs, static_cast<std::size_t>(size));
-        const std::size_t preview_size = static_cast<std::size_t>(std::min<u64>(size, 16));
-        std::memcpy(lhs_preview_bytes.data(), direct_lhs, preview_size);
-        std::memcpy(rhs_preview_bytes.data(), direct_rhs, preview_size);
+        if (trace_memcmp) {
+            const std::size_t preview_size =
+                static_cast<std::size_t>(std::min<u64>(size, 16));
+            std::memcpy(lhs_preview_bytes.data(), direct_lhs, preview_size);
+            std::memcpy(rhs_preview_bytes.data(), direct_rhs, preview_size);
+        }
     } else {
         for (u64 offset = 0; offset < size;) {
             const std::size_t chunk_size = static_cast<std::size_t>(
@@ -4809,7 +6794,7 @@ s64 ExecutorLibcMemcmp(u64 lhs, u64 rhs, u64 size) {
             } else {
                 memory->CopySparseMemory(rhs + offset, rhs_chunk.data(), chunk_size);
             }
-            if (offset == 0) {
+            if (trace_memcmp && offset == 0) {
                 const std::size_t preview_size = std::min<std::size_t>(chunk_size, 16);
                 std::memcpy(lhs_preview_bytes.data(), lhs_chunk.data(), preview_size);
                 std::memcpy(rhs_preview_bytes.data(), rhs_chunk.data(), preview_size);
@@ -4824,7 +6809,7 @@ s64 ExecutorLibcMemcmp(u64 lhs, u64 rhs, u64 size) {
     const auto is_low_stackish = [](const u64 value) {
         return value >= 0x60000000ULL && value < 0x80000000ULL;
     };
-    if ((is_low_stackish(lhs) || is_low_stackish(rhs)) && size <= 0x20) {
+    if (trace_memcmp && (is_low_stackish(lhs) || is_low_stackish(rhs)) && size <= 0x20) {
         static std::atomic<int> s_low_memcmp_budget{4};
         if (s_low_memcmp_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
             char lhs_preview[33]{};
@@ -4848,10 +6833,9 @@ s64 ExecutorLibcMemcmp(u64 lhs, u64 rhs, u64 size) {
 #else
     result = std::memcmp(a, b, static_cast<std::size_t>(size));
 #endif
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     static std::atomic<int> log_budget{128};
-    if (ExecutorVerboseLibcStringLogsEnabled() &&
-        log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
+    if (trace_memcmp && log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
         __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
                             "[EXECUTOR_LIBC_MEMCMP] lhs=%p rhs=%p size=%llu result=%d "
                             "lhs0=0x%02x rhs0=0x%02x",
@@ -4876,7 +6860,7 @@ extern "C" int executor_lsx4_android_run_guest_comparator(std::uint64_t func,
                                                              std::uint64_t* result_lo)
     __attribute__((weak));
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 s64 ExecutorLibcStrcmp(u64 lhs, u64 rhs);
 
 constexpr u64 ExecutorMonoClassInterfaceIdOffset = 0x5a;
@@ -4953,6 +6937,10 @@ static bool ExecutorMonoCompareInterfaceIdsSelfCheck() {
     auto exact_signature = ExecutorMonoCompareInterfaceIdsSignature;
     auto drifted_signature = exact_signature;
     drifted_signature[3] ^= 1;
+#if defined(LSX4_APPLE_RUNTIME)
+    ScopedAppleMonoSelfcheckObjects objects;
+    objects.Own(exact_signature); objects.Own(drifted_signature);
+#endif
     if (!ExecutorHasMonoCompareInterfaceIdsSignature(
             reinterpret_cast<u64>(exact_signature.data())) ||
         ExecutorHasMonoCompareInterfaceIdsSignature(
@@ -4968,6 +6956,9 @@ static bool ExecutorMonoCompareInterfaceIdsSelfCheck() {
     std::memcpy(element_class.data() + ExecutorMonoClassInterfaceIdOffset, &element_id,
                 sizeof(element_id));
     u64 element_class_ptr = reinterpret_cast<u64>(element_class.data());
+#if defined(LSX4_APPLE_RUNTIME)
+    objects.Own(key); objects.Own(element_class); objects.Own(element_class_ptr);
+#endif
 
     std::uint16_t decoded_key_id = 0;
     int result = 0;
@@ -5031,6 +7022,10 @@ static bool ExecutorMonoIndirectStrcmpSelfCheck() {
     auto exact_signature = ExecutorMonoIndirectStrcmpComparatorSignature;
     auto drifted_signature = exact_signature;
     drifted_signature[2] ^= 1;
+#if defined(LSX4_APPLE_RUNTIME)
+    ScopedAppleMonoSelfcheckObjects objects;
+    objects.Own(exact_signature); objects.Own(drifted_signature);
+#endif
     if (!ExecutorHasMonoIndirectStrcmpComparatorSignature(
             reinterpret_cast<u64>(exact_signature.data())) ||
         ExecutorHasMonoIndirectStrcmpComparatorSignature(
@@ -5042,6 +7037,9 @@ static bool ExecutorMonoIndirectStrcmpSelfCheck() {
     std::array<char, 6> equal = key;
     std::array<char, 7> after = {'d', 'r', 'i', 'v', 'e', 'r', '\0'};
     u64 element_string = reinterpret_cast<u64>(equal.data());
+#if defined(LSX4_APPLE_RUNTIME)
+    objects.Own(key); objects.Own(equal); objects.Own(after); objects.Own(element_string);
+#endif
     int result = 1;
     if (!ExecutorCompareMonoIndirectStrcmp(
             reinterpret_cast<u64>(key.data()), reinterpret_cast<u64>(&element_string),
@@ -5400,6 +7398,11 @@ static bool ExecutorMonoMetadataBsearchSelfCheck() {
     range_relinked_signature[83] ^= 0xaa;
     auto range_drifted_signature = range_signature;
     range_drifted_signature[87] ^= 1;
+#if defined(LSX4_APPLE_RUNTIME)
+    ScopedAppleMonoSelfcheckObjects objects;
+    objects.Own(exact_signature); objects.Own(rescheduled_signature); objects.Own(drifted_signature);
+    objects.Own(range_signature); objects.Own(range_relinked_signature); objects.Own(range_drifted_signature);
+#endif
     if (!ExecutorHasMonoMetadataBsearchComparatorSignature(
             reinterpret_cast<u64>(exact_signature.data())) ||
         !ExecutorHasMonoMetadataBsearchComparatorSignature(
@@ -5435,6 +7438,9 @@ static bool ExecutorMonoMetadataBsearchSelfCheck() {
         u64 table;
         std::uint32_t row;
     } key{kWanted, kColumn, reinterpret_cast<u64>(&table), 0xffffffffu};
+#if defined(LSX4_APPLE_RUNTIME)
+    objects.Own(rows); objects.Own(table); objects.Own(key);
+#endif
 
     ExecutorMonoMetadataBsearchDecoded decoded{};
     if (!ExecutorDecodeMonoMetadataBsearchElement(
@@ -5479,7 +7485,7 @@ u64 ExecutorLibcBsearch(u64 key, u64 base, u64 nmemb, u64 size, u64 compar) {
         return 0;
     }
     if (nmemb != 0 && size > UINT64_MAX / nmemb) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         __android_log_print(ANDROID_LOG_ERROR, "LSX4Native",
                             "[EXECUTOR_LIBC_BSEARCH_GUEST] overflow key=%p base=%p nmemb=%llu "
                             "size=%llu compar=%p result=null",
@@ -5495,7 +7501,7 @@ u64 ExecutorLibcBsearch(u64 key, u64 base, u64 nmemb, u64 size, u64 compar) {
     u64 result = 0;
     int last_cmp = 0;
     u32 iterations = 0;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     u64 hle_native_fn = 0;
     const bool compar_is_native_strcmp =
         TryGetAndroidX64NativeHleTarget(compar, &hle_native_fn) &&
@@ -5532,6 +7538,15 @@ u64 ExecutorLibcBsearch(u64 key, u64 base, u64 nmemb, u64 size, u64 compar) {
         return true;
     }();
     (void)mono_metadata_bsearch_selfcheck_logged;
+#if defined(LSX4_APPLE_RUNTIME)
+    static const bool apple_selfcheck_receipt = [] {
+        std::fprintf(stderr, "[APPLE_MONO_SELFCHECK] interface=%d indirectString=%d metadata=%d\n",
+                     mono_interface_id_selfcheck_ok, mono_indirect_strcmp_selfcheck_ok,
+                     mono_metadata_bsearch_selfcheck_ok);
+        return true;
+    }();
+    (void)apple_selfcheck_receipt;
+#endif
     const bool use_jit_mono_reader =
         ExecutorJitActiveForStubGeneration() && ExecutorJitReadGuestBytes != nullptr;
     std::uint16_t mono_key_interface_id = 0;
@@ -5554,7 +7569,7 @@ u64 ExecutorLibcBsearch(u64 key, u64 base, u64 nmemb, u64 size, u64 compar) {
     while (low < high) {
         const u64 mid = low + ((high - low) / 2);
         const u64 elem = base + (mid * size);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         int cmp;
         if (compar_is_native_strcmp) {
             cmp = static_cast<int>(ExecutorLibcStrcmp(key, elem));
@@ -5611,7 +7626,7 @@ u64 ExecutorLibcBsearch(u64 key, u64 base, u64 nmemb, u64 size, u64 compar) {
         }
     }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     static std::atomic<int> s_bsearch_log_budget{128};
     if (ExecutorVerboseLibcBsearchLogsEnabled() &&
         s_bsearch_log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
@@ -5631,7 +7646,7 @@ s64 ExecutorLibcStrncmp(u64 lhs, u64 rhs, u64 size) {
     if (size == 0) {
         return 0;
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     lhs = ExecutorCanonicalizeTruncatedMspaceCString("strncmp", lhs);
     rhs = ExecutorCanonicalizeTruncatedMspaceCString("strncmp", rhs);
 #endif
@@ -5640,12 +7655,12 @@ s64 ExecutorLibcStrncmp(u64 lhs, u64 rhs, u64 size) {
     if (!a || !b) {
         return a == b ? 0 : (a ? 1 : -1);
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     const int result = ExecutorSafeStrcmp("strncmp", lhs, rhs, size, true);
 #else
     const int result = std::strncmp(a, b, static_cast<std::size_t>(size));
 #endif
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (std::getenv("EXECUTOR_TRACE_LIBC_STRCMP_STRINGS") != nullptr) {
         std::uint64_t guest_return = 0;
         std::uint64_t return_off = 0;
@@ -5690,7 +7705,7 @@ s64 ExecutorLibcStrncmp(u64 lhs, u64 rhs, u64 size) {
         }
     }
 #endif
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     static std::atomic<int> log_budget{128};
     if (ExecutorVerboseLibcStringLogsEnabled() &&
         log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
@@ -5709,7 +7724,7 @@ s64 ExecutorLibcStrncmp(u64 lhs, u64 rhs, u64 size) {
 }
 
 s64 ExecutorLibcStrcmp(u64 lhs, u64 rhs) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     lhs = ExecutorCanonicalizeTruncatedMspaceCString("strcmp", lhs);
     rhs = ExecutorCanonicalizeTruncatedMspaceCString("strcmp", rhs);
 #endif
@@ -5718,7 +7733,7 @@ s64 ExecutorLibcStrcmp(u64 lhs, u64 rhs) {
     if (!a || !b) {
         return a == b ? 0 : (a ? 1 : -1);
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     const int result = ExecutorSafeStrcmp("strcmp", lhs, rhs, 0, false);
 #else
     const int result = std::strcmp(a, b);
@@ -5730,7 +7745,7 @@ s64 ExecutorLibcStrcmp(u64 lhs, u64 rhs) {
         std::uint64_t return_off = 0;
         char symbol[96]{};
         char module[64]{};
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         if (executor_live_get_current_hle_call_site != nullptr) {
             executor_live_get_current_hle_call_site(&guest_return, &return_off, nullptr, symbol,
                                                     sizeof(symbol), module, sizeof(module));
@@ -5766,7 +7781,7 @@ s64 ExecutorLibcStrcmp(u64 lhs, u64 rhs) {
             char rbuf[48]{};
             for (int i = 0; i + 1 < static_cast<int>(sizeof(la)); ++i) {
                 unsigned char ch = 0;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                 if (!ExecutorReadGuestByte(lhs + i, ch) || ch == 0) break;
 #else
                 ch = reinterpret_cast<const unsigned char*>(lhs)[i];
@@ -5776,7 +7791,7 @@ s64 ExecutorLibcStrcmp(u64 lhs, u64 rhs) {
             }
             for (int i = 0; i + 1 < static_cast<int>(sizeof(rbuf)); ++i) {
                 unsigned char ch = 0;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                 if (!ExecutorReadGuestByte(rhs + i, ch) || ch == 0) break;
 #else
                 ch = reinterpret_cast<const unsigned char*>(rhs)[i];
@@ -5784,7 +7799,7 @@ s64 ExecutorLibcStrcmp(u64 lhs, u64 rhs) {
 #endif
                 rbuf[i] = std::isprint(ch) ? static_cast<char>(ch) : '.';
             }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
                                 "[EXECUTOR_STRCMP_STR] n=%llu thread=\"%s\" ret=%p off=0x%llx module=%s "
                                 "result=%d lhs=%p rhs=%p lhsStr=\"%s\" rhsStr=\"%s\"",
@@ -5806,7 +7821,7 @@ s64 ExecutorLibcStrcmp(u64 lhs, u64 rhs) {
 #endif
         }
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     static std::atomic<int> log_budget{128};
     if (ExecutorVerboseLibcStringLogsEnabled() &&
         log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
@@ -5820,7 +7835,7 @@ s64 ExecutorLibcStrcmp(u64 lhs, u64 rhs) {
 
 u64 ExecutorLibcStrtokImpl(u64 str, u64 delim, u64 saveptr, const bool explicit_saveptr,
                            const char* func_name) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     str = ExecutorCanonicalizeTruncatedMspaceCString(func_name, str);
     delim = ExecutorCanonicalizeTruncatedMspaceCString(func_name, delim);
 
@@ -6024,26 +8039,32 @@ u64 ExecutorLibcGetenv(u64 name_ptr) {
             value = (name == "MONO_LOG_LEVEL") ? "debug" : "all";
         }
     }
-#ifdef __ANDROID__
-    if (std::FILE* gf = std::fopen(
-            "/data/data/app.lsx4.android/files/executor-getenv.log", "a")) {
-        std::fprintf(gf, "%s = %s\n", name.c_str(), value ? value : "<null>");
-        std::fclose(gf);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    const bool trace_env = ExecutorVerboseAerolibIoLogsEnabled();
+    if (trace_env) {
+        if (std::FILE* gf = std::fopen(
+                "/data/data/app.lsx4.android/files/executor-getenv.log", "a")) {
+            std::fprintf(gf, "%s = %s\n", name.c_str(), value ? value : "<null>");
+            std::fclose(gf);
+        }
     }
 #endif
     if (!value) {
-#ifdef __ANDROID__
-        __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
-                            "[EXECUTOR_LIBC_GETENV] name=%s result=<null>", name.c_str());
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        if (trace_env) {
+            __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
+                                "[EXECUTOR_LIBC_GETENV] name=%s result=<null>",
+                                name.c_str());
+        }
 #endif
         return 0;
     }
     std::lock_guard lock(g_executor_env_mutex);
     auto& stored = g_executor_env_strings[name];
     stored = value;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     static std::atomic<int> log_budget{256};
-    if (log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
+    if (trace_env && log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
         __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
                             "[EXECUTOR_LIBC_GETENV] name=%s value=%s ptr=%p", name.c_str(),
                             stored.c_str(), stored.c_str());
@@ -6073,11 +8094,13 @@ s64 ExecutorLibcSetenv(u64 name_ptr, u64 value_ptr, u64 overwrite) {
         std::lock_guard lock(g_executor_env_mutex);
         g_executor_env_strings[name] = value;
     }
-#ifdef __ANDROID__
-    __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
-                        "[EXECUTOR_LIBC_SETENV] name=%s value=%s overwrite=%llu rc=%d",
-                        name.c_str(), value.c_str(), static_cast<unsigned long long>(overwrite),
-                        rc);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    if (ExecutorVerboseAerolibIoLogsEnabled()) {
+        __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
+                            "[EXECUTOR_LIBC_SETENV] name=%s value=%s overwrite=%llu rc=%d",
+                            name.c_str(), value.c_str(),
+                            static_cast<unsigned long long>(overwrite), rc);
+    }
 #endif
     return rc == 0 ? 1 : 0;
 }
@@ -6096,9 +8119,11 @@ s64 ExecutorLibcUnsetenv(u64 name_ptr) {
         std::lock_guard lock(g_executor_env_mutex);
         g_executor_env_strings.erase(name);
     }
-#ifdef __ANDROID__
-    __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
-                        "[EXECUTOR_LIBC_UNSETENV] name=%s rc=%d", name.c_str(), rc);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    if (ExecutorVerboseAerolibIoLogsEnabled()) {
+        __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
+                            "[EXECUTOR_LIBC_UNSETENV] name=%s rc=%d", name.c_str(), rc);
+    }
 #endif
     return rc == 0 ? 1 : 0;
 }
@@ -6108,9 +8133,14 @@ u64 ExecutorPngMalloc(u64 png_ptr, u64 size) {
     RememberExecutorAllocation(ptr);
     ExecutorAllocLog(true, size, "[EXECUTOR_AEROLIB_ALLOC] png_malloc png=%p size=%llu return=%p",
                      reinterpret_cast<void*>(png_ptr), static_cast<unsigned long long>(size), ptr);
-    std::fprintf(stderr, "[EXECUTOR_AEROLIB_ALLOC] png_malloc png=%p size=%llu return=%p\n",
-                 reinterpret_cast<void*>(png_ptr), static_cast<unsigned long long>(size), ptr);
-    std::fflush(stderr);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    if (ExecutorVerboseAerolibAllocLogsEnabled())
+#endif
+    {
+        std::fprintf(stderr, "[EXECUTOR_AEROLIB_ALLOC] png_malloc png=%p size=%llu return=%p\n",
+                     reinterpret_cast<void*>(png_ptr), static_cast<unsigned long long>(size), ptr);
+        std::fflush(stderr);
+    }
     return reinterpret_cast<u64>(ptr);
 }
 
@@ -6119,9 +8149,14 @@ u64 ExecutorPngCalloc(u64 png_ptr, u64 size) {
     RememberExecutorAllocation(ptr);
     ExecutorAllocLog(true, size, "[EXECUTOR_AEROLIB_ALLOC] png_calloc png=%p size=%llu return=%p",
                      reinterpret_cast<void*>(png_ptr), static_cast<unsigned long long>(size), ptr);
-    std::fprintf(stderr, "[EXECUTOR_AEROLIB_ALLOC] png_calloc png=%p size=%llu return=%p\n",
-                 reinterpret_cast<void*>(png_ptr), static_cast<unsigned long long>(size), ptr);
-    std::fflush(stderr);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    if (ExecutorVerboseAerolibAllocLogsEnabled())
+#endif
+    {
+        std::fprintf(stderr, "[EXECUTOR_AEROLIB_ALLOC] png_calloc png=%p size=%llu return=%p\n",
+                     reinterpret_cast<void*>(png_ptr), static_cast<unsigned long long>(size), ptr);
+        std::fflush(stderr);
+    }
     return reinterpret_cast<u64>(ptr);
 }
 
@@ -6133,10 +8168,15 @@ u64 ExecutorPngFree(u64 png_ptr, u64 ptr) {
     }
     ExecutorAllocLog(true, 0, "[EXECUTOR_AEROLIB_ALLOC] png_free png=%p ptr=%p known=%d return=0",
                      reinterpret_cast<void*>(png_ptr), value, known ? 1 : 0);
-    std::fprintf(stderr,
-                 "[EXECUTOR_AEROLIB_ALLOC] png_free png=%p ptr=%p known=%d return=0\n",
-                 reinterpret_cast<void*>(png_ptr), value, known ? 1 : 0);
-    std::fflush(stderr);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    if (ExecutorVerboseAerolibAllocLogsEnabled())
+#endif
+    {
+        std::fprintf(stderr,
+                     "[EXECUTOR_AEROLIB_ALLOC] png_free png=%p ptr=%p known=%d return=0\n",
+                     reinterpret_cast<void*>(png_ptr), value, known ? 1 : 0);
+        std::fflush(stderr);
+    }
     return 0;
 }
 
@@ -6148,6 +8188,17 @@ u64 ExecutorRaise(u64 signal) {
 }
 
 u64 ExecutorAbort() {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    if (executor_jit_record_current_thread_state != nullptr) {
+        executor_jit_record_current_thread_state("libc_abort");
+    }
+    if (executor_live_dump_current_hle_context != nullptr) {
+        executor_live_dump_current_hle_context("libc_abort", 0);
+    }
+    if (executor_jit_dump_thread_states != nullptr) {
+        executor_jit_dump_thread_states("libc_abort");
+    }
+#endif
     std::fprintf(stderr, "[EXECUTOR_AEROLIB_SIGNAL] abort ignored return=0\n");
     std::fflush(stderr);
     return 0;
@@ -6187,9 +8238,12 @@ u64 ExecutorOpendir(u64 raw_path) {
     const auto* path = reinterpret_cast<const char*>(raw_path);
     if (path == nullptr || path[0] == '\0') {
         errno = EFAULT;
-        std::fprintf(stderr, "[EXECUTOR_AEROLIB_DIR] opendir path=<null> return=0 errno=%d\n",
-                     errno);
-        std::fflush(stderr);
+        if (ExecutorVerboseAerolibIoLogsEnabled()) {
+            std::fprintf(stderr,
+                         "[EXECUTOR_AEROLIB_DIR] opendir path=<null> return=0 errno=%d\n",
+                         errno);
+            std::fflush(stderr);
+        }
         return 0;
     }
 
@@ -6198,18 +8252,23 @@ u64 ExecutorOpendir(u64 raw_path) {
                   Libraries::Kernel::ORBIS_KERNEL_O_DIRECTORY,
         0);
     if (fd < 0) {
-        std::fprintf(stderr, "[EXECUTOR_AEROLIB_DIR] opendir path=%s return=0 errno=%d\n", path,
-                     errno);
-        std::fflush(stderr);
+        if (ExecutorVerboseAerolibIoLogsEnabled()) {
+            std::fprintf(stderr,
+                         "[EXECUTOR_AEROLIB_DIR] opendir path=%s return=0 errno=%d\n", path,
+                         errno);
+            std::fflush(stderr);
+        }
         return 0;
     }
 
     auto* dir = new ExecutorDirHandle();
     dir->fd = fd;
     dir->path = path;
-    std::fprintf(stderr, "[EXECUTOR_AEROLIB_DIR] opendir path=%s fd=%d return=%p\n", path, fd,
-                 dir);
-    std::fflush(stderr);
+    if (ExecutorVerboseAerolibIoLogsEnabled()) {
+        std::fprintf(stderr, "[EXECUTOR_AEROLIB_DIR] opendir path=%s fd=%d return=%p\n", path,
+                     fd, dir);
+        std::fflush(stderr);
+    }
     return reinterpret_cast<u64>(dir);
 }
 
@@ -6221,9 +8280,12 @@ u64 ExecutorReaddir(u64 raw_dir) {
     auto* dir = reinterpret_cast<ExecutorDirHandle*>(raw_dir);
     if (dir == nullptr || dir->fd < 0) {
         errno = EBADF;
-        std::fprintf(stderr, "[EXECUTOR_AEROLIB_DIR] readdir dir=%p return=0 errno=%d\n", dir,
-                     errno);
-        std::fflush(stderr);
+        if (ExecutorVerboseAerolibIoLogsEnabled()) {
+            std::fprintf(stderr,
+                         "[EXECUTOR_AEROLIB_DIR] readdir dir=%p return=0 errno=%d\n", dir,
+                         errno);
+            std::fflush(stderr);
+        }
         return 0;
     }
 
@@ -6243,20 +8305,25 @@ u64 ExecutorReaddir(u64 raw_dir) {
             std::memset(&dir->current, 0, sizeof(dir->current));
             std::memcpy(&dir->current, source, std::min<std::size_t>(sizeof(dir->current), reclen));
             dir->current.d_name[Libraries::Kernel::ORBIS_MAX_PATH] = '\0';
-            std::fprintf(stderr,
-                         "[EXECUTOR_AEROLIB_DIR] readdir path=%s name=%s type=%u reclen=%u\n",
-                         dir->path.c_str(), dir->current.d_name, dir->current.d_type,
-                         dir->current.d_reclen);
-            std::fflush(stderr);
+            if (ExecutorVerboseAerolibIoLogsEnabled()) {
+                std::fprintf(
+                    stderr,
+                    "[EXECUTOR_AEROLIB_DIR] readdir path=%s name=%s type=%u reclen=%u\n",
+                    dir->path.c_str(), dir->current.d_name, dir->current.d_type,
+                    dir->current.d_reclen);
+                std::fflush(stderr);
+            }
             return reinterpret_cast<u64>(&dir->current);
         }
 
         const s64 read = Libraries::Kernel::getdirentries(
             dir->fd, reinterpret_cast<char*>(dir->buffer.data()), dir->buffer.size(), &dir->base);
         if (read <= 0) {
-            std::fprintf(stderr, "[EXECUTOR_AEROLIB_DIR] readdir path=%s eof read=%lld\n",
-                         dir->path.c_str(), static_cast<long long>(read));
-            std::fflush(stderr);
+            if (ExecutorVerboseAerolibIoLogsEnabled()) {
+                std::fprintf(stderr, "[EXECUTOR_AEROLIB_DIR] readdir path=%s eof read=%lld\n",
+                             dir->path.c_str(), static_cast<long long>(read));
+                std::fflush(stderr);
+            }
             return 0;
         }
         dir->valid = static_cast<std::size_t>(read);
@@ -6297,9 +8364,11 @@ u64 ExecutorClosedir(u64 raw_dir) {
         Libraries::Kernel::posix_close(fd);
     }
     delete dir;
-    std::fprintf(stderr, "[EXECUTOR_AEROLIB_DIR] closedir path=%s fd=%d return=0\n",
-                 path.c_str(), fd);
-    std::fflush(stderr);
+    if (ExecutorVerboseAerolibIoLogsEnabled()) {
+        std::fprintf(stderr, "[EXECUTOR_AEROLIB_DIR] closedir path=%s fd=%d return=0\n",
+                     path.c_str(), fd);
+        std::fflush(stderr);
+    }
     return 0;
 }
 
@@ -6419,7 +8488,7 @@ extern "C" void executor_install_manager_note_local_package_open(const char* gue
     ExecutorPersistInstalledTitle(title_id, path);
 
     const auto log_line = [](const char* format, auto... args) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         __android_log_print(ANDROID_LOG_INFO, "LSX4Native", format, args...);
 #endif
         std::fprintf(stderr, format, args...);
@@ -6441,9 +8510,40 @@ extern "C" void executor_install_manager_note_local_package_open(const char* gue
 }
 
 std::string ExecutorReadGuestString(u64 ptr, std::size_t limit = 4096) {
-    if (!ptr) {
+    if (!ptr || limit == 0) {
         return {};
     }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    ptr = ExecutorCanonicalizeTruncatedMspaceCString("read-string", ptr);
+
+    std::string out;
+    out.reserve(std::min<std::size_t>(limit, 64));
+    ExecutorGuestPageReader reader;
+    std::size_t copied = 0;
+    while (copied < limit) {
+        if (copied > std::numeric_limits<u64>::max() - ptr) {
+            ExecutorLogInvalidLibcPtr("read-string-overflow", ptr);
+            break;
+        }
+        const u64 address = ptr + copied;
+        ExecutorGuestReadSpan span{};
+        if (!reader.ReadSpan(address, limit - copied, span) || span.size == 0) {
+            ExecutorLogInvalidLibcPtr("read-string", address);
+            break;
+        }
+        const void* nul = std::memchr(span.data, 0, span.size);
+        const std::size_t chunk = nul != nullptr
+                                      ? static_cast<std::size_t>(
+                                            static_cast<const unsigned char*>(nul) - span.data)
+                                      : span.size;
+        out.append(reinterpret_cast<const char*>(span.data), chunk);
+        copied += chunk;
+        if (nul != nullptr) {
+            break;
+        }
+    }
+    return out;
+#else
     const char* value = reinterpret_cast<const char*>(ptr);
     std::string out;
     out.reserve(64);
@@ -6455,6 +8555,7 @@ std::string ExecutorReadGuestString(u64 ptr, std::size_t limit = 4096) {
         out.push_back(c);
     }
     return out;
+#endif
 }
 
 s64 ExecutorLibcVasprintf(u64 out_ptr, u64 fmt_ptr, u64 va_ptr) {
@@ -6603,7 +8704,7 @@ s64 ExecutorLibcVasprintf(u64 out_ptr, u64 fmt_ptr, u64 va_ptr) {
     if (out_ptr) {
         *reinterpret_cast<u64*>(out_ptr) = reinterpret_cast<u64>(gbuf);
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     static std::atomic<int> log_budget{4};
     if (log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
         __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
@@ -6634,7 +8735,7 @@ s64 ExecutorLibcVfprintf(u64 file_ptr, u64 fmt_ptr, u64 va_ptr) {
             written = text.size();
         }
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     static std::atomic<int> log_budget{4};
     if (log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
         __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
@@ -6650,7 +8751,7 @@ s64 ExecutorLibcVfprintf(u64 file_ptr, u64 fmt_ptr, u64 va_ptr) {
 }
 
 static u64 ExecutorCurrentGuestVarargOverflowArea() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     u64 guest_rsp = 0;
     if (executor_live_get_current_hle_guest_rsp != nullptr &&
         executor_live_get_current_hle_guest_rsp(&guest_rsp) == 0 && guest_rsp != 0) {
@@ -6676,7 +8777,7 @@ static u64 ExecutorBuildDirectGuestVaList(ExecutorDirectGuestVaList& storage,
                                           u32 first_variadic_gp) {
     std::memcpy(storage.register_save.data(), integer_arguments.data(),
                 integer_arguments.size() * sizeof(u64));
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     std::array<u64, 8> floating_arguments{};
     if (executor_live_get_current_hle_floating_arguments != nullptr) {
         executor_live_get_current_hle_floating_arguments(
@@ -6699,7 +8800,7 @@ static u64 ExecutorBuildDirectGuestVaList(ExecutorDirectGuestVaList& storage,
 }
 
 static void ExecutorLogFormattedCopy(const char* tag, u64 dst, u64 size, u64 fmt_ptr, s64 len) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (!ExecutorVerboseLibcFormattedLogsEnabled()) {
         return;
     }
@@ -6730,7 +8831,7 @@ s64 ExecutorLibcFprintf(u64 file_ptr, u64 fmt_ptr, u64 a2, u64 a3, u64 a4, u64 a
     const u64 va_ptr =
         ExecutorBuildDirectGuestVaList(va, {file_ptr, fmt_ptr, a2, a3, a4, a5}, 16);
     const s64 len = ExecutorLibcVfprintf(file_ptr, fmt_ptr, va_ptr);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     static std::atomic<int> log_budget{64};
     if (log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
         __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
@@ -6749,7 +8850,7 @@ u64 ExecutorLibcStrcpy(u64 dst, u64 src) {
     if (ExecutorLibcRejectHostImageWrite("strcpy", dst, 1)) {
         return dst;
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     src = ExecutorCanonicalizeTruncatedMspaceCString("strcpy", src);
     u64 i = 0;
     for (; i < (1ULL << 20); ++i) {
@@ -6771,22 +8872,6 @@ u64 ExecutorLibcStrcpy(u64 dst, u64 src) {
         reinterpret_cast<char*>(dst)[0] = '\0';
     }
 #endif
-    ExecutorWatchGateWrite("strcpy", dst, 0x40, 0);
-#ifdef __ANDROID__
-    if (dst >= 0x8003452b0ull && dst < 0x800345ac0ull) {
-        char preview[17] = {0};
-        std::memcpy(preview, reinterpret_cast<const char*>(dst), 16);
-        for (int p = 0; p < 16; ++p) {
-            if (preview[p] != 0 && (preview[p] < 0x20 || preview[p] > 0x7e)) {
-                preview[p] = '.';
-            }
-        }
-        __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
-                            "[EXECUTOR_STRCPY_NAME] dst=0x%llx src=0x%llx name='%s'",
-                            static_cast<unsigned long long>(dst),
-                            static_cast<unsigned long long>(src), preview);
-    }
-#endif
     return dst;
 }
 
@@ -6794,7 +8879,7 @@ u64 ExecutorLibcStrdup(u64 src) {
     if (src == 0) {
         return 0;
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     src = ExecutorCanonicalizeTruncatedMspaceCString("strdup", src);
     const ExecutorGuestCStringScan scan = ExecutorScanGuestCString(src);
     if (scan.status != ExecutorGuestCStringStatus::Terminated ||
@@ -6810,7 +8895,7 @@ u64 ExecutorLibcStrdup(u64 src) {
     if (dst == 0) {
         return 0;
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (!ExecutorReadGuestBytes(src, reinterpret_cast<void*>(dst), copy_size)) {
         ExecutorLibcFree(dst);
         ExecutorLogInvalidLibcPtr("strdup", src);
@@ -6829,7 +8914,7 @@ u64 ExecutorLibcStrncpy(u64 dst, u64 src, u64 count) {
     if (ExecutorLibcRejectHostImageWrite("strncpy", dst, count ? count : 1)) {
         return dst;
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     src = ExecutorCanonicalizeTruncatedMspaceCString("strncpy", src);
     bool done = false;
     for (u64 i = 0; i < count; ++i) {
@@ -6860,7 +8945,7 @@ u64 ExecutorLibcStrncpy(u64 dst, u64 src, u64 count) {
 }
 
 u64 ExecutorLibcStrlcpy(u64 dst, u64 src, u64 size) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     src = ExecutorCanonicalizeTruncatedMspaceCString("strlcpy", src);
     u64 source_len = 0;
     if (src != 0) {
@@ -6910,7 +8995,7 @@ u64 ExecutorLibcStrlcat(u64 dst, u64 src, u64 size) {
     u64 dst_len = 0;
     if (dst != 0) {
         for (; dst_len < size; ++dst_len) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             unsigned char ch = 0;
             if (!ExecutorReadGuestByte(dst + dst_len, ch) || ch == '\0') {
                 break;
@@ -6928,7 +9013,7 @@ u64 ExecutorLibcStrlcat(u64 dst, u64 src, u64 size) {
     }
     u64 i = 0;
     for (; i < src_len && dst_len + i + 1 < size; ++i) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         unsigned char ch = 0;
         if (!ExecutorReadGuestByte(src + i, ch)) {
             break;
@@ -6950,7 +9035,7 @@ u64 ExecutorLibcStrncat(u64 dst, u64 src, u64 count) {
     const u64 dst_len = ExecutorLibcStrlen(dst);
     u64 i = 0;
     for (; i < count; ++i) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         unsigned char ch = 0;
         if (!ExecutorReadGuestByte(src + i, ch) || ch == '\0') {
             break;
@@ -7004,7 +9089,7 @@ static s64 ExecutorLibcCopyFormattedResult(u64 dst, u64 size, u64 fmt_ptr, u64 v
 
 s64 ExecutorLibcVsnprintf(u64 dst, u64 size, u64 fmt_ptr, u64 va_ptr) {
     const s64 len = ExecutorLibcCopyFormattedResult(dst, size, fmt_ptr, va_ptr, true);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     static std::atomic<int> log_budget{64};
     if (ExecutorVerboseLibcFormattedLogsEnabled() &&
         log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
@@ -7037,6 +9122,38 @@ s64 ExecutorLibcSprintf(u64 dst, u64 fmt_ptr, u64 a2, u64 a3, u64 a4, u64 a5) {
     const u64 va_ptr =
         ExecutorBuildDirectGuestVaList(va, {dst, fmt_ptr, a2, a3, a4, a5}, 16);
     return ExecutorLibcVsprintf(dst, fmt_ptr, va_ptr);
+}
+
+s64 ExecutorLibcVprintf(u64 fmt_ptr, u64 va_ptr) {
+    u64 out_ptr = 0;
+    const s64 len = ExecutorLibcVasprintf(reinterpret_cast<u64>(&out_ptr), fmt_ptr, va_ptr);
+    if (len < 0 || out_ptr == 0) {
+        return len;
+    }
+    const auto* text = reinterpret_cast<const char*>(out_ptr);
+    if (len != 0) {
+        std::fwrite(text, 1, static_cast<std::size_t>(len), stderr);
+    }
+    std::fflush(stderr);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    static std::atomic<int> log_budget{64};
+    if (log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
+        __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
+                            "[EXECUTOR_LIBC_VPRINTF] fmt=0x%llx va=0x%llx len=%lld text=\"%.160s\"",
+                            static_cast<unsigned long long>(fmt_ptr),
+                            static_cast<unsigned long long>(va_ptr), static_cast<long long>(len),
+                            text);
+    }
+#endif
+    ExecutorLibcFree(out_ptr);
+    return len;
+}
+
+s64 ExecutorLibcPrintf(u64 fmt_ptr, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
+    ExecutorDirectGuestVaList va{};
+    const u64 va_ptr =
+        ExecutorBuildDirectGuestVaList(va, {fmt_ptr, a1, a2, a3, a4, a5}, 8);
+    return ExecutorLibcVprintf(fmt_ptr, va_ptr);
 }
 
 std::string ExecutorExtractTitleId(const std::string& path) {
@@ -7358,33 +9475,38 @@ std::array<std::recursive_mutex, 64>& ExecutorLibcSyslocks() {
 }
 
 extern "C" u64 ExecutorLibcLocksyslock(int lock) {
-    static std::atomic_int log_budget{16};
     auto& locks = ExecutorLibcSyslocks();
     const auto index = static_cast<std::size_t>(static_cast<unsigned int>(lock)) % locks.size();
     locks[index].lock();
-    if (log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
-#ifdef __ANDROID__
-        __android_log_print(ANDROID_LOG_DEBUG, "LSX4Native",
-                            "[EXECUTOR_LIBC_SYSLOCK] lock id=%d index=%zu", lock, index);
+    if (ExecutorVerboseAerolibSyslockLogsEnabled()) {
+        static std::atomic_int log_budget{16};
+        if (log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+            __android_log_print(ANDROID_LOG_DEBUG, "LSX4Native",
+                                "[EXECUTOR_LIBC_SYSLOCK] lock id=%d index=%zu", lock, index);
 #else
-        std::fprintf(stderr, "[EXECUTOR_LIBC_SYSLOCK] lock id=%d index=%zu\n", lock, index);
+            std::fprintf(stderr, "[EXECUTOR_LIBC_SYSLOCK] lock id=%d index=%zu\n", lock, index);
 #endif
+        }
     }
     return 0;
 }
 
 extern "C" u64 ExecutorLibcUnlocksyslock(int lock) {
-    static std::atomic_int log_budget{16};
     auto& locks = ExecutorLibcSyslocks();
     const auto index = static_cast<std::size_t>(static_cast<unsigned int>(lock)) % locks.size();
     locks[index].unlock();
-    if (log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
-#ifdef __ANDROID__
-        __android_log_print(ANDROID_LOG_DEBUG, "LSX4Native",
-                            "[EXECUTOR_LIBC_SYSLOCK] unlock id=%d index=%zu", lock, index);
+    if (ExecutorVerboseAerolibSyslockLogsEnabled()) {
+        static std::atomic_int log_budget{16};
+        if (log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+            __android_log_print(ANDROID_LOG_DEBUG, "LSX4Native",
+                                "[EXECUTOR_LIBC_SYSLOCK] unlock id=%d index=%zu", lock, index);
 #else
-        std::fprintf(stderr, "[EXECUTOR_LIBC_SYSLOCK] unlock id=%d index=%zu\n", lock, index);
+            std::fprintf(stderr, "[EXECUTOR_LIBC_SYSLOCK] unlock id=%d index=%zu\n", lock,
+                         index);
 #endif
+        }
     }
     return 0;
 }
@@ -7395,7 +9517,7 @@ extern "C" int ExecutorCxaAtexit(void (*func)(void*), void* arg, void* dso_handl
         log_budget.fetch_sub(1, std::memory_order_relaxed) <= 0) {
         return 0;
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
                         "[EXECUTOR_CXA_ATEXIT] func=%p arg=%p dso=%p result=0",
                         reinterpret_cast<void*>(func), arg, dso_handle);
@@ -7428,7 +9550,7 @@ u64 g_executor_fios_next_handle = 0x10001;
 u64 g_executor_fios_next_op = 0x20001;
 std::vector<std::pair<std::string, std::string>> g_executor_fios_archive_mounts;
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 void ExecutorFiosLog(const char* fmt, ...) {
     if (std::getenv("EXECUTOR_TRACE_FIOS") == nullptr &&
         std::getenv("EXECUTOR_TRACE_LIVE_WIDE") == nullptr) {
@@ -7482,7 +9604,7 @@ void ExecutorFiosProgressLog(const char* op, const ExecutorFiosFile* file, s64 o
     if (!error && !short_read && index > 32 && (index % 256) != 0) {
         return;
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
                         "[EXECUTOR_FIOS_PROGRESS] n=%llu op=%s guest=%s offset=%lld "
                         "request=%llu actual=%llu short=%d error=%d",
@@ -7505,7 +9627,14 @@ bool ExecutorAddressMapped(u64 value, std::size_t size, bool require_write = fal
     if (value < 0x10000 || size == 0) {
         return false;
     }
-#if defined(__ANDROID__) || defined(__linux__)
+#if defined(LSX4_APPLE_RUNTIME)
+    // Match the Linux maps permission contract for opaque HLE arguments.
+    // A numeric cutoff alone does not establish a valid Apple mapping.
+    std::uint64_t first{}, last{};
+    return Lsx4::Apple::QueryHostRange(value,
+               PROT_READ | (require_write ? PROT_WRITE : 0), first, last) &&
+           size <= last - value;
+#elif defined(__ANDROID__) || defined(__linux__)
     std::ifstream maps("/proc/self/maps");
     std::string line;
     const u64 end = value + size;
@@ -7721,6 +9850,87 @@ private:
 
 thread_local ExecutorLibcErrnoTls g_executor_libc_errno;
 
+s64 ExecutorLibcTime(u64 result_ptr) {
+    const std::time_t now = std::time(nullptr);
+    if (now == static_cast<std::time_t>(-1)) {
+        g_executor_libc_errno = errno != 0 ? errno : EIO;
+        return -1;
+    }
+    const s64 guest_time = static_cast<s64>(now);
+    if (result_ptr != 0 &&
+        !ExecutorWriteGuestQword(result_ptr, static_cast<u64>(guest_time))) {
+        g_executor_libc_errno = EFAULT;
+        return -1;
+    }
+    return guest_time;
+}
+
+struct ExecutorGuestTimeval {
+    s64 tv_sec{};
+    s64 tv_usec{};
+};
+
+struct ExecutorGuestRusage {
+    ExecutorGuestTimeval ru_utime{};
+    ExecutorGuestTimeval ru_stime{};
+    s64 ru_maxrss{};
+    s64 ru_ixrss{};
+    s64 ru_idrss{};
+    s64 ru_isrss{};
+    s64 ru_minflt{};
+    s64 ru_majflt{};
+    s64 ru_nswap{};
+    s64 ru_inblock{};
+    s64 ru_oublock{};
+    s64 ru_msgsnd{};
+    s64 ru_msgrcv{};
+    s64 ru_nsignals{};
+    s64 ru_nvcsw{};
+    s64 ru_nivcsw{};
+};
+static_assert(sizeof(ExecutorGuestRusage) == 144);
+
+s64 ExecutorKernelGetrusage(s64 who, u64 usage_ptr) {
+    if (usage_ptr == 0) {
+        g_executor_libc_errno = EFAULT;
+        return -1;
+    }
+
+    ExecutorGuestRusage guest{};
+#if defined(_WIN32)
+    (void)who;
+#else
+    rusage host{};
+    if (::getrusage(static_cast<int>(who), &host) != 0) {
+        g_executor_libc_errno = errno;
+        return -1;
+    }
+    guest.ru_utime = {static_cast<s64>(host.ru_utime.tv_sec),
+                      static_cast<s64>(host.ru_utime.tv_usec)};
+    guest.ru_stime = {static_cast<s64>(host.ru_stime.tv_sec),
+                      static_cast<s64>(host.ru_stime.tv_usec)};
+    guest.ru_maxrss = static_cast<s64>(host.ru_maxrss);
+    guest.ru_ixrss = static_cast<s64>(host.ru_ixrss);
+    guest.ru_idrss = static_cast<s64>(host.ru_idrss);
+    guest.ru_isrss = static_cast<s64>(host.ru_isrss);
+    guest.ru_minflt = static_cast<s64>(host.ru_minflt);
+    guest.ru_majflt = static_cast<s64>(host.ru_majflt);
+    guest.ru_nswap = static_cast<s64>(host.ru_nswap);
+    guest.ru_inblock = static_cast<s64>(host.ru_inblock);
+    guest.ru_oublock = static_cast<s64>(host.ru_oublock);
+    guest.ru_msgsnd = static_cast<s64>(host.ru_msgsnd);
+    guest.ru_msgrcv = static_cast<s64>(host.ru_msgrcv);
+    guest.ru_nsignals = static_cast<s64>(host.ru_nsignals);
+    guest.ru_nvcsw = static_cast<s64>(host.ru_nvcsw);
+    guest.ru_nivcsw = static_cast<s64>(host.ru_nivcsw);
+#endif
+    if (!ExecutorWriteGuestBytes(usage_ptr, &guest, sizeof(guest))) {
+        g_executor_libc_errno = EFAULT;
+        return -1;
+    }
+    return 0;
+}
+
 template <typename Object>
 class ExecutorGuestObjectTable {
 public:
@@ -7768,7 +9978,12 @@ struct ExecutorLibcFileObject {
     std::mutex io_mutex;
     Libraries::LibcInternal::OrbisFILE* guest_file{};
     s32 fd{-1};
+    u64 fios_handle{};
     int pushback{EOF};
+    bool adopted_guest_file{};
+    bool sequential_cache_policy{};
+    u64 cache_drop_until{};
+    u64 bytes_since_cache_drop{};
     std::string guest_path;
 };
 
@@ -7776,6 +9991,9 @@ ExecutorGuestObjectTable<ExecutorLibcFileObject> g_executor_libc_files;
 std::atomic<u64> g_executor_libc_file_serial{1};
 
 void ExecutorLogUnknownLibcFile(const char* op, u64 file_ptr);
+s64 ExecutorScanTextForFile(std::string_view input, std::string_view format, u64 va_ptr,
+                            std::size_t* consumed, bool* input_failure,
+                            ExecutorDirectGuestVaList* direct_arguments);
 
 bool ExecutorCopyToGuestFileBuffer(const u64 guest_ptr, const void* source,
                                    const std::size_t size) {
@@ -7786,7 +10004,7 @@ bool ExecutorCopyToGuestFileBuffer(const u64 guest_ptr, const void* source,
         guest_ptr > std::numeric_limits<u64>::max() - (size - 1)) {
         return false;
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (ExecutorJitWriteGuestBytes != nullptr) {
         return ExecutorJitWriteGuestBytes(guest_ptr, source, size);
     }
@@ -7807,12 +10025,173 @@ bool ExecutorCopyFromGuestFileBuffer(void* destination, const u64 guest_ptr,
         guest_ptr > std::numeric_limits<u64>::max() - (size - 1)) {
         return false;
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     return ExecutorReadGuestBytes(guest_ptr, destination, size);
 #else
     std::memcpy(destination, reinterpret_cast<const void*>(guest_ptr), size);
     return true;
 #endif
+}
+
+std::shared_ptr<ExecutorLibcFileObject> ExecutorAcquireLibcFile(const u64 file_ptr,
+                                                                const char* op) {
+    if (file_ptr == 0) {
+        return nullptr;
+    }
+    if (auto file = g_executor_libc_files.Acquire(file_ptr)) {
+        return file;
+    }
+
+    Libraries::LibcInternal::OrbisFILE guest_file{};
+    if (!ExecutorCopyFromGuestFileBuffer(&guest_file, file_ptr, sizeof(guest_file))) {
+        return nullptr;
+    }
+    constexpr s32 MaximumGuestDescriptor = 1 << 20;
+    if ((file_ptr % alignof(Libraries::LibcInternal::OrbisFILE)) != 0 ||
+        guest_file._Handle <= 2 || guest_file._Handle >= MaximumGuestDescriptor ||
+        guest_file._Mode == 0 || (guest_file._Mode & 0x3u) == 0) {
+        return nullptr;
+    }
+
+    auto adopted = std::make_shared<ExecutorLibcFileObject>();
+    adopted->guest_file = reinterpret_cast<Libraries::LibcInternal::OrbisFILE*>(file_ptr);
+    adopted->fd = guest_file._Handle;
+    adopted->adopted_guest_file = true;
+    adopted->guest_path = "<guest-libc-owned>";
+    {
+        std::scoped_lock lock(g_executor_fios_mutex);
+        const auto fios = g_executor_fios_files.find(static_cast<u64>(guest_file._Handle));
+        if (fios != g_executor_fios_files.end() && fios->second.fp != nullptr) {
+            adopted->fios_handle = fios->first;
+            adopted->guest_path = fios->second.guest_path;
+        }
+    }
+    if (!g_executor_libc_files.Insert(file_ptr, adopted)) {
+        return g_executor_libc_files.Acquire(file_ptr);
+    }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    static std::atomic<int> log_budget{64};
+    if (log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
+        const auto next = reinterpret_cast<u64>(guest_file._Next);
+        const auto rend = reinterpret_cast<u64>(guest_file._Rend);
+        const u64 buffered = next != 0 && rend >= next ? rend - next : 0;
+        __android_log_print(
+            ANDROID_LOG_INFO, "LSX4Native",
+            "[EXECUTOR_LIBC_FILE_ADOPT] op=%s token=0x%llx fd=%d backend=%s mode=0x%x "
+            "buffered=%llu path=%s",
+            op ? op : "unknown", static_cast<unsigned long long>(file_ptr), guest_file._Handle,
+            adopted->fios_handle != 0 ? "fios" : "kernel",
+            static_cast<unsigned int>(guest_file._Mode), static_cast<unsigned long long>(buffered),
+            adopted->guest_path.c_str());
+    }
+#else
+    (void)op;
+#endif
+    return adopted;
+}
+
+s64 ExecutorLibcFileReadLocked(ExecutorLibcFileObject& file, void* buffer,
+                               const std::size_t size) {
+    if (file.fios_handle == 0) {
+        return Libraries::Kernel::sceKernelRead(file.fd, buffer, size);
+    }
+    std::scoped_lock lock(g_executor_fios_mutex);
+    const auto fios = g_executor_fios_files.find(file.fios_handle);
+    if (fios == g_executor_fios_files.end() || fios->second.fp == nullptr) {
+        *Libraries::Kernel::__Error() = EBADF;
+        return -1;
+    }
+    errno = 0;
+    const std::size_t count = std::fread(buffer, 1, size, fios->second.fp);
+    if (count == 0 && size != 0 && std::ferror(fios->second.fp) != 0) {
+        *Libraries::Kernel::__Error() = errno != 0 ? errno : EIO;
+        return -1;
+    }
+    return static_cast<s64>(count);
+}
+
+s64 ExecutorLibcFileWriteLocked(ExecutorLibcFileObject& file, const void* buffer,
+                                const std::size_t size) {
+    if (file.fios_handle == 0) {
+        return Libraries::Kernel::sceKernelWrite(file.fd, buffer, size);
+    }
+    std::scoped_lock lock(g_executor_fios_mutex);
+    const auto fios = g_executor_fios_files.find(file.fios_handle);
+    if (fios == g_executor_fios_files.end() || fios->second.fp == nullptr) {
+        *Libraries::Kernel::__Error() = EBADF;
+        return -1;
+    }
+    errno = 0;
+    const std::size_t count = std::fwrite(buffer, 1, size, fios->second.fp);
+    if (count == 0 && size != 0 && std::ferror(fios->second.fp) != 0) {
+        *Libraries::Kernel::__Error() = errno != 0 ? errno : EIO;
+        return -1;
+    }
+    return static_cast<s64>(count);
+}
+
+s64 ExecutorLibcFileSeekLocked(ExecutorLibcFileObject& file, const s64 offset,
+                               const s32 whence) {
+    if (file.fios_handle == 0) {
+        return Libraries::Kernel::posix_lseek(file.fd, offset, whence);
+    }
+    std::scoped_lock lock(g_executor_fios_mutex);
+    const auto fios = g_executor_fios_files.find(file.fios_handle);
+    if (fios == g_executor_fios_files.end() || fios->second.fp == nullptr) {
+        *Libraries::Kernel::__Error() = EBADF;
+        return -1;
+    }
+    errno = 0;
+    if (std::fseek(fios->second.fp, static_cast<long>(offset), whence) != 0) {
+        *Libraries::Kernel::__Error() = errno != 0 ? errno : EIO;
+        return -1;
+    }
+    const long position = std::ftell(fios->second.fp);
+    if (position < 0) {
+        *Libraries::Kernel::__Error() = errno != 0 ? errno : EIO;
+        return -1;
+    }
+    return static_cast<s64>(position);
+}
+
+s64 ExecutorLibcFileTellLocked(ExecutorLibcFileObject& file) {
+    return ExecutorLibcFileSeekLocked(file, 0, SEEK_CUR);
+}
+
+int ExecutorLibcFileFlushLocked(ExecutorLibcFileObject& file) {
+    if (file.fios_handle == 0) {
+        return 0;
+    }
+    std::scoped_lock lock(g_executor_fios_mutex);
+    const auto fios = g_executor_fios_files.find(file.fios_handle);
+    if (fios == g_executor_fios_files.end() || fios->second.fp == nullptr) {
+        *Libraries::Kernel::__Error() = EBADF;
+        return EOF;
+    }
+    const int rc = std::fflush(fios->second.fp);
+    if (rc != 0) {
+        *Libraries::Kernel::__Error() = errno != 0 ? errno : EIO;
+    }
+    return rc;
+}
+
+int ExecutorLibcFileCloseLocked(ExecutorLibcFileObject& file, const s32 fd) {
+    if (file.fios_handle == 0) {
+        return Libraries::Kernel::posix_close(fd);
+    }
+    std::scoped_lock lock(g_executor_fios_mutex);
+    const auto fios = g_executor_fios_files.find(file.fios_handle);
+    if (fios == g_executor_fios_files.end()) {
+        *Libraries::Kernel::__Error() = EBADF;
+        return -1;
+    }
+    const int rc = fios->second.fp != nullptr ? std::fclose(fios->second.fp) : 0;
+    g_executor_fios_files.erase(fios);
+    file.fios_handle = 0;
+    if (rc != 0) {
+        *Libraries::Kernel::__Error() = errno != 0 ? errno : EIO;
+    }
+    return rc;
 }
 
 ExecutorLibcErrnoTls& ExecutorLibcErrnoTls::operator=(const s32 new_value) {
@@ -7934,7 +10313,7 @@ void ExecutorRetireGuestFile(Libraries::LibcInternal::OrbisFILE* file) {
 }
 
 void ExecutorLogUnknownLibcFile(const char* op, const u64 file_ptr) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     static std::atomic<int> log_budget{32};
     if (log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
         __android_log_print(ANDROID_LOG_WARN, "LSX4Native",
@@ -7952,7 +10331,7 @@ extern "C" u64 ExecutorLibcError() {
 }
 
 extern "C" u64 ExecutorLibcStrstr(u64 haystack, u64 needle) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     haystack = ExecutorCanonicalizeTruncatedMspaceCString("strstr", haystack);
     needle = ExecutorCanonicalizeTruncatedMspaceCString("strstr", needle);
 #endif
@@ -8009,7 +10388,7 @@ extern "C" u64 ExecutorLibcFopen(u64 path_ptr, u64 mode_ptr) {
             }
         }
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     static std::atomic<int> log_budget{64};
     if (log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
         __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
@@ -8052,9 +10431,14 @@ extern "C" u64 ExecutorLibcFclose(u64 file_ptr) {
             g_executor_libc_errno = EPERM;
             return static_cast<u64>(static_cast<s64>(EOF));
         }
-        ExecutorLogUnknownLibcFile("fclose", file_ptr);
-        g_executor_libc_errno = EBADF;
-        return static_cast<u64>(static_cast<s64>(EOF));
+        if (ExecutorAcquireLibcFile(file_ptr, "fclose")) {
+            file = g_executor_libc_files.Remove(file_ptr);
+        }
+        if (!file) {
+            ExecutorLogUnknownLibcFile("fclose", file_ptr);
+            g_executor_libc_errno = EBADF;
+            return static_cast<u64>(static_cast<s64>(EOF));
+        }
     }
     std::scoped_lock io_lock(file->io_mutex);
     const s32 fd = std::exchange(file->fd, -1);
@@ -8062,7 +10446,7 @@ extern "C" u64 ExecutorLibcFclose(u64 file_ptr) {
         g_executor_libc_errno = EBADF;
         return static_cast<u64>(static_cast<s64>(EOF));
     }
-    const int rc = Libraries::Kernel::posix_close(fd);
+    const int rc = ExecutorLibcFileCloseLocked(*file, fd);
     ExecutorRetireGuestFile(file->guest_file);
     if (rc != 0) {
         g_executor_libc_errno = *Libraries::Kernel::__Error();
@@ -8088,7 +10472,7 @@ extern "C" u64 ExecutorLibcFread(u64 buffer_ptr, u64 element_size, u64 element_c
         g_executor_libc_errno = EFAULT;
         return 0;
     }
-    auto file = g_executor_libc_files.Acquire(file_ptr);
+    auto file = ExecutorAcquireLibcFile(file_ptr, "fread");
     if (!file) {
         if (ExecutorGuestStandardStreamFd(file_ptr) == 0) {
             return 0;
@@ -8099,6 +10483,11 @@ extern "C" u64 ExecutorLibcFread(u64 buffer_ptr, u64 element_size, u64 element_c
     }
 
     constexpr std::size_t ChunkSize = 64 * 1024;
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    constexpr u64 BulkReadThreshold = 32ULL * 1024ULL * 1024ULL;
+    constexpr u64 CacheDropGranularity = 8ULL * 1024ULL * 1024ULL;
+    constexpr u64 CacheRetainBehind = 1ULL * 1024ULL * 1024ULL;
+#endif
     std::array<unsigned char, ChunkSize> chunk{};
     u64 delivered = 0;
     std::scoped_lock io_lock(file->io_mutex);
@@ -8106,6 +10495,17 @@ extern "C" u64 ExecutorLibcFread(u64 buffer_ptr, u64 element_size, u64 element_c
         g_executor_libc_errno = EBADF;
         return 0;
     }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    if (total >= BulkReadThreshold && !file->sequential_cache_policy) {
+        file->sequential_cache_policy = Libraries::Kernel::AdviseHostFileCache(
+            file->fd, 0, 0, Libraries::Kernel::HostFileCacheAdvice::Sequential);
+        __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
+                            "[EXECUTOR_LIBC_FILE_CACHE_POLICY] fd=%d mode=sequential-drop-behind "
+                            "request=%llu enabled=%d",
+                            file->fd, static_cast<unsigned long long>(total),
+                            file->sequential_cache_policy ? 1 : 0);
+    }
+#endif
     if (file->pushback != EOF && delivered < total) {
         const unsigned char byte = static_cast<unsigned char>(file->pushback);
         if (!ExecutorCopyToGuestFileBuffer(buffer_ptr, &byte, 1)) {
@@ -8119,8 +10519,7 @@ extern "C" u64 ExecutorLibcFread(u64 buffer_ptr, u64 element_size, u64 element_c
     }
     while (delivered < total) {
         const auto request = static_cast<std::size_t>(std::min<u64>(ChunkSize, total - delivered));
-        const s64 read_result =
-            Libraries::Kernel::sceKernelRead(file->fd, chunk.data(), request);
+        const s64 read_result = ExecutorLibcFileReadLocked(*file, chunk.data(), request);
         if (read_result < 0) {
             g_executor_libc_errno = *Libraries::Kernel::__Error();
             file->guest_file->_Mode |= 0x0200;
@@ -8129,12 +10528,35 @@ extern "C" u64 ExecutorLibcFread(u64 buffer_ptr, u64 element_size, u64 element_c
         const auto actual = static_cast<std::size_t>(read_result);
         if (actual != 0 &&
             !ExecutorCopyToGuestFileBuffer(buffer_ptr + delivered, chunk.data(), actual)) {
-            Libraries::Kernel::posix_lseek(file->fd, -static_cast<s64>(actual), SEEK_CUR);
+            ExecutorLibcFileSeekLocked(*file, -static_cast<s64>(actual), SEEK_CUR);
             g_executor_libc_errno = EFAULT;
             file->guest_file->_Mode |= 0x0200;
             break;
         }
         delivered += actual;
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        if (file->sequential_cache_policy && actual != 0) {
+            file->bytes_since_cache_drop += actual;
+            if (file->bytes_since_cache_drop >= CacheDropGranularity) {
+                const s64 current = ExecutorLibcFileTellLocked(*file);
+                if (current >= static_cast<s64>(CacheRetainBehind)) {
+                    const u64 drop_end = static_cast<u64>(current) - CacheRetainBehind;
+                    if (drop_end < file->cache_drop_until) {
+                        file->cache_drop_until = 0;
+                    }
+                    if (drop_end > file->cache_drop_until) {
+                        const u64 drop_length = drop_end - file->cache_drop_until;
+                        if (Libraries::Kernel::AdviseHostFileCache(
+                                file->fd, static_cast<s64>(file->cache_drop_until), drop_length,
+                                Libraries::Kernel::HostFileCacheAdvice::DontNeed)) {
+                            file->cache_drop_until = drop_end;
+                        }
+                    }
+                }
+                file->bytes_since_cache_drop = 0;
+            }
+        }
+#endif
         if (actual < request) {
             if (actual == 0) {
                 file->guest_file->_Mode |= 0x0100;
@@ -8142,7 +10564,7 @@ extern "C" u64 ExecutorLibcFread(u64 buffer_ptr, u64 element_size, u64 element_c
             break;
         }
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     static std::atomic<int> trace_budget{32};
     if (trace_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
         __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
@@ -8158,6 +10580,174 @@ extern "C" u64 ExecutorLibcFread(u64 buffer_ptr, u64 element_size, u64 element_c
     }
 #endif
     return delivered / element_size;
+}
+
+extern "C" u64 ExecutorLibcFgets(const u64 buffer_ptr, const s32 buffer_size,
+                                  const u64 file_ptr) {
+    if (buffer_ptr == 0 || file_ptr == 0 || buffer_size <= 0) {
+        g_executor_libc_errno = EINVAL;
+        return 0;
+    }
+    auto file = ExecutorAcquireLibcFile(file_ptr, "fgets");
+    if (!file) {
+        ExecutorLogUnknownLibcFile("fgets", file_ptr);
+        g_executor_libc_errno = EBADF;
+        return 0;
+    }
+
+    std::vector<unsigned char> text;
+    text.reserve(static_cast<std::size_t>(std::min<s32>(buffer_size, 4096)));
+    std::scoped_lock io_lock(file->io_mutex);
+    if (file->fd < 0 || !file->guest_file) {
+        g_executor_libc_errno = EBADF;
+        return 0;
+    }
+    while (text.size() + 1 < static_cast<std::size_t>(buffer_size)) {
+        int ch = EOF;
+        if (file->pushback != EOF) {
+            ch = std::exchange(file->pushback, EOF);
+            file->guest_file->_Mode &= static_cast<u16>(~0x4000u);
+        } else {
+            unsigned char byte = 0;
+            const s64 read_result = ExecutorLibcFileReadLocked(*file, &byte, 1);
+            if (read_result < 0) {
+                g_executor_libc_errno = *Libraries::Kernel::__Error();
+                file->guest_file->_Mode |= 0x0200;
+                break;
+            }
+            if (read_result == 0) {
+                file->guest_file->_Mode |= 0x0100;
+                break;
+            }
+            ch = byte;
+        }
+        text.push_back(static_cast<unsigned char>(ch));
+        if (ch == '\n') {
+            break;
+        }
+    }
+    if (text.empty() && (file->guest_file->_Mode & (0x0100u | 0x0200u)) != 0) {
+        return 0;
+    }
+    text.push_back(0);
+    if (!ExecutorCopyToGuestFileBuffer(buffer_ptr, text.data(), text.size())) {
+        g_executor_libc_errno = EFAULT;
+        file->guest_file->_Mode |= 0x0200;
+        return 0;
+    }
+    return buffer_ptr;
+}
+
+static s64 ExecutorLibcScanFile(const u64 file_ptr, const u64 format_ptr,
+                                const u64 va_ptr, ExecutorDirectGuestVaList* direct_arguments) {
+    if (file_ptr == 0 || format_ptr == 0) {
+        g_executor_libc_errno = EINVAL;
+        return EOF;
+    }
+    auto file = ExecutorAcquireLibcFile(file_ptr, "vfscanf");
+    if (!file) {
+        ExecutorLogUnknownLibcFile("vfscanf", file_ptr);
+        g_executor_libc_errno = EBADF;
+        return EOF;
+    }
+    const std::string format = ExecutorReadGuestString(format_ptr, 1 << 16);
+    if (format.empty()) {
+        return 0;
+    }
+
+    constexpr std::size_t MaximumLookahead = 64 * 1024;
+    std::string input;
+    input.reserve(4096);
+    bool reached_eof = false;
+    bool read_error = false;
+    bool had_pushback = false;
+    std::scoped_lock io_lock(file->io_mutex);
+    if (file->fd < 0 || !file->guest_file) {
+        g_executor_libc_errno = EBADF;
+        return EOF;
+    }
+    if (file->pushback != EOF) {
+        input.push_back(static_cast<char>(file->pushback));
+        file->pushback = EOF;
+        file->guest_file->_Mode &= static_cast<u16>(~0x4000u);
+        had_pushback = true;
+    }
+    std::array<char, 4096> chunk{};
+    std::size_t bytes_from_fd = 0;
+    while (input.size() < MaximumLookahead) {
+        const std::size_t request = std::min(chunk.size(), MaximumLookahead - input.size());
+        const s64 read_result = ExecutorLibcFileReadLocked(*file, chunk.data(), request);
+        if (read_result < 0) {
+            g_executor_libc_errno = *Libraries::Kernel::__Error();
+            file->guest_file->_Mode |= 0x0200;
+            read_error = true;
+            break;
+        }
+        if (read_result == 0) {
+            reached_eof = true;
+            break;
+        }
+        input.append(chunk.data(), static_cast<std::size_t>(read_result));
+        bytes_from_fd += static_cast<std::size_t>(read_result);
+        if (static_cast<std::size_t>(read_result) < request) {
+            continue;
+        }
+    }
+
+    std::size_t consumed = 0;
+    bool input_failure = false;
+    const s64 assignments =
+        ExecutorScanTextForFile(input, format, va_ptr, &consumed, &input_failure, direct_arguments);
+    const std::size_t pushback_bytes = had_pushback ? 1 : 0;
+    const std::size_t consumed_from_fd =
+        consumed > pushback_bytes ? consumed - pushback_bytes : 0;
+    const std::size_t unread_fd = bytes_from_fd > consumed_from_fd
+                                      ? bytes_from_fd - consumed_from_fd
+                                      : 0;
+    if (unread_fd != 0 &&
+        ExecutorLibcFileSeekLocked(*file, -static_cast<s64>(unread_fd), SEEK_CUR) < 0) {
+        g_executor_libc_errno = *Libraries::Kernel::__Error();
+        file->guest_file->_Mode |= 0x0200;
+        read_error = true;
+    }
+    if (had_pushback && consumed == 0) {
+        file->pushback = static_cast<unsigned char>(input.front());
+        file->guest_file->_Mode |= 0x4000u;
+    }
+    if (reached_eof && unread_fd == 0 && file->pushback == EOF &&
+        (input_failure || input.empty())) {
+        file->guest_file->_Mode |= 0x0100u;
+    }
+
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    static std::atomic<int> log_budget{32};
+    if (log_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
+        __android_log_print(
+            ANDROID_LOG_INFO, "LSX4Native",
+            "[EXECUTOR_LIBC_SCAN] fn=vfscanf file=0x%llx fmt=\"%.160s\" assignments=%lld "
+            "consumed=%zu lookahead=%zu eof=%d error=%d",
+            static_cast<unsigned long long>(file_ptr), format.c_str(),
+            static_cast<long long>(assignments), consumed, input.size(),
+            reached_eof ? 1 : 0, read_error ? 1 : 0);
+    }
+#endif
+    if ((read_error || input_failure) && assignments == 0) {
+        return EOF;
+    }
+    return assignments;
+}
+
+extern "C" s64 ExecutorLibcVfscanf(const u64 file_ptr, const u64 format_ptr,
+                                    const u64 va_ptr) {
+    return ExecutorLibcScanFile(file_ptr, format_ptr, va_ptr, nullptr);
+}
+
+extern "C" s64 ExecutorLibcFscanf(const u64 file_ptr, const u64 format_ptr, const u64 a2,
+                                   const u64 a3, const u64 a4, const u64 a5) {
+    ExecutorDirectGuestVaList va{};
+    const u64 va_ptr =
+        ExecutorBuildDirectGuestVaList(va, {file_ptr, format_ptr, a2, a3, a4, a5}, 16);
+    return ExecutorLibcScanFile(file_ptr, format_ptr, va_ptr, &va);
 }
 
 extern "C" u64 ExecutorLibcFwrite(u64 buffer_ptr, u64 element_size, u64 element_count,
@@ -8178,7 +10768,7 @@ extern "C" u64 ExecutorLibcFwrite(u64 buffer_ptr, u64 element_size, u64 element_
         g_executor_libc_errno = EFAULT;
         return 0;
     }
-    auto file = g_executor_libc_files.Acquire(file_ptr);
+    auto file = ExecutorAcquireLibcFile(file_ptr, "fwrite");
     if (!file) {
         const int standard_fd = ExecutorGuestStandardStreamFd(file_ptr);
         if (standard_fd != 1 && standard_fd != 2) {
@@ -8223,7 +10813,7 @@ extern "C" u64 ExecutorLibcFwrite(u64 buffer_ptr, u64 element_size, u64 element_
             g_executor_libc_errno = EFAULT;
             break;
         }
-        const s64 write_result = Libraries::Kernel::sceKernelWrite(file->fd, chunk.data(), request);
+        const s64 write_result = ExecutorLibcFileWriteLocked(*file, chunk.data(), request);
         if (write_result <= 0) {
             g_executor_libc_errno = *Libraries::Kernel::__Error();
             file->guest_file->_Mode |= 0x0200;
@@ -8243,7 +10833,7 @@ extern "C" s64 ExecutorLibcGetc(u64 file_ptr) {
         g_executor_libc_errno = EINVAL;
         return EOF;
     }
-    auto file = g_executor_libc_files.Acquire(file_ptr);
+    auto file = ExecutorAcquireLibcFile(file_ptr, "getc");
     if (!file) {
         if (ExecutorGuestStandardStreamFd(file_ptr) == 0) {
             return EOF;
@@ -8263,7 +10853,7 @@ extern "C" s64 ExecutorLibcGetc(u64 file_ptr) {
         return ch;
     }
     unsigned char byte = 0;
-    const s64 result = Libraries::Kernel::sceKernelRead(file->fd, &byte, 1);
+    const s64 result = ExecutorLibcFileReadLocked(*file, &byte, 1);
     if (result < 0) {
         g_executor_libc_errno = *Libraries::Kernel::__Error();
         file->guest_file->_Mode |= 0x0200;
@@ -8277,7 +10867,7 @@ extern "C" s64 ExecutorLibcGetc(u64 file_ptr) {
 }
 
 extern "C" s64 ExecutorLibcUngetc(s32 ch, u64 file_ptr) {
-    auto file = file_ptr ? g_executor_libc_files.Acquire(file_ptr) : nullptr;
+    auto file = file_ptr ? ExecutorAcquireLibcFile(file_ptr, "ungetc") : nullptr;
     if (!file) {
         if (!file_ptr) {
             g_executor_libc_errno = EINVAL;
@@ -8301,7 +10891,7 @@ extern "C" s64 ExecutorLibcUngetc(s32 ch, u64 file_ptr) {
 }
 
 extern "C" u64 ExecutorLibcFeof(u64 file_ptr) {
-    auto file = file_ptr ? g_executor_libc_files.Acquire(file_ptr) : nullptr;
+    auto file = file_ptr ? ExecutorAcquireLibcFile(file_ptr, "feof") : nullptr;
     if (!file) {
         if (!file_ptr) {
             g_executor_libc_errno = EINVAL;
@@ -8325,7 +10915,7 @@ extern "C" u64 ExecutorLibcFerror(u64 file_ptr) {
     if (!file_ptr) {
         return 1;
     }
-    auto file = g_executor_libc_files.Acquire(file_ptr);
+    auto file = ExecutorAcquireLibcFile(file_ptr, "ferror");
     if (!file) {
         if (ExecutorGuestStandardStreamFd(file_ptr) >= 0) {
             return 0;
@@ -8341,7 +10931,7 @@ extern "C" u64 ExecutorLibcFerror(u64 file_ptr) {
 }
 
 extern "C" u64 ExecutorLibcClearerr(u64 file_ptr) {
-    if (auto file = g_executor_libc_files.Acquire(file_ptr)) {
+    if (auto file = ExecutorAcquireLibcFile(file_ptr, "clearerr")) {
         std::scoped_lock io_lock(file->io_mutex);
         if (file->guest_file) {
             file->guest_file->_Mode &= static_cast<u16>(~0x0300u);
@@ -8358,7 +10948,7 @@ extern "C" s64 ExecutorLibcFputs(u64 str_ptr, u64 file_ptr) {
         g_executor_libc_errno = EINVAL;
         return EOF;
     }
-    auto file = g_executor_libc_files.Acquire(file_ptr);
+    auto file = ExecutorAcquireLibcFile(file_ptr, "fputs");
     if (!file) {
         const int standard_fd = ExecutorGuestStandardStreamFd(file_ptr);
         if (standard_fd != 1 && standard_fd != 2) {
@@ -8375,10 +10965,14 @@ extern "C" u64 ExecutorLibcFflush(u64 file_ptr) {
     if (!file_ptr) {
         for (auto& file : g_executor_libc_files.Snapshot()) {
             std::scoped_lock io_lock(file->io_mutex);
+            if (ExecutorLibcFileFlushLocked(*file) != 0) {
+                g_executor_libc_errno = *Libraries::Kernel::__Error();
+                return static_cast<u64>(static_cast<s64>(EOF));
+            }
         }
         return 0;
     }
-    auto file = g_executor_libc_files.Acquire(file_ptr);
+    auto file = ExecutorAcquireLibcFile(file_ptr, "fflush");
     if (!file) {
         if (ExecutorGuestStandardStreamFd(file_ptr) >= 0) {
             return 0;
@@ -8392,7 +10986,11 @@ extern "C" u64 ExecutorLibcFflush(u64 file_ptr) {
         g_executor_libc_errno = EBADF;
         return static_cast<u64>(static_cast<s64>(EOF));
     }
-    return 0;
+    const int rc = ExecutorLibcFileFlushLocked(*file);
+    if (rc != 0) {
+        g_executor_libc_errno = *Libraries::Kernel::__Error();
+    }
+    return static_cast<u64>(static_cast<s64>(rc));
 }
 
 extern "C" s64 ExecutorLibcFseek(u64 file_ptr, s64 offset, s32 whence) {
@@ -8400,7 +10998,7 @@ extern "C" s64 ExecutorLibcFseek(u64 file_ptr, s64 offset, s32 whence) {
         g_executor_libc_errno = EINVAL;
         return -1;
     }
-    auto file = g_executor_libc_files.Acquire(file_ptr);
+    auto file = ExecutorAcquireLibcFile(file_ptr, "fseek");
     if (!file) {
         if (ExecutorGuestStandardStreamFd(file_ptr) >= 0) {
             g_executor_libc_errno = ESPIPE;
@@ -8415,7 +11013,7 @@ extern "C" s64 ExecutorLibcFseek(u64 file_ptr, s64 offset, s32 whence) {
         g_executor_libc_errno = file->fd < 0 ? EBADF : EINVAL;
         return -1;
     }
-    const s64 position = Libraries::Kernel::posix_lseek(file->fd, offset, whence);
+    const s64 position = ExecutorLibcFileSeekLocked(*file, offset, whence);
     const int rc = position < 0 ? -1 : 0;
     if (rc != 0) {
         g_executor_libc_errno = *Libraries::Kernel::__Error();
@@ -8425,6 +11023,13 @@ extern "C" s64 ExecutorLibcFseek(u64 file_ptr, s64 offset, s32 whence) {
     } else if (file->guest_file) {
         file->guest_file->_Mode &= static_cast<u16>(~0x0100u);
         file->pushback = EOF;
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        if (file->sequential_cache_policy && position >= 0 &&
+            static_cast<u64>(position) < file->cache_drop_until) {
+            file->cache_drop_until = 0;
+            file->bytes_since_cache_drop = 0;
+        }
+#endif
     }
     static std::atomic<u32> s_fseek_log{0};
     if (s_fseek_log.fetch_add(1) < 8) {
@@ -8441,7 +11046,7 @@ extern "C" s64 ExecutorLibcFtell(u64 file_ptr) {
         g_executor_libc_errno = EINVAL;
         return -1;
     }
-    auto file = g_executor_libc_files.Acquire(file_ptr);
+    auto file = ExecutorAcquireLibcFile(file_ptr, "ftell");
     if (!file) {
         if (ExecutorGuestStandardStreamFd(file_ptr) >= 0) {
             g_executor_libc_errno = ESPIPE;
@@ -8456,7 +11061,7 @@ extern "C" s64 ExecutorLibcFtell(u64 file_ptr) {
         g_executor_libc_errno = EBADF;
         return -1;
     }
-    s64 pos = Libraries::Kernel::posix_lseek(file->fd, 0, SEEK_CUR);
+    s64 pos = ExecutorLibcFileTellLocked(*file);
     if (pos >= 0 && file->pushback != EOF) {
         --pos;
     }
@@ -8966,12 +11571,14 @@ extern "C" s64 ExecutorFiosFileRead(u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 
 }
 
 bool ExecutorFiosTryReadvEntries(std::FILE* fp, u64 iov_addr, u64 iov_count,
-                                 const char* guest_path, s64 file_offset, u64* total_out) {
-    if (!fp || !total_out || iov_count == 0 || iov_count > 128 ||
+                                 const char* guest_path, s64 file_offset,
+                                 u64* requested_out, u64* actual_out, bool* error_out) {
+    if (!fp || !requested_out || !actual_out || !error_out || iov_count == 0 ||
+        iov_count > 128 ||
         !ExecutorAddressMapped(iov_addr, iov_count * 16, false)) {
         return false;
     }
-    u64 total = 0;
+    u64 requested = 0;
     for (u64 i = 0; i < iov_count; ++i) {
         u64 base = 0;
         u64 size = 0;
@@ -8983,24 +11590,500 @@ bool ExecutorFiosTryReadvEntries(std::FILE* fp, u64 iov_addr, u64 iov_count,
         if (size > (1ull << 31) || !ExecutorAddressMapped(base, size, true)) {
             return false;
         }
+        if (requested > std::numeric_limits<u64>::max() - size) {
+            return false;
+        }
+        requested += size;
+    }
+
+    u64 actual = 0;
+    bool read_error = false;
+    for (u64 i = 0; i < iov_count; ++i) {
+        u64 base = 0;
+        u64 size = 0;
+        std::memcpy(&base, reinterpret_cast<const void*>(iov_addr + i * 16), sizeof(base));
+        std::memcpy(&size, reinterpret_cast<const void*>(iov_addr + i * 16 + 8), sizeof(size));
+        if (size == 0) {
+            continue;
+        }
         ExecutorPinFiosCacheAllocation(reinterpret_cast<void*>(base),
                                        static_cast<std::size_t>(size), guest_path,
-                                       file_offset + static_cast<s64>(total));
+                                       file_offset + static_cast<s64>(actual));
         const auto count =
             std::fread(reinterpret_cast<void*>(base), 1, static_cast<std::size_t>(size), fp);
-        total += static_cast<u64>(count);
+        actual += static_cast<u64>(count);
         if (count != size) {
+            read_error = std::ferror(fp) != 0;
             break;
         }
     }
-    *total_out = total;
+    *requested_out = requested;
+    *actual_out = actual;
+    *error_out = read_error;
     return true;
 }
 
+enum class ExecutorScanLength {
+    Default,
+    Char,
+    Short,
+    Long,
+    LongLong,
+    IntMax,
+    Size,
+    PtrDiff,
+    LongDouble,
+};
+
+struct ExecutorScanResult {
+    s64 assignments{};
+    std::size_t consumed{};
+    bool input_failure{};
+};
+
+class ExecutorGuestVaCursor {
+public:
+    explicit ExecutorGuestVaCursor(const u64 va_ptr, ExecutorDirectGuestVaList* direct_arguments)
+        : va_ptr{va_ptr}, direct_arguments{direct_arguments} {}
+
+    u64 NextPointer() {
+        if (direct_arguments != nullptr) {
+            // Direct scanf wrappers own this descriptor and register save area
+            // on the host stack. They are not guest VMAs. Keep that authority
+            // explicit; only overflow arguments and output pointers use the
+            // normal guest readers/writers. No host-address range is published.
+            auto& descriptor = direct_arguments->descriptor;
+            u64 value = 0;
+            if (descriptor.gp_offset < 48) {
+                std::memcpy(&value, direct_arguments->register_save.data() + descriptor.gp_offset,
+                            sizeof(value));
+                descriptor.gp_offset += sizeof(u64);
+                return value;
+            }
+            const u64 overflow = descriptor.overflow_arg_area;
+            if (overflow == reinterpret_cast<u64>(direct_arguments->fallback_overflow.data()) ||
+                !ExecutorCopyFromGuestFileBuffer(&value, overflow, sizeof(value))) {
+                return 0;
+            }
+            descriptor.overflow_arg_area += sizeof(u64);
+            return value;
+        }
+        if (va_ptr == 0) {
+            return 0;
+        }
+        u32 gp_offset = 0;
+        u64 overflow = 0;
+        u64 register_save = 0;
+        if (!ExecutorCopyFromGuestFileBuffer(&gp_offset, va_ptr, sizeof(gp_offset)) ||
+            !ExecutorCopyFromGuestFileBuffer(&overflow, va_ptr + 8, sizeof(overflow)) ||
+            !ExecutorCopyFromGuestFileBuffer(&register_save, va_ptr + 16,
+                                             sizeof(register_save))) {
+            return 0;
+        }
+        u64 value = 0;
+        if (gp_offset < 48 && register_save != 0) {
+            if (!ExecutorCopyFromGuestFileBuffer(&value, register_save + gp_offset,
+                                                 sizeof(value))) {
+                return 0;
+            }
+            gp_offset += 8;
+            ExecutorCopyToGuestFileBuffer(va_ptr, &gp_offset, sizeof(gp_offset));
+        } else if (overflow != 0) {
+            if (!ExecutorCopyFromGuestFileBuffer(&value, overflow, sizeof(value))) {
+                return 0;
+            }
+            overflow += 8;
+            ExecutorCopyToGuestFileBuffer(va_ptr + 8, &overflow, sizeof(overflow));
+        }
+        return value;
+    }
+
+private:
+    u64 va_ptr{};
+    ExecutorDirectGuestVaList* direct_arguments{};
+};
+
+template <typename T>
+bool ExecutorWriteScannedValue(const u64 destination, const T value) {
+    return destination != 0 &&
+           ExecutorCopyToGuestFileBuffer(destination, &value, sizeof(value));
+}
+
+template <typename Signed, typename Unsigned>
+bool ExecutorWriteScannedInteger(const u64 destination, const ExecutorScanLength length,
+                                 const Signed signed_value, const Unsigned unsigned_value,
+                                 const bool is_signed) {
+    switch (length) {
+    case ExecutorScanLength::Char:
+        return is_signed
+                   ? ExecutorWriteScannedValue(destination, static_cast<signed char>(signed_value))
+                   : ExecutorWriteScannedValue(destination,
+                                               static_cast<unsigned char>(unsigned_value));
+    case ExecutorScanLength::Short:
+        return is_signed ? ExecutorWriteScannedValue(destination,
+                                                     static_cast<short>(signed_value))
+                         : ExecutorWriteScannedValue(destination,
+                                                     static_cast<unsigned short>(unsigned_value));
+    case ExecutorScanLength::Long:
+        return is_signed ? ExecutorWriteScannedValue(destination,
+                                                     static_cast<long>(signed_value))
+                         : ExecutorWriteScannedValue(destination,
+                                                     static_cast<unsigned long>(unsigned_value));
+    case ExecutorScanLength::LongLong:
+    case ExecutorScanLength::IntMax:
+        return is_signed
+                   ? ExecutorWriteScannedValue(destination,
+                                               static_cast<long long>(signed_value))
+                   : ExecutorWriteScannedValue(destination,
+                                               static_cast<unsigned long long>(unsigned_value));
+    case ExecutorScanLength::Size:
+        return is_signed
+                   ? ExecutorWriteScannedValue(destination, static_cast<std::make_signed_t<std::size_t>>(
+                                                               signed_value))
+                   : ExecutorWriteScannedValue(destination,
+                                               static_cast<std::size_t>(unsigned_value));
+    case ExecutorScanLength::PtrDiff:
+        return is_signed
+                   ? ExecutorWriteScannedValue(destination,
+                                               static_cast<std::ptrdiff_t>(signed_value))
+                   : ExecutorWriteScannedValue(
+                         destination, static_cast<std::make_unsigned_t<std::ptrdiff_t>>(
+                                          unsigned_value));
+    default:
+        return is_signed ? ExecutorWriteScannedValue(destination,
+                                                     static_cast<int>(signed_value))
+                         : ExecutorWriteScannedValue(destination,
+                                                     static_cast<unsigned int>(unsigned_value));
+    }
+}
+
+ExecutorScanResult ExecutorScanText(const std::string_view input, const std::string_view format,
+                                    const u64 va_ptr, ExecutorDirectGuestVaList* direct_arguments) {
+    ExecutorGuestVaCursor arguments{va_ptr, direct_arguments};
+    ExecutorScanResult result{};
+    std::size_t cursor = 0;
+
+    const auto skip_input_space = [&]() {
+        while (cursor < input.size() &&
+               std::isspace(static_cast<unsigned char>(input[cursor])) != 0) {
+            ++cursor;
+        }
+    };
+    const auto fail_input = [&]() {
+        result.input_failure = cursor >= input.size();
+        result.consumed = cursor;
+        return result;
+    };
+
+    for (std::size_t format_cursor = 0; format_cursor < format.size(); ++format_cursor) {
+        const char format_char = format[format_cursor];
+        if (std::isspace(static_cast<unsigned char>(format_char)) != 0) {
+            while (format_cursor + 1 < format.size() &&
+                   std::isspace(static_cast<unsigned char>(format[format_cursor + 1])) != 0) {
+                ++format_cursor;
+            }
+            skip_input_space();
+            continue;
+        }
+        if (format_char != '%') {
+            if (cursor >= input.size() || input[cursor] != format_char) {
+                return fail_input();
+            }
+            ++cursor;
+            continue;
+        }
+
+        ++format_cursor;
+        if (format_cursor >= format.size()) {
+            break;
+        }
+        if (format[format_cursor] == '%') {
+            if (cursor >= input.size() || input[cursor] != '%') {
+                return fail_input();
+            }
+            ++cursor;
+            continue;
+        }
+
+        bool suppress = false;
+        if (format[format_cursor] == '*') {
+            suppress = true;
+            ++format_cursor;
+        }
+        std::size_t width = 0;
+        while (format_cursor < format.size() &&
+               std::isdigit(static_cast<unsigned char>(format[format_cursor])) != 0) {
+            width = width * 10 + static_cast<unsigned>(format[format_cursor] - '0');
+            ++format_cursor;
+        }
+
+        ExecutorScanLength length = ExecutorScanLength::Default;
+        if (format_cursor < format.size()) {
+            if (format[format_cursor] == 'h') {
+                length = ExecutorScanLength::Short;
+                if (format_cursor + 1 < format.size() && format[format_cursor + 1] == 'h') {
+                    length = ExecutorScanLength::Char;
+                    ++format_cursor;
+                }
+                ++format_cursor;
+            } else if (format[format_cursor] == 'l') {
+                length = ExecutorScanLength::Long;
+                if (format_cursor + 1 < format.size() && format[format_cursor + 1] == 'l') {
+                    length = ExecutorScanLength::LongLong;
+                    ++format_cursor;
+                }
+                ++format_cursor;
+            } else if (format[format_cursor] == 'j') {
+                length = ExecutorScanLength::IntMax;
+                ++format_cursor;
+            } else if (format[format_cursor] == 'z') {
+                length = ExecutorScanLength::Size;
+                ++format_cursor;
+            } else if (format[format_cursor] == 't') {
+                length = ExecutorScanLength::PtrDiff;
+                ++format_cursor;
+            } else if (format[format_cursor] == 'L') {
+                length = ExecutorScanLength::LongDouble;
+                ++format_cursor;
+            }
+        }
+        if (format_cursor >= format.size()) {
+            break;
+        }
+
+        const char conversion = format[format_cursor];
+        const bool skip_space = conversion != 'c' && conversion != '[' && conversion != 'n';
+        if (skip_space) {
+            skip_input_space();
+        }
+        if (conversion == 'n') {
+            if (!suppress) {
+                const u64 destination = arguments.NextPointer();
+                if (!ExecutorWriteScannedInteger(destination, length,
+                                                 static_cast<long long>(cursor),
+                                                 static_cast<unsigned long long>(cursor), true)) {
+                    return fail_input();
+                }
+            }
+            continue;
+        }
+        if (cursor >= input.size()) {
+            return fail_input();
+        }
+
+        const std::size_t field_limit =
+            width == 0 ? input.size() : std::min(input.size(), cursor + width);
+        const std::size_t field_start = cursor;
+        bool matched = false;
+
+        if (conversion == 'c') {
+            const std::size_t count = width == 0 ? 1 : width;
+            if (input.size() - cursor < count) {
+                return fail_input();
+            }
+            if (!suppress) {
+                const u64 destination = arguments.NextPointer();
+                if (!ExecutorCopyToGuestFileBuffer(destination, input.data() + cursor, count)) {
+                    return fail_input();
+                }
+                ++result.assignments;
+            }
+            cursor += count;
+            matched = true;
+        } else if (conversion == 's') {
+            while (cursor < field_limit &&
+                   std::isspace(static_cast<unsigned char>(input[cursor])) == 0) {
+                ++cursor;
+            }
+            matched = cursor != field_start;
+            if (matched && !suppress) {
+                const u64 destination = arguments.NextPointer();
+                const std::size_t count = cursor - field_start;
+                if (!ExecutorCopyToGuestFileBuffer(destination, input.data() + field_start, count)) {
+                    return fail_input();
+                }
+                const char terminator = '\0';
+                if (!ExecutorCopyToGuestFileBuffer(destination + count, &terminator, 1)) {
+                    return fail_input();
+                }
+                ++result.assignments;
+            }
+        } else if (conversion == '[') {
+            bool invert = false;
+            if (format_cursor + 1 < format.size() && format[format_cursor + 1] == '^') {
+                invert = true;
+                ++format_cursor;
+            }
+            std::array<bool, 256> accepted{};
+            bool have_item = false;
+            if (format_cursor + 1 < format.size() && format[format_cursor + 1] == ']') {
+                accepted[static_cast<unsigned char>(']')] = true;
+                have_item = true;
+                ++format_cursor;
+            }
+            while (format_cursor + 1 < format.size() && format[format_cursor + 1] != ']') {
+                const unsigned char first =
+                    static_cast<unsigned char>(format[++format_cursor]);
+                if (format_cursor + 2 < format.size() && format[format_cursor + 1] == '-' &&
+                    format[format_cursor + 2] != ']') {
+                    const unsigned char last =
+                        static_cast<unsigned char>(format[format_cursor + 2]);
+                    for (unsigned value = std::min(first, last); value <= std::max(first, last);
+                         ++value) {
+                        accepted[value] = true;
+                    }
+                    format_cursor += 2;
+                } else {
+                    accepted[first] = true;
+                }
+                have_item = true;
+            }
+            if (format_cursor + 1 < format.size() && format[format_cursor + 1] == ']') {
+                ++format_cursor;
+            }
+            if (!have_item) {
+                return fail_input();
+            }
+            while (cursor < field_limit) {
+                const bool in_set = accepted[static_cast<unsigned char>(input[cursor])];
+                if (in_set == invert) {
+                    break;
+                }
+                ++cursor;
+            }
+            matched = cursor != field_start;
+            if (matched && !suppress) {
+                const u64 destination = arguments.NextPointer();
+                const std::size_t count = cursor - field_start;
+                if (!ExecutorCopyToGuestFileBuffer(destination, input.data() + field_start, count)) {
+                    return fail_input();
+                }
+                const char terminator = '\0';
+                if (!ExecutorCopyToGuestFileBuffer(destination + count, &terminator, 1)) {
+                    return fail_input();
+                }
+                ++result.assignments;
+            }
+        } else if (std::strchr("diuoxXp", conversion) != nullptr) {
+            std::string field{input.substr(cursor, field_limit - cursor)};
+            char* end = nullptr;
+            const bool signed_conversion = conversion == 'd' || conversion == 'i';
+            int base = 10;
+            if (conversion == 'i') {
+                base = 0;
+            } else if (conversion == 'o') {
+                base = 8;
+            } else if (conversion == 'x' || conversion == 'X' || conversion == 'p') {
+                base = 16;
+            }
+            errno = 0;
+            const long long signed_value = std::strtoll(field.c_str(), &end, base);
+            errno = 0;
+            const unsigned long long unsigned_value = std::strtoull(field.c_str(), &end, base);
+            const std::size_t used = static_cast<std::size_t>(end - field.c_str());
+            matched = used != 0;
+            cursor += used;
+            if (matched && !suppress) {
+                const u64 destination = arguments.NextPointer();
+                const bool stored = conversion == 'p'
+                                        ? ExecutorWriteScannedValue(
+                                              destination, static_cast<u64>(unsigned_value))
+                                        : ExecutorWriteScannedInteger(
+                                              destination, length, signed_value, unsigned_value,
+                                              signed_conversion);
+                if (!stored) {
+                    return fail_input();
+                }
+                ++result.assignments;
+            }
+        } else if (std::strchr("aAeEfFgG", conversion) != nullptr) {
+            std::string field{input.substr(cursor, field_limit - cursor)};
+            char* end = nullptr;
+            errno = 0;
+            const long double value = std::strtold(field.c_str(), &end);
+            const std::size_t used = static_cast<std::size_t>(end - field.c_str());
+            matched = used != 0;
+            cursor += used;
+            if (matched && !suppress) {
+                const u64 destination = arguments.NextPointer();
+                bool stored = false;
+                if (length == ExecutorScanLength::LongDouble) {
+                    stored = ExecutorWriteScannedValue(destination, value);
+                } else if (length == ExecutorScanLength::Long) {
+                    stored = ExecutorWriteScannedValue(destination, static_cast<double>(value));
+                } else {
+                    stored = ExecutorWriteScannedValue(destination, static_cast<float>(value));
+                }
+                if (!stored) {
+                    return fail_input();
+                }
+                ++result.assignments;
+            }
+        } else {
+            return fail_input();
+        }
+
+        if (!matched) {
+            cursor = field_start;
+            return fail_input();
+        }
+    }
+
+    result.consumed = cursor;
+    return result;
+}
+
+s64 ExecutorScanTextForFile(const std::string_view input, const std::string_view format,
+                            const u64 va_ptr, std::size_t* const consumed,
+                            bool* const input_failure, ExecutorDirectGuestVaList* direct_arguments) {
+    const ExecutorScanResult result = ExecutorScanText(input, format, va_ptr, direct_arguments);
+    if (consumed != nullptr) {
+        *consumed = result.consumed;
+    }
+    if (input_failure != nullptr) {
+        *input_failure = result.input_failure;
+    }
+    return result.assignments;
+}
+
+static s64 ExecutorLibcScanString(const u64 input_ptr, const u64 format_ptr,
+                                  const u64 va_ptr, ExecutorDirectGuestVaList* direct_arguments) {
+    if (input_ptr == 0 || format_ptr == 0) {
+        g_executor_libc_errno = EINVAL;
+        return EOF;
+    }
+    const std::string input = ExecutorReadGuestString(input_ptr, 1 << 20);
+    const std::string format = ExecutorReadGuestString(format_ptr, 1 << 16);
+    const ExecutorScanResult result = ExecutorScanText(input, format, va_ptr, direct_arguments);
+    return result.input_failure && result.assignments == 0 ? EOF : result.assignments;
+}
+
+extern "C" s64 ExecutorLibcVsscanf(const u64 input_ptr, const u64 format_ptr,
+                                    const u64 va_ptr) {
+    return ExecutorLibcScanString(input_ptr, format_ptr, va_ptr, nullptr);
+}
+
+extern "C" s64 ExecutorLibcSscanf(const u64 input_ptr, const u64 format_ptr, const u64 a2,
+                                   const u64 a3, const u64 a4, const u64 a5) {
+    ExecutorDirectGuestVaList va{};
+    const u64 va_ptr =
+        ExecutorBuildDirectGuestVaList(va, {input_ptr, format_ptr, a2, a3, a4, a5}, 16);
+    return ExecutorLibcScanString(input_ptr, format_ptr, va_ptr, &va);
+}
+
 extern "C" s64 ExecutorFiosFHReadvSync(u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
-    const u64 args[] = {a0, a1, a2, a3, a4, a5};
-    int handle_index = -1;
-    const u64 handle = ExecutorFindFiosHandleArg(args, &handle_index);
+    const u64 handle = a1;
+    const u64 iov_addr = a2;
+    const u64 iov_count = a3;
+    if (ExecutorTraceFiosEnabled()) {
+        ExecutorFiosLog("[EXECUTOR_FIOS_RAW] op=FHReadvSync args=%llx,%llx,%llx,%llx,%llx,%llx "
+                        "handle=0x%llx handleArg=1 iov=%p count=%llu",
+                        (unsigned long long)a0, (unsigned long long)a1,
+                        (unsigned long long)a2, (unsigned long long)a3,
+                        (unsigned long long)a4, (unsigned long long)a5,
+                        (unsigned long long)handle, reinterpret_cast<void*>(iov_addr),
+                        (unsigned long long)iov_count);
+    }
     std::scoped_lock lock(g_executor_fios_mutex);
     auto* file = ExecutorFindFiosFile(handle);
     if (!file || !file->fp) {
@@ -9009,43 +12092,43 @@ extern "C" s64 ExecutorFiosFHReadvSync(u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u
                         (unsigned long long)handle);
         return -1;
     }
-    for (int i = 0; i < 6; ++i) {
-        if (i == handle_index || !ExecutorAddressMapped(args[i], 16, false)) {
-            continue;
-        }
-        for (int j = 0; j < 6; ++j) {
-            if (j == i || j == handle_index || args[j] == 0 || args[j] > 128) {
-                continue;
-            }
-            u64 total = 0;
-            const long saved = std::ftell(file->fp);
-            if (ExecutorFiosTryReadvEntries(file->fp, args[i], args[j],
-                                            file->guest_path.c_str(),
-                                            static_cast<s64>(saved), &total)) {
-                const long pos_after = std::ftell(file->fp);
-                ExecutorFiosProgressLog("FHReadvSync", file,
-                                        static_cast<s64>(pos_after) - static_cast<s64>(total),
-                                        total, total, false);
-                ExecutorFiosLog("[EXECUTOR_FIOS] op=FHReadvSync handle=0x%llx guest=%s iov=%p count=%llu read=%llu result=%llu",
-                                (unsigned long long)handle, file->guest_path.c_str(),
-                                reinterpret_cast<void*>(args[i]), (unsigned long long)args[j],
-                                (unsigned long long)total, (unsigned long long)total);
-                return static_cast<s64>(total);
-            }
-            std::fseek(file->fp, saved, SEEK_SET);
-        }
+    const long offset = std::ftell(file->fp);
+    u64 requested = 0;
+    u64 actual = 0;
+    bool read_error = false;
+    if (offset < 0 || !ExecutorFiosTryReadvEntries(file->fp, iov_addr, iov_count,
+                                                   file->guest_path.c_str(),
+                                                   static_cast<s64>(offset), &requested,
+                                                   &actual, &read_error)) {
+        ExecutorFiosProgressLog("FHReadvSync", file, offset, requested, actual, true);
+        ExecutorFiosLog("[EXECUTOR_FIOS] op=FHReadvSync handle=0x%llx iov=%p count=%llu result=-1",
+                        (unsigned long long)handle, reinterpret_cast<void*>(iov_addr),
+                        (unsigned long long)iov_count);
+        return -1;
     }
-    ExecutorFiosProgressLog("FHReadvSync", file, -1, 0, 0, true);
-    ExecutorFiosLog("[EXECUTOR_FIOS] op=FHReadvSync handle=0x%llx result=-1",
-                    (unsigned long long)handle);
-    return -1;
+    ExecutorFiosProgressLog("FHReadvSync", file, offset, requested, actual, read_error);
+    ExecutorFiosLog("[EXECUTOR_FIOS] op=FHReadvSync handle=0x%llx guest=%s iov=%p count=%llu request=%llu read=%llu result=%lld",
+                    (unsigned long long)handle, file->guest_path.c_str(),
+                    reinterpret_cast<void*>(iov_addr), (unsigned long long)iov_count,
+                    (unsigned long long)requested, (unsigned long long)actual,
+                    (long long)(read_error && actual == 0 ? -1 : static_cast<s64>(actual)));
+    return read_error && actual == 0 ? -1 : static_cast<s64>(actual);
 }
 
 extern "C" s64 ExecutorFiosFHPreadvSync(u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
-    const u64 args[] = {a0, a1, a2, a3, a4, a5};
-    int handle_index = -1;
-    const u64 handle = ExecutorFindFiosHandleArg(args, &handle_index);
+    const u64 handle = a1;
+    const u64 iov_addr = a2;
+    const u64 iov_count = a3;
     const s64 offset = static_cast<s64>(a4);
+    if (ExecutorTraceFiosEnabled()) {
+        ExecutorFiosLog("[EXECUTOR_FIOS_RAW] op=FHPreadvSync args=%llx,%llx,%llx,%llx,%llx,%llx "
+                        "handle=0x%llx handleArg=1 iov=%p count=%llu offsetA4=%lld",
+                        (unsigned long long)a0, (unsigned long long)a1,
+                        (unsigned long long)a2, (unsigned long long)a3,
+                        (unsigned long long)a4, (unsigned long long)a5,
+                        (unsigned long long)handle, reinterpret_cast<void*>(iov_addr),
+                        (unsigned long long)iov_count, (long long)offset);
+    }
     std::scoped_lock lock(g_executor_fios_mutex);
     auto* file = ExecutorFindFiosFile(handle);
     if (!file || !file->fp || offset < 0) {
@@ -9054,35 +12137,32 @@ extern "C" s64 ExecutorFiosFHPreadvSync(u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, 
                         (unsigned long long)handle, (long long)offset);
         return -1;
     }
-    for (int i = 0; i < 6; ++i) {
-        if (i == handle_index || !ExecutorAddressMapped(args[i], 16, false)) {
-            continue;
-        }
-        for (int j = 0; j < 6; ++j) {
-            if (j == i || j == handle_index || args[j] == 0 || args[j] > 128) {
-                continue;
-            }
-            u64 total = 0;
-            const long saved = std::ftell(file->fp);
-            std::fseek(file->fp, static_cast<long>(offset), SEEK_SET);
-            if (ExecutorFiosTryReadvEntries(file->fp, args[i], args[j],
-                                            file->guest_path.c_str(), offset, &total)) {
-                std::fseek(file->fp, saved, SEEK_SET);
-                ExecutorFiosProgressLog("FHPreadvSync", file, offset, total, total, false);
-                ExecutorFiosLog("[EXECUTOR_FIOS] op=FHPreadvSync handle=0x%llx guest=%s offset=%lld iov=%p count=%llu read=%llu result=%llu",
-                                (unsigned long long)handle, file->guest_path.c_str(),
-                                (long long)offset, reinterpret_cast<void*>(args[i]),
-                                (unsigned long long)args[j], (unsigned long long)total,
-                                (unsigned long long)total);
-                return static_cast<s64>(total);
-            }
-            std::fseek(file->fp, saved, SEEK_SET);
-        }
+    const long saved = std::ftell(file->fp);
+    if (saved < 0 || std::fseek(file->fp, static_cast<long>(offset), SEEK_SET) != 0) {
+        ExecutorFiosProgressLog("FHPreadvSync", file, offset, 0, 0, true);
+        return -1;
     }
-    ExecutorFiosProgressLog("FHPreadvSync", file, offset, 0, 0, true);
-    ExecutorFiosLog("[EXECUTOR_FIOS] op=FHPreadvSync handle=0x%llx offset=%lld result=-1",
-                    (unsigned long long)handle, (long long)offset);
-    return -1;
+    u64 requested = 0;
+    u64 actual = 0;
+    bool read_error = false;
+    const bool valid = ExecutorFiosTryReadvEntries(file->fp, iov_addr, iov_count,
+                                                   file->guest_path.c_str(), offset,
+                                                   &requested, &actual, &read_error);
+    const bool restore_error = std::fseek(file->fp, saved, SEEK_SET) != 0;
+    if (!valid || restore_error) {
+        ExecutorFiosProgressLog("FHPreadvSync", file, offset, requested, actual, true);
+        ExecutorFiosLog("[EXECUTOR_FIOS] op=FHPreadvSync handle=0x%llx offset=%lld iov=%p count=%llu result=-1",
+                        (unsigned long long)handle, (long long)offset,
+                        reinterpret_cast<void*>(iov_addr), (unsigned long long)iov_count);
+        return -1;
+    }
+    ExecutorFiosProgressLog("FHPreadvSync", file, offset, requested, actual, read_error);
+    ExecutorFiosLog("[EXECUTOR_FIOS] op=FHPreadvSync handle=0x%llx guest=%s offset=%lld iov=%p count=%llu request=%llu read=%llu result=%lld",
+                    (unsigned long long)handle, file->guest_path.c_str(), (long long)offset,
+                    reinterpret_cast<void*>(iov_addr), (unsigned long long)iov_count,
+                    (unsigned long long)requested, (unsigned long long)actual,
+                    (long long)(read_error && actual == 0 ? -1 : static_cast<s64>(actual)));
+    return read_error && actual == 0 ? -1 : static_cast<s64>(actual);
 }
 
 extern "C" s64 ExecutorFiosOpImmediateDone(u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5) {
@@ -9160,24 +12240,365 @@ extern "C" s64 ExecutorFiosWriteOrTruncateNoop(u64 a0, u64 a1, u64 a2, u64 a3, u
 
 }
 
+template <typename Fn>
+void RegisterExecutorStubOverrideAbi(const char* name, const u64 address) {
+    RegisterAndroidX64TypedHleTarget(name, address, static_cast<Fn>(nullptr));
+}
+
 struct ExecutorStubOverride {
     const char* nid;
     const char* name;
     u64 address;
+    void (*register_abi)(const char*, u64);
+
+    template <typename Fn>
+    ExecutorStubOverride(const char* nid_, const char* name_, Fn function)
+        : nid(nid_), name(name_), address(reinterpret_cast<u64>(function)),
+          register_abi(&RegisterExecutorStubOverrideAbi<Fn>) {}
 };
 
 bool ExecutorUseRealLibcAlloc();
 bool IsLibcAllocFamilyNid(const char* nid);
 
+const auto& GetExecutorStubOverrides() {
+    static const ExecutorStubOverride overrides[] = {
+        {"3GPpjQdAMTw", "__cxa_guard_acquire", &ExecutorCxaGuardAcquire},
+        {"9rAeANT2tyE", "__cxa_guard_release", &ExecutorCxaGuardRelease},
+        {"2emaaluWzUw", "__cxa_guard_abort", &ExecutorCxaGuardAbort},
+        {"sqWytnhYdEg", "std::ios_base::Init::Init()",
+         &ExecutorCppStaticInitNoop},
+        {"bTQcNwRc8hE", "std::ios_base::Init::Init()",
+         &ExecutorCppStaticInitNoop},
+        {"-Bl9-SZ2noc", "std::_Winit::_Winit()",
+         &ExecutorCppStaticInitNoop},
+        {"57mMrw0l-40", "std::_Winit::_Winit()",
+         &ExecutorCppStaticInitNoop},
+        {"kxXCvcat1cM", "std::ios_base::Init::~Init()",
+         &ExecutorCppStaticDtorNoop},
+        {"bxLH5WHgMBY", "std::ios_base::Init::~Init()",
+         &ExecutorCppStaticDtorNoop},
+        {"Uw3OTZFPNt4", "std::_Winit::~_Winit()",
+         &ExecutorCppStaticDtorNoop},
+        {"2yOarodWACE", "std::_Winit::~_Winit()",
+         &ExecutorCppStaticDtorNoop},
+        {"kALvdgEv5ME", "_Locksyslock", &ExecutorLibcLocksyslock},
+        {"9nf8joUTSaQ", "_Unlocksyslock", &ExecutorLibcUnlocksyslock},
+        {"tsvEmnenz48", "__cxa_atexit", &ExecutorCxaAtexit},
+        {"wadT3QBCGY0", "sceKeyboardInit", &ExecutorSceKeyboardInit},
+        {"HJ+KnEHcaxI", "sceKeyboardOpen", &ExecutorSceKeyboardOpen},
+        {"6HpE68bzX6M", "sceKeyboardReadState", &ExecutorSceKeyboardReadState},
+        {"yO9JwdRhtSA", "sceKeyboardGetKey2Char",
+         &ExecutorSceKeyboardGetKey2Char},
+        {"wAKZ-det+yo", "sceFiosInitialize", &ExecutorFiosInitialize},
+        {"3HAgZPl1v+4", "sceFiosTerminate", &ExecutorFiosTerminate},
+        {"lgITuBsRo2o", "sceFiosIOFilterAdd", &ExecutorFiosNoop},
+        {"UUriaXy7G90", "sceFiosArchiveGetMountBufferSizeSync",
+         &ExecutorFiosArchiveGetMountBufferSizeSync},
+        {"xutLbQdqyb4", "sceFiosArchiveMountSync",
+         &ExecutorFiosArchiveMountSync},
+        {"zF8-CRvRXnM", "sceFiosFileGetSizeSync",
+         &ExecutorFiosFileGetSizeSync},
+        {"b44anV2D7K0", "sceFiosFHOpenSync", &ExecutorFiosFHOpenSync},
+        {"w13Ojm7ON9o", "sceFiosFHOpenWithModeSync",
+         &ExecutorFiosFHOpenWithModeSync},
+        {"xReSebwKApA", "sceFiosFHSeek", &ExecutorFiosFHSeek},
+        {"FdjoqFQOlt0", "sceFiosFHGetSize", &ExecutorFiosFHGetSize},
+        {"MrRFrdgpsx8", "sceFiosFHTell", &ExecutorFiosFHTell},
+        {"EzzSJz6yuMc", "sceFiosFHSyncSync", &ExecutorFiosFHSyncSync},
+        {"AOujSGqU+ms", "sceFiosFHCloseSync", &ExecutorFiosFHCloseSync},
+        {"Bn2ZF4ZjeuQ", "sceFiosFHReadSync", &ExecutorFiosFHReadSync},
+        {"ltWdd+agvD0", "sceFiosFHReadvSync", &ExecutorFiosFHReadvSync},
+        {"2m9+Opco-hk", "sceFiosFHPreadSync", &ExecutorFiosFHPreadSync},
+        {"OHl4kz+OCws", "sceFiosFHPreadvSync",
+         &ExecutorFiosFHPreadvSync},
+        {"kVMxSiYD6tc", "sceFiosFileReadSync",
+         &ExecutorFiosFileReadSync},
+        {"YlKCkfJL+Y8", "sceFiosFileRead", &ExecutorFiosFileRead},
+        {"SnoQQWnGK9I", "sceFiosOpWait", &ExecutorFiosOpWait},
+        {"2wvqS7Odb6M", "sceFiosOpSyncWait",
+         &ExecutorFiosOpWait},
+        {"X+7rIfY97Ps", "sceFiosOpGetError",
+         &ExecutorFiosOpGetError},
+        {"bfgo2Otmqz0", "sceFiosOpIsDone", &ExecutorFiosOpIsDone},
+        {"+FRvKknUj1I", "sceFiosOpGetActualCount",
+         &ExecutorFiosOpGetActualCount},
+        {"Kl-TbrDU9YM", "sceFiosFHWriteSync", &ExecutorFiosWriteOrTruncateNoop},
+        {"gMcfOtHW6zk", "sceFiosFHPwriteSync",
+         &ExecutorFiosWriteOrTruncateNoop},
+        {"gRA2pp3a1-k", "sceFiosFileTruncateSync",
+         &ExecutorFiosWriteOrTruncateNoop},
+        {"NwOHMRM2Ppw", "sceFiosFileExistsSync",
+         &ExecutorFiosFileExistsSync},
+        {"-hn1tcVHq5Q", "sceLibcMspaceCreate", &ExecutorMspaceCreate},
+        {"pi90NsG3zPA", "sceLibcMspaceCreateForMonoMutex",
+         &ExecutorMspaceCreate},
+        {"W6SiVSiCDtI", "sceLibcMspaceDestroy", &ExecutorMspaceDestroy},
+        {"OJjm-QOIHlI", "sceLibcMspaceMalloc", &ExecutorMspaceMalloc},
+        {"LYo3GhIlB38", "sceLibcMspaceCalloc", &ExecutorMspaceCalloc},
+        {"gigoVHZvVPE", "sceLibcMspaceRealloc", &ExecutorMspaceRealloc},
+        {"xLXHyF8De0c", "_sceLibcMspaceRealloc", &ExecutorMspaceRealloc},
+        {"Vla-Z+eXlxo", "sceLibcMspaceFree", &ExecutorMspaceFree},
+        {"iF1iQHzxBJU", "sceLibcMspaceMemalign", &ExecutorMspaceMemalign},
+        {"ljkqMcC4-mk", "sceLibcMspaceAlignedAlloc",
+         &ExecutorMspaceAlignedAlloc},
+        {"qWESlyXMI3E", "sceLibcMspacePosixMemalign",
+         &ExecutorMspacePosixMemalign},
+        {"fEoW6BJsPt4", "sceLibcMspaceMallocUsableSize",
+         &ExecutorMspaceMallocUsableSize},
+        {"k04jLXu3+Ic", "sceLibcMspaceMallocStatsFast",
+         &ExecutorMspaceNoopStats},
+        {"mfHdJTIvhuo", "sceLibcMspaceMallocStats",
+         &ExecutorMspaceNoopStats},
+        {"pzUa7KEoydw", "sceLibcMspaceIsHeapEmpty",
+         &ExecutorMspaceIsHeapEmpty},
+        {"gvqHvbjlHzA", "sceLibcMspaceGetFooterValue",
+         &ExecutorMspaceFooterValue},
+        {"ssIzVl7hH8g", "mspace_malloc", &ExecutorMspaceMalloc},
+        {"ctoQMlFaZ-M", "mspace_calloc", &ExecutorMspaceCalloc},
+        {"yP1IuW1xeIk", "mspace_realloc", &ExecutorMspaceRealloc},
+        {"o2waU9UJw9E", "mspace_free", &ExecutorMspaceFree},
+        {"MEE4xlWGmaY", "mspace_memalign", &ExecutorMspaceMemalign},
+        {"G1C+IzPmhc0", "mspace_lock", &ExecutorMspaceLock},
+        {"+ewEHVkVfcU", "mspace_unlock", &ExecutorMspaceUnlock},
+        {"1HBNVdBWQVk", "_sceLibcMspaceLock", &ExecutorMspaceLock},
+        {"NewD1IkVMeU", "_sceLibcMspaceUnlock", &ExecutorMspaceUnlock},
+        {"HHKtLpzPl4A", "mspace_reallocalign", &ExecutorMspaceReallocalign},
+        {"KfKBG2h2KdM", "_sceLibcMspaceReallocalign",
+         &ExecutorMspaceReallocalign},
+        {"p6lrRW8-MLY", "sceLibcMspaceReallocalign",
+         &ExecutorMspaceReallocalign},
+        {"ZgbOkbpXeqI", "mspace_posix_memalign",
+         &ExecutorMspacePosixMemalign},
+        {"EJZBym9sZQ0", "mspace_malloc_usable_size",
+         &ExecutorMspaceMallocUsableSize},
+        {"LDfSNfOIwFI", "mspace_malloc_stats", &ExecutorMspaceNoopStats},
+        {"Tp3xgPS3Uwc", "mspace_trim", &ExecutorMspaceNoopTrim},
+        {"QuZzFJD5Hrw", "sceLibcPafMspaceMalloc",
+         &ExecutorMspaceMalloc},
+        {"-lZdT34nAAE", "sceLibcPafMspaceCalloc",
+         &ExecutorMspaceCalloc},
+        {"u32UXVridxQ", "sceLibcPafMspaceRealloc",
+         &ExecutorMspaceRealloc},
+        {"9mMuuhXMwqQ", "sceLibcPafMspaceFree", &ExecutorMspaceFree},
+        {"PKJcFUfhKtw", "sceLibcPafMspaceMemalign",
+         &ExecutorMspaceMemalign},
+        {"7hOUKGcT6jM", "sceLibcPafMspacePosixMemalign",
+         &ExecutorMspacePosixMemalign},
+        {"6JcY5RDA4jY", "sceLibcPafMspaceMallocUsableSize",
+         &ExecutorMspaceMallocUsableSize},
+        {"OmG3YPCBLJs", "sceLibcPafMspaceMallocStatsFast",
+         &ExecutorMspaceNoopStats},
+        {"mO8NB8whKy8", "sceLibcPafMspaceMallocStats",
+         &ExecutorMspaceNoopStats},
+        {"htdTOnMxDbQ", "sceLibcPafMspaceIsHeapEmpty",
+         &ExecutorMspaceIsHeapEmpty},
+        {"kv4kgdjswN0", "sceLibcPafMspaceGetFooterValue",
+         &ExecutorMspaceFooterValue},
+        {"4h3fLdA8LHw", "coil_mspace_malloc",
+         &ExecutorMspaceMalloc},
+        {"6AZDjebK-v8", "coil_mspace_calloc",
+         &ExecutorMspaceCalloc},
+        {"dQhl7bw-umE", "coil_mspace_free", &ExecutorMspaceFree},
+        {"gQX+4GDQjpM", "malloc", &ExecutorLibcMalloc},
+        {"4GN2t+VJdx8", "_malloc", &ExecutorLibcMalloc},
+        {"4-GxiotYTWo", "_sceLibcMalloc", &ExecutorLibcMalloc},
+        {"fJnpuVVBbKk", "_Znwm", &ExecutorLibcMalloc},
+        {"hdm0YfMa7TQ", "_Znam", &ExecutorLibcMalloc},
+        {"ryUxD-60bKM", "_ZnwmRKSt9nothrow_t", &ExecutorLibcMalloc},
+        {"Jh5qUcwiSEk", "_ZnamRKSt9nothrow_t", &ExecutorLibcMalloc},
+        {"z+P+xCnWLBk", "_ZdlPv", &ExecutorLibcFree},
+        {"MLWl90SFWNE", "_ZdaPv", &ExecutorLibcFree},
+        {"lYDzBVE5mZs", "_ZdlPvm", &ExecutorLibcFree},
+        {"FOt55ZNaVJk", "_ZdaPvm", &ExecutorLibcFree},
+        {"McsGnqV6yRE", "_ZdlPvRKSt9nothrow_t", &ExecutorLibcFree},
+        {"m-fSo3EbxNA", "_ZdaPvRKSt9nothrow_t", &ExecutorLibcFree},
+        {"bZx+FFSlkUM", "_ZdlPvSt11align_val_t", &ExecutorLibcFree},
+        {"v09ZcAhZzSc", "_ZdaPvSt11align_val_t", &ExecutorLibcFree},
+        {"nwujzxOPXzQ", "_ZdlPvmSt11align_val_t", &ExecutorLibcFree},
+        {"Y1RR+IQy6Pg", "_ZdaPvmSt11align_val_t", &ExecutorLibcFree},
+        {"Dt9kllUFXS0", "_ZdlPvSt11align_val_tRKSt9nothrow_t",
+         &ExecutorLibcFree},
+        {"dH3ucvQhfSY", "_ZdaPvSt11align_val_tRKSt9nothrow_t",
+         &ExecutorLibcFree},
+        {"2X5agFjKxMc", "calloc", &ExecutorLibcCalloc},
+        {"mFBxBLtfT6Q", "_calloc", &ExecutorLibcCalloc},
+        {"hIkkDt5bctc", "_sceLibcCalloc", &ExecutorLibcCalloc},
+        {"Y7aJ1uydPMo", "realloc", &ExecutorLibcRealloc},
+        {"FPxZe+7sKPI", "_realloc", &ExecutorLibcRealloc},
+        {"SapHB+u0OPE", "_sceLibcRealloc", &ExecutorLibcRealloc},
+        {"OGybVuPAhAY", "reallocalign", &ExecutorLibcReallocalign},
+        {"yFs8CcUN6CU", "internal_reallocalign",
+         &ExecutorLibcReallocalign},
+        {"tIhsqj0qsFE", "free", &ExecutorLibcFree},
+        {"fjbBk89tXmQ", "_free", &ExecutorLibcFree},
+        {"OONgpXDsjFI", "_sceLibcFree", &ExecutorLibcFree},
+        {"Q3VBxCXhUHs", "memcpy", &ExecutorLibcMemcpy},
+        {"+P6FRGH4LfA", "memmove", &ExecutorLibcMemmove},
+        {"8zTFvBIAIN8", "memset", &ExecutorLibcMemset},
+        {"Ujf3KzMvRmI", "memalign", &ExecutorLibcMemalign},
+        {"dQumQIBx1Iw", "_memalign", &ExecutorLibcMemalign},
+        {"cVSk9y8URbc", "posix_memalign", &ExecutorLibcPosixMemalign},
+        {"nNkYCQIDb+4", "_posix_memalign", &ExecutorLibcPosixMemalign},
+        {"2Btkg8k24Zg", "aligned_alloc", &ExecutorLibcMemalign},
+        {"FoARlup+lmg", "_malloc_usable_size",
+         &ExecutorLibcMallocUsableSize},
+        {"NDcSfcYZRC8", "malloc_usable_size",
+         &ExecutorLibcMallocUsableSize},
+        {"qjBlw2cVMAM", "vasprintf", &ExecutorLibcVasprintf},
+        {"Q2V+iqvjgC0", "vsnprintf", &ExecutorLibcVsnprintf},
+        {"hcuQgD53UxM", "printf", &ExecutorLibcPrintf},
+        {"GMpvxPFW924", "vprintf", &ExecutorLibcVprintf},
+        {"wLlFkwG9UcQ", "time", &ExecutorLibcTime},
+        {"hHlZQUnlxSM", "getrusage", &ExecutorKernelGetrusage},
+        {"jbz9I9vkqkk", "vsprintf", &ExecutorLibcVsprintf},
+        {"eLdDw6l0-bU", "snprintf", &ExecutorLibcSnprintf},
+        {"XPrn0-EWJu4", "g_snprintf", &ExecutorLibcSnprintf},
+        {"xYY8intnuPs", "monoeg_g_snprintf", &ExecutorLibcSnprintf},
+        {"tcVi5SivF7Q", "sprintf", &ExecutorLibcSprintf},
+        {"fffwELXNVFA", "fprintf", &ExecutorLibcFprintf},
+        {"pDBDcY6uLSA", "vfprintf", &ExecutorLibcVfprintf},
+        {"1Pk0qZQGeWo", "sscanf", &ExecutorLibcSscanf},
+        {"lckWSkHDBrY", "vfscanf", &ExecutorLibcVfscanf},
+        {"npLpPTaSuHg", "fscanf", &ExecutorLibcFscanf},
+        {"xeYO4u7uyJ0", "fopen", &ExecutorLibcFopen},
+        {"uodLYyUip20", "fclose", &ExecutorLibcFclose},
+        {"lbB+UlZqVG0", "fread", &ExecutorLibcFread},
+        {"KdP-nULpuGw", "fgets", &ExecutorLibcFgets},
+        {"MpxhMh8QFro", "fwrite", &ExecutorLibcFwrite},
+        {"QrZZdJ8XsX0", "fputs", &ExecutorLibcFputs},
+        {"MUjC4lbHrK4", "fflush", &ExecutorLibcFflush},
+        {"E1iwBYkG3CM", "__fflush", &ExecutorLibcFflush},
+        {"rQFVBXp-Cxg", "fseek", &ExecutorLibcFseek},
+        {"pkYiKw09PRA", "fseek", &ExecutorLibcFseek},
+        {"Qazy8LmXTvw", "ftell", &ExecutorLibcFtell},
+        {"5qP1iVQkdck", "ftell", &ExecutorLibcFtell},
+        {"3QIPIh-GDjw", "rewind", &ExecutorLibcRewind},
+        {"7PkSz+qnTto", "fsetpos", &ExecutorLibcFsetpos},
+        {"SHlt7EhOtqA", "fgetpos", &ExecutorLibcFgetpos},
+        {"8Q60JLJ6Rv4", "getc", &ExecutorLibcGetc},
+        {"AEuF3F2f8TA", "fgetc", &ExecutorLibcGetc},
+        {"-LFO7jhD5CE", "ungetc", &ExecutorLibcUngetc},
+        {"LxcEU+ICu8U", "feof", &ExecutorLibcFeof},
+        {"NuydofHcR1w", "feof", &ExecutorLibcFeof},
+        {"AHxyhN96dy4", "ferror", &ExecutorLibcFerror},
+        {"yxbGzBQC5xA", "ferror_unlocked", &ExecutorLibcFerror},
+        {"St9nbxSoezk", "clearerr", &ExecutorLibcClearerr},
+        {"NL836gOLANs", "fopen_s", &ExecutorLibcFopenS},
+        {"9BcDykPmo1I", "__error", &ExecutorLibcError},
+        {"j4ViWNHEgww", "strlen", &ExecutorLibcStrlen},
+        {"g7zzzLDYGw0", "strdup", &ExecutorLibcStrdup},
+        {"QxmSHBCuKTk", "strtoul", &ExecutorLibcStrtoull},
+        {"5OqszGpy7Mg", "strtoull", &ExecutorLibcStrtoull},
+        {"mXlxhmLNMPg", "strtol", &ExecutorLibcStrtoll},
+        {"VOBg+iNwB-4", "strtoll", &ExecutorLibcStrtoll},
+        {"zlfEH8FmyUA", "_Stoul", &ExecutorLibcStoul},
+        {"YDnLaav6W6Q", "_Stoulx", &ExecutorLibcStoul},
+        {"q+9E0X3aWpU", "_Stoull", &ExecutorLibcStoull},
+        {"pSpDCDyxkaY", "_Stoullx", &ExecutorLibcStoull},
+        {"Ecwid6wJMhY", "_Stolx", &ExecutorLibcStol},
+        {"7pNKcscKrf8", "_Stoll", &ExecutorLibcStoll},
+        {"mOnfZ5aNDQE", "_Stollx", &ExecutorLibcStoll},
+        {"kiZSXIWd9vg", "strcpy", &ExecutorLibcStrcpy},
+        {"6sJWiWSRuqk", "strncpy", &ExecutorLibcStrncpy},
+        {"SfQIZcqvvms", "strlcpy", &ExecutorLibcStrlcpy},
+        {"kMXQ-OVHLrY", "g_strlcpy", &ExecutorLibcStrlcpy},
+        {"s0v1hj9ip3A", "monoeg_g_strlcpy", &ExecutorLibcStrlcpy},
+        {"Ls4tzzhimqQ", "strcat", &ExecutorLibcStrcat},
+        {"ByfjUZsWiyg", "strlcat", &ExecutorLibcStrlcat},
+        {"kHg45qPC6f0", "strncat", &ExecutorLibcStrncat},
+        {"DfivPArhucg", "memcmp", &ExecutorLibcMemcmp},
+        {"NesIgTmfF0Q", "bsearch", &ExecutorLibcBsearch},
+        {"Ovb2dSJOAuE", "strcmp", &ExecutorLibcStrcmp},
+        {"aesyjrHVWy4", "strncmp", &ExecutorLibcStrncmp},
+        {"oVkZ8W8-Q8A", "strtok", &ExecutorLibcStrtok},
+        {"enqPGLfmVNU", "strtok_r", &ExecutorLibcStrtokR},
+        {"-vXEQdRADLI", "strtok_s", &ExecutorLibcStrtokS},
+        {"viiwFMaNamA", "strstr", &ExecutorLibcStrstr},
+        {"smbQukfxYJM", "getenv", &ExecutorLibcGetenv},
+        {"5FdejCVZfZs", "__wrap_getenv", &ExecutorLibcGetenv},
+        {"iHFQ4ROnqJ8", "g_getenv", &ExecutorLibcGetenv},
+        {"n-IyBYJNbQ0", "monoeg_g_getenv", &ExecutorLibcGetenv},
+        {"M4YYbSFfJ8g", "setenv", &ExecutorLibcSetenv},
+        {"GM3gnBK6qP0", "g_setenv", &ExecutorLibcSetenv},
+        {"4uYhaXaveRc", "monoeg_g_setenv", &ExecutorLibcSetenv},
+        {"CRJcH8CnPSI", "unsetenv", &ExecutorLibcUnsetenv},
+        {"oJ+sgVai4po", "g_unsetenv", &ExecutorLibcUnsetenv},
+        {"4+Y0-XRlarQ", "monoeg_g_unsetenv", &ExecutorLibcUnsetenv},
+        {"iJbG4E+cTL4", "png_malloc", &ExecutorPngMalloc},
+        {"e4j-rkRbvNw", "png_calloc", &ExecutorPngCalloc},
+        {"Ofz1AcKLESA", "png_free", &ExecutorPngFree},
+        {"gC2k54oPeFY", "png_malloc_default", &ExecutorPngMalloc},
+        {"+TF60FmY-hk", "png_free_default", &ExecutorPngFree},
+        {"CC-BLMBu9-I", "malloc_stats", &ExecutorMallocNoopStats},
+        {"K90PVQAEb6g", "_malloc_stats", &ExecutorMallocNoopStats},
+        {"KuOuD58hqn4", "malloc_stats_fast", &ExecutorMallocNoopStats},
+        {"JtiEJNQyI2o", "_malloc_stats_fast", &ExecutorMallocNoopStats},
+        {"L1SBTkC+Cvw", "abort", &ExecutorAbort},
+        {"W0xkN0+ZkCE", "kill", &ExecutorKill},
+        {"0t0-MxQNwK4", "raise", &ExecutorRaise},
+        {"2wDzNZ9oKro", "coil_raise", &ExecutorRaise},
+        {"JZKw5+Wrnaw", "pthread_sigmask", &ExecutorPthreadSigmask},
+        {"ay3uROQAc5A", "opendir", &ExecutorOpendir},
+        {"KOy7MeQ7OAU", "__opendir2", &ExecutorOpendir2},
+        {"lybyyKtP54c", "readdir", &ExecutorReaddir},
+        {"J0kng1yac3M", "readdir_r", &ExecutorReaddirR},
+        {"XepdqehVYe4", "closedir", &ExecutorClosedir},
+        {"540lotO7oHE", "sceAppInstUtilInitialize",
+         &ExecutorAppInstUtilInitialize},
+        {"kLLazhNh6d4", "sceAppInstUtilTerminate",
+         &ExecutorAppInstUtilTerminate},
+        {"fAG-kjDm-io", "sceAppInstUtilGetTitleIdFromPkg",
+         &ExecutorAppInstUtilGetTitleIdFromPkg},
+        {"kUT4RpxclMQ", "sceAppInstUtilAppExists",
+         &ExecutorAppInstUtilAppExists},
+        {"Sx4TTyrQccE", "sceAppInstUtilAppUnInstall",
+         &ExecutorAppInstUtilAppUnInstall},
+        {"joyu2ZxJvZY", "sceAppInstUtilAppPrepareOverwritePkg",
+         &ExecutorAppInstUtilAppPrepareOverwritePkg},
+        {"PFfR4JFlCAM", "sceAppInstUtilGetPrimaryAppSlot",
+         &ExecutorAppInstUtilGetPrimaryAppSlot},
+        {"bpLyMf0oVwQ", "sceAppInstUtilAppInstallPkg",
+         &ExecutorAppInstUtilAppInstallPkg},
+        {"WQbIW7cm-Bc", "sceBgftServiceInit",
+         &ExecutorBgftServiceInit},
+        {"8P9BlyDO4xE", "sceBgftServiceTerm",
+         &ExecutorBgftServiceTerm},
+        {"nd+0DEOC68A", "sceBgftServiceIntDownloadRegisterTaskByStorageEx",
+         &ExecutorBgftRegisterTaskByStorageEx},
+        {"9pyartiGi-o", "sceBgftServiceDownloadStartTask",
+         &ExecutorBgftServiceDownloadStartTask},
+        {"Q7qj97IDGtU", "sceBgftServiceDownloadStartTaskAll",
+         &ExecutorBgftServiceDownloadStartTaskAll},
+        {"vSjGf4cBpmU", "sceBgftServiceDownloadGetProgress",
+         &ExecutorBgftServiceDownloadGetProgress},
+        {"DDHG1a6+3q0", "roundf", &::roundf},
+        {"mKhVDmYciWA", "floorf", &::floorf},
+        {"GAUuLKGhsCw", "ceilf", &::ceilf},
+        {"Vo8rvWtZw3g", "truncf", &::truncf},
+        {"fmT2cjPoWBs", "fabsf", &::fabsf},
+        {"Q+xU11-h0xQ", "sqrtf", &::sqrtf},
+        {"Q4rRL34CEeE", "sinf", &::sinf},
+        {"-P6FNMzk2Kc", "cosf", &::cosf},
+        {"H8ya2H00jbI", "sin", static_cast<double (*)(double)>(&::sin)},
+        {"2WE3BTYVwKM", "cos", static_cast<double (*)(double)>(&::cos)},
+        {"T7uyNqP7vQA", "tan", static_cast<double (*)(double)>(&::tan)},
+        {"nlaojL9hDtA", "round", static_cast<double (*)(double)>(&::round)},
+        {"mpcTgMzhUY8", "floor", static_cast<double (*)(double)>(&::floor)},
+        {"gacfOmO8hNs", "ceil", static_cast<double (*)(double)>(&::ceil)},
+        {"MXRNWnosNlM", "sqrt", static_cast<double (*)(double)>(&::sqrt)},
+    };
+    return overrides;
+}
+
 const ExecutorStubOverride* FindExecutorStubOverride(const char* nid) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (ExecutorUseRealLibcAlloc() && IsLibcAllocFamilyNid(nid)) {
         return nullptr;
     }
     if (std::getenv("EXECUTOR_LIVE_SWAP_LIBC_COMPARE_NIDS")) {
         static const ExecutorStubOverride swapped_compare_overrides[] = {
-            {"Ovb2dSJOAuE", "strncmp", reinterpret_cast<u64>(&ExecutorLibcStrncmp)},
-            {"aesyjrHVWy4", "strcmp", reinterpret_cast<u64>(&ExecutorLibcStrcmp)},
+            {"Ovb2dSJOAuE", "strncmp", &ExecutorLibcStrncmp},
+            {"aesyjrHVWy4", "strcmp", &ExecutorLibcStrcmp},
         };
         for (const auto& override : swapped_compare_overrides) {
             if (std::strcmp(override.nid, nid) == 0) {
@@ -9186,325 +12607,7 @@ const ExecutorStubOverride* FindExecutorStubOverride(const char* nid) {
         }
     }
 #endif
-    static const ExecutorStubOverride overrides[] = {
-        {"3GPpjQdAMTw", "__cxa_guard_acquire", reinterpret_cast<u64>(&ExecutorCxaGuardAcquire)},
-        {"9rAeANT2tyE", "__cxa_guard_release", reinterpret_cast<u64>(&ExecutorCxaGuardRelease)},
-        {"2emaaluWzUw", "__cxa_guard_abort", reinterpret_cast<u64>(&ExecutorCxaGuardAbort)},
-        {"sqWytnhYdEg", "std::ios_base::Init::Init()",
-         reinterpret_cast<u64>(&ExecutorCppStaticInitNoop)},
-        {"bTQcNwRc8hE", "std::ios_base::Init::Init()",
-         reinterpret_cast<u64>(&ExecutorCppStaticInitNoop)},
-        {"-Bl9-SZ2noc", "std::_Winit::_Winit()",
-         reinterpret_cast<u64>(&ExecutorCppStaticInitNoop)},
-        {"57mMrw0l-40", "std::_Winit::_Winit()",
-         reinterpret_cast<u64>(&ExecutorCppStaticInitNoop)},
-        {"kxXCvcat1cM", "std::ios_base::Init::~Init()",
-         reinterpret_cast<u64>(&ExecutorCppStaticDtorNoop)},
-        {"bxLH5WHgMBY", "std::ios_base::Init::~Init()",
-         reinterpret_cast<u64>(&ExecutorCppStaticDtorNoop)},
-        {"Uw3OTZFPNt4", "std::_Winit::~_Winit()",
-         reinterpret_cast<u64>(&ExecutorCppStaticDtorNoop)},
-        {"2yOarodWACE", "std::_Winit::~_Winit()",
-         reinterpret_cast<u64>(&ExecutorCppStaticDtorNoop)},
-        {"kALvdgEv5ME", "_Locksyslock", reinterpret_cast<u64>(&ExecutorLibcLocksyslock)},
-        {"9nf8joUTSaQ", "_Unlocksyslock", reinterpret_cast<u64>(&ExecutorLibcUnlocksyslock)},
-        {"tsvEmnenz48", "__cxa_atexit", reinterpret_cast<u64>(&ExecutorCxaAtexit)},
-        {"wadT3QBCGY0", "sceKeyboardInit", reinterpret_cast<u64>(&ExecutorSceKeyboardInit)},
-        {"HJ+KnEHcaxI", "sceKeyboardOpen", reinterpret_cast<u64>(&ExecutorSceKeyboardOpen)},
-        {"6HpE68bzX6M", "sceKeyboardReadState", reinterpret_cast<u64>(&ExecutorSceKeyboardReadState)},
-        {"yO9JwdRhtSA", "sceKeyboardGetKey2Char",
-         reinterpret_cast<u64>(&ExecutorSceKeyboardGetKey2Char)},
-        {"wAKZ-det+yo", "sceFiosInitialize", reinterpret_cast<u64>(&ExecutorFiosInitialize)},
-        {"3HAgZPl1v+4", "sceFiosTerminate", reinterpret_cast<u64>(&ExecutorFiosTerminate)},
-        {"lgITuBsRo2o", "sceFiosIOFilterAdd", reinterpret_cast<u64>(&ExecutorFiosNoop)},
-        {"UUriaXy7G90", "sceFiosArchiveGetMountBufferSizeSync",
-         reinterpret_cast<u64>(&ExecutorFiosArchiveGetMountBufferSizeSync)},
-        {"xutLbQdqyb4", "sceFiosArchiveMountSync",
-         reinterpret_cast<u64>(&ExecutorFiosArchiveMountSync)},
-        {"zF8-CRvRXnM", "sceFiosFileGetSizeSync",
-         reinterpret_cast<u64>(&ExecutorFiosFileGetSizeSync)},
-        {"b44anV2D7K0", "sceFiosFHOpenSync", reinterpret_cast<u64>(&ExecutorFiosFHOpenSync)},
-        {"w13Ojm7ON9o", "sceFiosFHOpenWithModeSync",
-         reinterpret_cast<u64>(&ExecutorFiosFHOpenWithModeSync)},
-        {"xReSebwKApA", "sceFiosFHSeek", reinterpret_cast<u64>(&ExecutorFiosFHSeek)},
-        {"FdjoqFQOlt0", "sceFiosFHGetSize", reinterpret_cast<u64>(&ExecutorFiosFHGetSize)},
-        {"MrRFrdgpsx8", "sceFiosFHTell", reinterpret_cast<u64>(&ExecutorFiosFHTell)},
-        {"EzzSJz6yuMc", "sceFiosFHSyncSync", reinterpret_cast<u64>(&ExecutorFiosFHSyncSync)},
-        {"AOujSGqU+ms", "sceFiosFHCloseSync", reinterpret_cast<u64>(&ExecutorFiosFHCloseSync)},
-        {"Bn2ZF4ZjeuQ", "sceFiosFHReadSync", reinterpret_cast<u64>(&ExecutorFiosFHReadSync)},
-        {"ltWdd+agvD0", "sceFiosFHReadvSync", reinterpret_cast<u64>(&ExecutorFiosFHReadvSync)},
-        {"2m9+Opco-hk", "sceFiosFHPreadSync", reinterpret_cast<u64>(&ExecutorFiosFHPreadSync)},
-        {"OHl4kz+OCws", "sceFiosFHPreadvSync",
-         reinterpret_cast<u64>(&ExecutorFiosFHPreadvSync)},
-        {"kVMxSiYD6tc", "sceFiosFileReadSync",
-         reinterpret_cast<u64>(&ExecutorFiosFileReadSync)},
-        {"YlKCkfJL+Y8", "sceFiosFileRead", reinterpret_cast<u64>(&ExecutorFiosFileRead)},
-        {"SnoQQWnGK9I", "sceFiosOpWait", reinterpret_cast<u64>(&ExecutorFiosOpWait)},
-        {"2wvqS7Odb6M", "sceFiosOpSyncWait",
-         reinterpret_cast<u64>(&ExecutorFiosOpWait)},
-        {"X+7rIfY97Ps", "sceFiosOpGetError",
-         reinterpret_cast<u64>(&ExecutorFiosOpGetError)},
-        {"bfgo2Otmqz0", "sceFiosOpIsDone", reinterpret_cast<u64>(&ExecutorFiosOpIsDone)},
-        {"+FRvKknUj1I", "sceFiosOpGetActualCount",
-         reinterpret_cast<u64>(&ExecutorFiosOpGetActualCount)},
-        {"Kl-TbrDU9YM", "sceFiosFHWriteSync", reinterpret_cast<u64>(&ExecutorFiosWriteOrTruncateNoop)},
-        {"gMcfOtHW6zk", "sceFiosFHPwriteSync",
-         reinterpret_cast<u64>(&ExecutorFiosWriteOrTruncateNoop)},
-        {"gRA2pp3a1-k", "sceFiosFileTruncateSync",
-         reinterpret_cast<u64>(&ExecutorFiosWriteOrTruncateNoop)},
-        {"NwOHMRM2Ppw", "sceFiosFileExistsSync",
-         reinterpret_cast<u64>(&ExecutorFiosFileExistsSync)},
-        {"-hn1tcVHq5Q", "sceLibcMspaceCreate", reinterpret_cast<u64>(&ExecutorMspaceCreate)},
-        {"pi90NsG3zPA", "sceLibcMspaceCreateForMonoMutex",
-         reinterpret_cast<u64>(&ExecutorMspaceCreate)},
-        {"W6SiVSiCDtI", "sceLibcMspaceDestroy", reinterpret_cast<u64>(&ExecutorMspaceDestroy)},
-        {"OJjm-QOIHlI", "sceLibcMspaceMalloc", reinterpret_cast<u64>(&ExecutorMspaceMalloc)},
-        {"LYo3GhIlB38", "sceLibcMspaceCalloc", reinterpret_cast<u64>(&ExecutorMspaceCalloc)},
-        {"gigoVHZvVPE", "sceLibcMspaceRealloc", reinterpret_cast<u64>(&ExecutorMspaceRealloc)},
-        {"xLXHyF8De0c", "_sceLibcMspaceRealloc", reinterpret_cast<u64>(&ExecutorMspaceRealloc)},
-        {"Vla-Z+eXlxo", "sceLibcMspaceFree", reinterpret_cast<u64>(&ExecutorMspaceFree)},
-        {"iF1iQHzxBJU", "sceLibcMspaceMemalign", reinterpret_cast<u64>(&ExecutorMspaceMemalign)},
-        {"ljkqMcC4-mk", "sceLibcMspaceAlignedAlloc",
-         reinterpret_cast<u64>(&ExecutorMspaceAlignedAlloc)},
-        {"qWESlyXMI3E", "sceLibcMspacePosixMemalign",
-         reinterpret_cast<u64>(&ExecutorMspacePosixMemalign)},
-        {"fEoW6BJsPt4", "sceLibcMspaceMallocUsableSize",
-         reinterpret_cast<u64>(&ExecutorMspaceMallocUsableSize)},
-        {"k04jLXu3+Ic", "sceLibcMspaceMallocStatsFast",
-         reinterpret_cast<u64>(&ExecutorMspaceNoopStats)},
-        {"mfHdJTIvhuo", "sceLibcMspaceMallocStats",
-         reinterpret_cast<u64>(&ExecutorMspaceNoopStats)},
-        {"pzUa7KEoydw", "sceLibcMspaceIsHeapEmpty",
-         reinterpret_cast<u64>(&ExecutorMspaceIsHeapEmpty)},
-        {"gvqHvbjlHzA", "sceLibcMspaceGetFooterValue",
-         reinterpret_cast<u64>(&ExecutorMspaceFooterValue)},
-        {"ssIzVl7hH8g", "mspace_malloc", reinterpret_cast<u64>(&ExecutorMspaceMalloc)},
-        {"ctoQMlFaZ-M", "mspace_calloc", reinterpret_cast<u64>(&ExecutorMspaceCalloc)},
-        {"yP1IuW1xeIk", "mspace_realloc", reinterpret_cast<u64>(&ExecutorMspaceRealloc)},
-        {"o2waU9UJw9E", "mspace_free", reinterpret_cast<u64>(&ExecutorMspaceFree)},
-        {"MEE4xlWGmaY", "mspace_memalign", reinterpret_cast<u64>(&ExecutorMspaceMemalign)},
-        {"G1C+IzPmhc0", "mspace_lock", reinterpret_cast<u64>(&ExecutorMspaceLock)},
-        {"+ewEHVkVfcU", "mspace_unlock", reinterpret_cast<u64>(&ExecutorMspaceUnlock)},
-        {"1HBNVdBWQVk", "_sceLibcMspaceLock", reinterpret_cast<u64>(&ExecutorMspaceLock)},
-        {"NewD1IkVMeU", "_sceLibcMspaceUnlock", reinterpret_cast<u64>(&ExecutorMspaceUnlock)},
-        {"HHKtLpzPl4A", "mspace_reallocalign", reinterpret_cast<u64>(&ExecutorMspaceReallocalign)},
-        {"KfKBG2h2KdM", "_sceLibcMspaceReallocalign",
-         reinterpret_cast<u64>(&ExecutorMspaceReallocalign)},
-        {"p6lrRW8-MLY", "sceLibcMspaceReallocalign",
-         reinterpret_cast<u64>(&ExecutorMspaceReallocalign)},
-        {"ZgbOkbpXeqI", "mspace_posix_memalign",
-         reinterpret_cast<u64>(&ExecutorMspacePosixMemalign)},
-        {"EJZBym9sZQ0", "mspace_malloc_usable_size",
-         reinterpret_cast<u64>(&ExecutorMspaceMallocUsableSize)},
-        {"LDfSNfOIwFI", "mspace_malloc_stats", reinterpret_cast<u64>(&ExecutorMspaceNoopStats)},
-        {"Tp3xgPS3Uwc", "mspace_trim", reinterpret_cast<u64>(&ExecutorMspaceNoopTrim)},
-        {"QuZzFJD5Hrw", "sceLibcPafMspaceMalloc",
-         reinterpret_cast<u64>(&ExecutorMspaceMalloc)},
-        {"-lZdT34nAAE", "sceLibcPafMspaceCalloc",
-         reinterpret_cast<u64>(&ExecutorMspaceCalloc)},
-        {"u32UXVridxQ", "sceLibcPafMspaceRealloc",
-         reinterpret_cast<u64>(&ExecutorMspaceRealloc)},
-        {"9mMuuhXMwqQ", "sceLibcPafMspaceFree", reinterpret_cast<u64>(&ExecutorMspaceFree)},
-        {"PKJcFUfhKtw", "sceLibcPafMspaceMemalign",
-         reinterpret_cast<u64>(&ExecutorMspaceMemalign)},
-        {"7hOUKGcT6jM", "sceLibcPafMspacePosixMemalign",
-         reinterpret_cast<u64>(&ExecutorMspacePosixMemalign)},
-        {"6JcY5RDA4jY", "sceLibcPafMspaceMallocUsableSize",
-         reinterpret_cast<u64>(&ExecutorMspaceMallocUsableSize)},
-        {"OmG3YPCBLJs", "sceLibcPafMspaceMallocStatsFast",
-         reinterpret_cast<u64>(&ExecutorMspaceNoopStats)},
-        {"mO8NB8whKy8", "sceLibcPafMspaceMallocStats",
-         reinterpret_cast<u64>(&ExecutorMspaceNoopStats)},
-        {"htdTOnMxDbQ", "sceLibcPafMspaceIsHeapEmpty",
-         reinterpret_cast<u64>(&ExecutorMspaceIsHeapEmpty)},
-        {"kv4kgdjswN0", "sceLibcPafMspaceGetFooterValue",
-         reinterpret_cast<u64>(&ExecutorMspaceFooterValue)},
-        {"4h3fLdA8LHw", "coil_mspace_malloc",
-         reinterpret_cast<u64>(&ExecutorMspaceMalloc)},
-        {"6AZDjebK-v8", "coil_mspace_calloc",
-         reinterpret_cast<u64>(&ExecutorMspaceCalloc)},
-        {"dQhl7bw-umE", "coil_mspace_free", reinterpret_cast<u64>(&ExecutorMspaceFree)},
-        {"gQX+4GDQjpM", "malloc", reinterpret_cast<u64>(&ExecutorLibcMalloc)},
-        {"4GN2t+VJdx8", "_malloc", reinterpret_cast<u64>(&ExecutorLibcMalloc)},
-        {"4-GxiotYTWo", "_sceLibcMalloc", reinterpret_cast<u64>(&ExecutorLibcMalloc)},
-        {"fJnpuVVBbKk", "_Znwm", reinterpret_cast<u64>(&ExecutorLibcMalloc)},
-        {"hdm0YfMa7TQ", "_Znam", reinterpret_cast<u64>(&ExecutorLibcMalloc)},
-        {"ryUxD-60bKM", "_ZnwmRKSt9nothrow_t", reinterpret_cast<u64>(&ExecutorLibcMalloc)},
-        {"Jh5qUcwiSEk", "_ZnamRKSt9nothrow_t", reinterpret_cast<u64>(&ExecutorLibcMalloc)},
-        {"z+P+xCnWLBk", "_ZdlPv", reinterpret_cast<u64>(&ExecutorLibcFree)},
-        {"MLWl90SFWNE", "_ZdaPv", reinterpret_cast<u64>(&ExecutorLibcFree)},
-        {"lYDzBVE5mZs", "_ZdlPvm", reinterpret_cast<u64>(&ExecutorLibcFree)},
-        {"FOt55ZNaVJk", "_ZdaPvm", reinterpret_cast<u64>(&ExecutorLibcFree)},
-        {"McsGnqV6yRE", "_ZdlPvRKSt9nothrow_t", reinterpret_cast<u64>(&ExecutorLibcFree)},
-        {"m-fSo3EbxNA", "_ZdaPvRKSt9nothrow_t", reinterpret_cast<u64>(&ExecutorLibcFree)},
-        {"bZx+FFSlkUM", "_ZdlPvSt11align_val_t", reinterpret_cast<u64>(&ExecutorLibcFree)},
-        {"v09ZcAhZzSc", "_ZdaPvSt11align_val_t", reinterpret_cast<u64>(&ExecutorLibcFree)},
-        {"nwujzxOPXzQ", "_ZdlPvmSt11align_val_t", reinterpret_cast<u64>(&ExecutorLibcFree)},
-        {"Y1RR+IQy6Pg", "_ZdaPvmSt11align_val_t", reinterpret_cast<u64>(&ExecutorLibcFree)},
-        {"Dt9kllUFXS0", "_ZdlPvSt11align_val_tRKSt9nothrow_t",
-         reinterpret_cast<u64>(&ExecutorLibcFree)},
-        {"dH3ucvQhfSY", "_ZdaPvSt11align_val_tRKSt9nothrow_t",
-         reinterpret_cast<u64>(&ExecutorLibcFree)},
-        {"2X5agFjKxMc", "calloc", reinterpret_cast<u64>(&ExecutorLibcCalloc)},
-        {"mFBxBLtfT6Q", "_calloc", reinterpret_cast<u64>(&ExecutorLibcCalloc)},
-        {"hIkkDt5bctc", "_sceLibcCalloc", reinterpret_cast<u64>(&ExecutorLibcCalloc)},
-        {"Y7aJ1uydPMo", "realloc", reinterpret_cast<u64>(&ExecutorLibcRealloc)},
-        {"FPxZe+7sKPI", "_realloc", reinterpret_cast<u64>(&ExecutorLibcRealloc)},
-        {"SapHB+u0OPE", "_sceLibcRealloc", reinterpret_cast<u64>(&ExecutorLibcRealloc)},
-        {"OGybVuPAhAY", "reallocalign", reinterpret_cast<u64>(&ExecutorLibcReallocalign)},
-        {"yFs8CcUN6CU", "internal_reallocalign",
-         reinterpret_cast<u64>(&ExecutorLibcReallocalign)},
-        {"tIhsqj0qsFE", "free", reinterpret_cast<u64>(&ExecutorLibcFree)},
-        {"fjbBk89tXmQ", "_free", reinterpret_cast<u64>(&ExecutorLibcFree)},
-        {"OONgpXDsjFI", "_sceLibcFree", reinterpret_cast<u64>(&ExecutorLibcFree)},
-        {"Q3VBxCXhUHs", "memcpy", reinterpret_cast<u64>(&ExecutorLibcMemcpy)},
-        {"+P6FRGH4LfA", "memmove", reinterpret_cast<u64>(&ExecutorLibcMemmove)},
-        {"8zTFvBIAIN8", "memset", reinterpret_cast<u64>(&ExecutorLibcMemset)},
-        {"Ujf3KzMvRmI", "memalign", reinterpret_cast<u64>(&ExecutorLibcMemalign)},
-        {"dQumQIBx1Iw", "_memalign", reinterpret_cast<u64>(&ExecutorLibcMemalign)},
-        {"cVSk9y8URbc", "posix_memalign", reinterpret_cast<u64>(&ExecutorLibcPosixMemalign)},
-        {"nNkYCQIDb+4", "_posix_memalign", reinterpret_cast<u64>(&ExecutorLibcPosixMemalign)},
-        {"2Btkg8k24Zg", "aligned_alloc", reinterpret_cast<u64>(&ExecutorLibcMemalign)},
-        {"FoARlup+lmg", "_malloc_usable_size",
-         reinterpret_cast<u64>(&ExecutorLibcMallocUsableSize)},
-        {"NDcSfcYZRC8", "malloc_usable_size",
-         reinterpret_cast<u64>(&ExecutorLibcMallocUsableSize)},
-        {"qjBlw2cVMAM", "vasprintf", reinterpret_cast<u64>(&ExecutorLibcVasprintf)},
-        {"Q2V+iqvjgC0", "vsnprintf", reinterpret_cast<u64>(&ExecutorLibcVsnprintf)},
-        {"jbz9I9vkqkk", "vsprintf", reinterpret_cast<u64>(&ExecutorLibcVsprintf)},
-        {"eLdDw6l0-bU", "snprintf", reinterpret_cast<u64>(&ExecutorLibcSnprintf)},
-        {"XPrn0-EWJu4", "g_snprintf", reinterpret_cast<u64>(&ExecutorLibcSnprintf)},
-        {"xYY8intnuPs", "monoeg_g_snprintf", reinterpret_cast<u64>(&ExecutorLibcSnprintf)},
-        {"tcVi5SivF7Q", "sprintf", reinterpret_cast<u64>(&ExecutorLibcSprintf)},
-        {"fffwELXNVFA", "fprintf", reinterpret_cast<u64>(&ExecutorLibcFprintf)},
-        {"pDBDcY6uLSA", "vfprintf", reinterpret_cast<u64>(&ExecutorLibcVfprintf)},
-        {"xeYO4u7uyJ0", "fopen", reinterpret_cast<u64>(&ExecutorLibcFopen)},
-        {"uodLYyUip20", "fclose", reinterpret_cast<u64>(&ExecutorLibcFclose)},
-        {"lbB+UlZqVG0", "fread", reinterpret_cast<u64>(&ExecutorLibcFread)},
-        {"MpxhMh8QFro", "fwrite", reinterpret_cast<u64>(&ExecutorLibcFwrite)},
-        {"QrZZdJ8XsX0", "fputs", reinterpret_cast<u64>(&ExecutorLibcFputs)},
-        {"MUjC4lbHrK4", "fflush", reinterpret_cast<u64>(&ExecutorLibcFflush)},
-        {"E1iwBYkG3CM", "__fflush", reinterpret_cast<u64>(&ExecutorLibcFflush)},
-        {"rQFVBXp-Cxg", "fseek", reinterpret_cast<u64>(&ExecutorLibcFseek)},
-        {"pkYiKw09PRA", "fseek", reinterpret_cast<u64>(&ExecutorLibcFseek)},
-        {"Qazy8LmXTvw", "ftell", reinterpret_cast<u64>(&ExecutorLibcFtell)},
-        {"5qP1iVQkdck", "ftell", reinterpret_cast<u64>(&ExecutorLibcFtell)},
-        {"3QIPIh-GDjw", "rewind", reinterpret_cast<u64>(&ExecutorLibcRewind)},
-        {"7PkSz+qnTto", "fsetpos", reinterpret_cast<u64>(&ExecutorLibcFsetpos)},
-        {"SHlt7EhOtqA", "fgetpos", reinterpret_cast<u64>(&ExecutorLibcFgetpos)},
-        {"8Q60JLJ6Rv4", "getc", reinterpret_cast<u64>(&ExecutorLibcGetc)},
-        {"AEuF3F2f8TA", "fgetc", reinterpret_cast<u64>(&ExecutorLibcGetc)},
-        {"-LFO7jhD5CE", "ungetc", reinterpret_cast<u64>(&ExecutorLibcUngetc)},
-        {"LxcEU+ICu8U", "feof", reinterpret_cast<u64>(&ExecutorLibcFeof)},
-        {"NuydofHcR1w", "feof", reinterpret_cast<u64>(&ExecutorLibcFeof)},
-        {"AHxyhN96dy4", "ferror", reinterpret_cast<u64>(&ExecutorLibcFerror)},
-        {"yxbGzBQC5xA", "ferror_unlocked", reinterpret_cast<u64>(&ExecutorLibcFerror)},
-        {"St9nbxSoezk", "clearerr", reinterpret_cast<u64>(&ExecutorLibcClearerr)},
-        {"NL836gOLANs", "fopen_s", reinterpret_cast<u64>(&ExecutorLibcFopenS)},
-        {"9BcDykPmo1I", "__error", reinterpret_cast<u64>(&ExecutorLibcError)},
-        {"j4ViWNHEgww", "strlen", reinterpret_cast<u64>(&ExecutorLibcStrlen)},
-        {"g7zzzLDYGw0", "strdup", reinterpret_cast<u64>(&ExecutorLibcStrdup)},
-        {"QxmSHBCuKTk", "strtoul", reinterpret_cast<u64>(&ExecutorLibcStrtoull)},
-        {"5OqszGpy7Mg", "strtoull", reinterpret_cast<u64>(&ExecutorLibcStrtoull)},
-        {"mXlxhmLNMPg", "strtol", reinterpret_cast<u64>(&ExecutorLibcStrtoll)},
-        {"VOBg+iNwB-4", "strtoll", reinterpret_cast<u64>(&ExecutorLibcStrtoll)},
-        {"zlfEH8FmyUA", "_Stoul", reinterpret_cast<u64>(&ExecutorLibcStoul)},
-        {"YDnLaav6W6Q", "_Stoulx", reinterpret_cast<u64>(&ExecutorLibcStoul)},
-        {"q+9E0X3aWpU", "_Stoull", reinterpret_cast<u64>(&ExecutorLibcStoull)},
-        {"pSpDCDyxkaY", "_Stoullx", reinterpret_cast<u64>(&ExecutorLibcStoull)},
-        {"Ecwid6wJMhY", "_Stolx", reinterpret_cast<u64>(&ExecutorLibcStol)},
-        {"7pNKcscKrf8", "_Stoll", reinterpret_cast<u64>(&ExecutorLibcStoll)},
-        {"mOnfZ5aNDQE", "_Stollx", reinterpret_cast<u64>(&ExecutorLibcStoll)},
-        {"kiZSXIWd9vg", "strcpy", reinterpret_cast<u64>(&ExecutorLibcStrcpy)},
-        {"6sJWiWSRuqk", "strncpy", reinterpret_cast<u64>(&ExecutorLibcStrncpy)},
-        {"SfQIZcqvvms", "strlcpy", reinterpret_cast<u64>(&ExecutorLibcStrlcpy)},
-        {"kMXQ-OVHLrY", "g_strlcpy", reinterpret_cast<u64>(&ExecutorLibcStrlcpy)},
-        {"s0v1hj9ip3A", "monoeg_g_strlcpy", reinterpret_cast<u64>(&ExecutorLibcStrlcpy)},
-        {"Ls4tzzhimqQ", "strcat", reinterpret_cast<u64>(&ExecutorLibcStrcat)},
-        {"ByfjUZsWiyg", "strlcat", reinterpret_cast<u64>(&ExecutorLibcStrlcat)},
-        {"kHg45qPC6f0", "strncat", reinterpret_cast<u64>(&ExecutorLibcStrncat)},
-        {"DfivPArhucg", "memcmp", reinterpret_cast<u64>(&ExecutorLibcMemcmp)},
-        {"NesIgTmfF0Q", "bsearch", reinterpret_cast<u64>(&ExecutorLibcBsearch)},
-        {"Ovb2dSJOAuE", "strcmp", reinterpret_cast<u64>(&ExecutorLibcStrcmp)},
-        {"aesyjrHVWy4", "strncmp", reinterpret_cast<u64>(&ExecutorLibcStrncmp)},
-        {"oVkZ8W8-Q8A", "strtok", reinterpret_cast<u64>(&ExecutorLibcStrtok)},
-        {"enqPGLfmVNU", "strtok_r", reinterpret_cast<u64>(&ExecutorLibcStrtokR)},
-        {"-vXEQdRADLI", "strtok_s", reinterpret_cast<u64>(&ExecutorLibcStrtokS)},
-        {"viiwFMaNamA", "strstr", reinterpret_cast<u64>(&ExecutorLibcStrstr)},
-        {"smbQukfxYJM", "getenv", reinterpret_cast<u64>(&ExecutorLibcGetenv)},
-        {"5FdejCVZfZs", "__wrap_getenv", reinterpret_cast<u64>(&ExecutorLibcGetenv)},
-        {"iHFQ4ROnqJ8", "g_getenv", reinterpret_cast<u64>(&ExecutorLibcGetenv)},
-        {"n-IyBYJNbQ0", "monoeg_g_getenv", reinterpret_cast<u64>(&ExecutorLibcGetenv)},
-        {"M4YYbSFfJ8g", "setenv", reinterpret_cast<u64>(&ExecutorLibcSetenv)},
-        {"GM3gnBK6qP0", "g_setenv", reinterpret_cast<u64>(&ExecutorLibcSetenv)},
-        {"4uYhaXaveRc", "monoeg_g_setenv", reinterpret_cast<u64>(&ExecutorLibcSetenv)},
-        {"CRJcH8CnPSI", "unsetenv", reinterpret_cast<u64>(&ExecutorLibcUnsetenv)},
-        {"oJ+sgVai4po", "g_unsetenv", reinterpret_cast<u64>(&ExecutorLibcUnsetenv)},
-        {"4+Y0-XRlarQ", "monoeg_g_unsetenv", reinterpret_cast<u64>(&ExecutorLibcUnsetenv)},
-        {"iJbG4E+cTL4", "png_malloc", reinterpret_cast<u64>(&ExecutorPngMalloc)},
-        {"e4j-rkRbvNw", "png_calloc", reinterpret_cast<u64>(&ExecutorPngCalloc)},
-        {"Ofz1AcKLESA", "png_free", reinterpret_cast<u64>(&ExecutorPngFree)},
-        {"gC2k54oPeFY", "png_malloc_default", reinterpret_cast<u64>(&ExecutorPngMalloc)},
-        {"+TF60FmY-hk", "png_free_default", reinterpret_cast<u64>(&ExecutorPngFree)},
-        {"CC-BLMBu9-I", "malloc_stats", reinterpret_cast<u64>(&ExecutorMallocNoopStats)},
-        {"K90PVQAEb6g", "_malloc_stats", reinterpret_cast<u64>(&ExecutorMallocNoopStats)},
-        {"KuOuD58hqn4", "malloc_stats_fast", reinterpret_cast<u64>(&ExecutorMallocNoopStats)},
-        {"JtiEJNQyI2o", "_malloc_stats_fast", reinterpret_cast<u64>(&ExecutorMallocNoopStats)},
-        {"L1SBTkC+Cvw", "abort", reinterpret_cast<u64>(&ExecutorAbort)},
-        {"W0xkN0+ZkCE", "kill", reinterpret_cast<u64>(&ExecutorKill)},
-        {"0t0-MxQNwK4", "raise", reinterpret_cast<u64>(&ExecutorRaise)},
-        {"2wDzNZ9oKro", "coil_raise", reinterpret_cast<u64>(&ExecutorRaise)},
-        {"JZKw5+Wrnaw", "pthread_sigmask", reinterpret_cast<u64>(&ExecutorPthreadSigmask)},
-        {"ay3uROQAc5A", "opendir", reinterpret_cast<u64>(&ExecutorOpendir)},
-        {"KOy7MeQ7OAU", "__opendir2", reinterpret_cast<u64>(&ExecutorOpendir2)},
-        {"lybyyKtP54c", "readdir", reinterpret_cast<u64>(&ExecutorReaddir)},
-        {"J0kng1yac3M", "readdir_r", reinterpret_cast<u64>(&ExecutorReaddirR)},
-        {"XepdqehVYe4", "closedir", reinterpret_cast<u64>(&ExecutorClosedir)},
-        {"540lotO7oHE", "sceAppInstUtilInitialize",
-         reinterpret_cast<u64>(&ExecutorAppInstUtilInitialize)},
-        {"kLLazhNh6d4", "sceAppInstUtilTerminate",
-         reinterpret_cast<u64>(&ExecutorAppInstUtilTerminate)},
-        {"fAG-kjDm-io", "sceAppInstUtilGetTitleIdFromPkg",
-         reinterpret_cast<u64>(&ExecutorAppInstUtilGetTitleIdFromPkg)},
-        {"kUT4RpxclMQ", "sceAppInstUtilAppExists",
-         reinterpret_cast<u64>(&ExecutorAppInstUtilAppExists)},
-        {"Sx4TTyrQccE", "sceAppInstUtilAppUnInstall",
-         reinterpret_cast<u64>(&ExecutorAppInstUtilAppUnInstall)},
-        {"joyu2ZxJvZY", "sceAppInstUtilAppPrepareOverwritePkg",
-         reinterpret_cast<u64>(&ExecutorAppInstUtilAppPrepareOverwritePkg)},
-        {"PFfR4JFlCAM", "sceAppInstUtilGetPrimaryAppSlot",
-         reinterpret_cast<u64>(&ExecutorAppInstUtilGetPrimaryAppSlot)},
-        {"bpLyMf0oVwQ", "sceAppInstUtilAppInstallPkg",
-         reinterpret_cast<u64>(&ExecutorAppInstUtilAppInstallPkg)},
-        {"WQbIW7cm-Bc", "sceBgftServiceInit",
-         reinterpret_cast<u64>(&ExecutorBgftServiceInit)},
-        {"8P9BlyDO4xE", "sceBgftServiceTerm",
-         reinterpret_cast<u64>(&ExecutorBgftServiceTerm)},
-        {"nd+0DEOC68A", "sceBgftServiceIntDownloadRegisterTaskByStorageEx",
-         reinterpret_cast<u64>(&ExecutorBgftRegisterTaskByStorageEx)},
-        {"9pyartiGi-o", "sceBgftServiceDownloadStartTask",
-         reinterpret_cast<u64>(&ExecutorBgftServiceDownloadStartTask)},
-        {"Q7qj97IDGtU", "sceBgftServiceDownloadStartTaskAll",
-         reinterpret_cast<u64>(&ExecutorBgftServiceDownloadStartTaskAll)},
-        {"vSjGf4cBpmU", "sceBgftServiceDownloadGetProgress",
-         reinterpret_cast<u64>(&ExecutorBgftServiceDownloadGetProgress)},
-        {"DDHG1a6+3q0", "roundf", reinterpret_cast<u64>(&::roundf)},
-        {"mKhVDmYciWA", "floorf", reinterpret_cast<u64>(&::floorf)},
-        {"GAUuLKGhsCw", "ceilf", reinterpret_cast<u64>(&::ceilf)},
-        {"Vo8rvWtZw3g", "truncf", reinterpret_cast<u64>(&::truncf)},
-        {"fmT2cjPoWBs", "fabsf", reinterpret_cast<u64>(&::fabsf)},
-        {"Q+xU11-h0xQ", "sqrtf", reinterpret_cast<u64>(&::sqrtf)},
-        {"Q4rRL34CEeE", "sinf", reinterpret_cast<u64>(&::sinf)},
-        {"-P6FNMzk2Kc", "cosf", reinterpret_cast<u64>(&::cosf)},
-        {"H8ya2H00jbI", "sin", reinterpret_cast<u64>(static_cast<double (*)(double)>(&::sin))},
-        {"2WE3BTYVwKM", "cos", reinterpret_cast<u64>(static_cast<double (*)(double)>(&::cos))},
-        {"T7uyNqP7vQA", "tan", reinterpret_cast<u64>(static_cast<double (*)(double)>(&::tan))},
-        {"nlaojL9hDtA", "round", reinterpret_cast<u64>(static_cast<double (*)(double)>(&::round))},
-        {"mpcTgMzhUY8", "floor", reinterpret_cast<u64>(static_cast<double (*)(double)>(&::floor))},
-        {"gacfOmO8hNs", "ceil", reinterpret_cast<u64>(static_cast<double (*)(double)>(&::ceil))},
-        {"MXRNWnosNlM", "sqrt", reinterpret_cast<u64>(static_cast<double (*)(double)>(&::sqrt))},
-    };
-    for (const auto& override : overrides) {
+    for (const auto& override : GetExecutorStubOverrides()) {
         if (std::strcmp(override.nid, nid) == 0) {
             return &override;
         }
@@ -9512,14 +12615,14 @@ const ExecutorStubOverride* FindExecutorStubOverride(const char* nid) {
     return nullptr;
 }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 static bool IsExecutorTraceableGpuStubName(const char* name);
 #endif
 
 template <int stub_index>
 static u64 CommonStub() {
     auto entry = stub_nids[stub_index];
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (entry) {
         std::fprintf(stderr,
                      "[EXECUTOR_AEROLIB_STUB] index=%d nid=%s name=%s caller=%p return=0\n",
@@ -9558,7 +12661,7 @@ static u64 CommonStub() {
 #endif
 }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 enum class ExecutorLibcAllocatorOwner : u8 {
     Unconfigured,
     HLE,
@@ -9703,14 +12806,16 @@ bool IsLibcDirectoryFamilyNid(const char* nid) {
     return kDirectoryNids.contains(std::string_view{nid});
 }
 
+bool IsLiveGuestLibcStringOverride(const char* value) {
+    return value && (std::strcmp(value, "j4ViWNHEgww") == 0 ||
+                     std::strcmp(value, "DfivPArhucg") == 0 ||
+                     std::strcmp(value, "Ovb2dSJOAuE") == 0 ||
+                     std::strcmp(value, "aesyjrHVWy4") == 0);
+}
+
 bool TryGetAndroidX64ExecutorOverride(const char* nid, u64* virtual_address, std::string* name) {
-    auto is_live_guest_libc_string = [](const char* value) {
-        return value && (std::strcmp(value, "j4ViWNHEgww") == 0 ||
-                         std::strcmp(value, "DfivPArhucg") == 0 ||
-                         std::strcmp(value, "Ovb2dSJOAuE") == 0 ||
-                         std::strcmp(value, "aesyjrHVWy4") == 0);
-    };
-    if (std::getenv("EXECUTOR_UNSAFE_GUEST_LIBC_STRINGS") && is_live_guest_libc_string(nid)) {
+    if (std::getenv("EXECUTOR_UNSAFE_GUEST_LIBC_STRINGS") &&
+        IsLiveGuestLibcStringOverride(nid)) {
         __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
                             "[EXECUTOR_LINK_RESOLVE] source=executor_override_skip "
                             "reason=unsafe_guest_libc_strings nid=%s",
@@ -9732,8 +12837,59 @@ bool TryGetAndroidX64ExecutorOverride(const char* nid, u64* virtual_address, std
         *name = override->name ? override->name : "";
     }
     if (virtual_address) {
-        *virtual_address = GetStub(nid);
+        const u64 resolved = GetStub(nid);
+        if (resolved == 0) {
+            __android_log_print(ANDROID_LOG_ERROR, "LSX4Native",
+                                "[EXECUTOR_LINK_RESOLVE] source=executor_override "
+                                "result=unresolved nid=%s name=%s",
+                                nid ? nid : "", override->name ? override->name : "");
+            *virtual_address = 0;
+            return false;
+        }
+        *virtual_address = resolved;
     }
+    return true;
+}
+
+bool PrewarmAndroidX64ExecutorOverrides(std::size_t* materialized_count,
+                                        std::string* error) {
+    std::size_t count = 0;
+    for (const auto& catalog_entry : GetExecutorStubOverrides()) {
+        if (std::getenv("EXECUTOR_UNSAFE_GUEST_LIBC_STRINGS") &&
+            IsLiveGuestLibcStringOverride(catalog_entry.nid)) {
+            continue;
+        }
+        if (FindExecutorStubOverride(catalog_entry.nid) == nullptr) {
+            continue;
+        }
+        u64 address = 0;
+        std::string resolved_name;
+        if (!TryGetAndroidX64ExecutorOverride(catalog_entry.nid, &address,
+                                              &resolved_name) ||
+            address == 0) {
+            if (error != nullptr) {
+                *error = std::string{"failed to materialize executor override: "} +
+                         (catalog_entry.name ? catalog_entry.name : catalog_entry.nid);
+            }
+            return false;
+        }
+        ++count;
+    }
+    if (count == 0) {
+        if (error != nullptr) {
+            *error = "executor override catalog is empty";
+        }
+        return false;
+    }
+    if (materialized_count != nullptr) {
+        *materialized_count = count;
+    }
+    if (error != nullptr) {
+        error->clear();
+    }
+    __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
+                        "[EXECUTOR_FEX_OVERRIDE_PREWARM] result=ok count=%zu",
+                        count);
     return true;
 }
 
@@ -9758,7 +12914,7 @@ u64 GetAndroidX64HleStubForNative(const char* name, u64 native_function) {
 #define XREP_4096(x) XREP_2048(x) XREP_2048(x + 2048)
 #define XREP_8192(x) XREP_4096(x) XREP_4096(x + 4096)
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 #define STUBS_LIST XREP_8192(0)
 #else
 #define STUBS_LIST XREP_2048(0)
@@ -9766,7 +12922,7 @@ u64 GetAndroidX64HleStubForNative(const char* name, u64 native_function) {
 
 static u64 (*stub_handlers[MAX_STUBS])() = {STUBS_LIST};
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 static bool IsExecutorTraceableGpuStubName(const char* name) {
     if (!name) {
         return false;
@@ -9778,7 +12934,7 @@ static bool IsExecutorTraceableGpuStubName(const char* name) {
 }
 #endif
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 static void* GetExecutorFreeTypeHandle() {
     static void* handle = nullptr;
     static bool tried = false;
@@ -9944,11 +13100,48 @@ u64 ResolveExecutorFreeTypeHle(const char* nid) {
     }
     return reinterpret_cast<u64>(fn);
 }
+
+bool RegisterExecutorFreeTypeAbi(const char* nid, const u64 address) {
+    if (nid == nullptr || address == 0) {
+        return false;
+    }
+#define EXECUTOR_FT_ABI(ft_nid, function_type)                                                     \
+    if (std::strcmp(nid, ft_nid) == 0) {                                                          \
+        RegisterAndroidX64TypedHleTarget(                                                         \
+            nid, address, reinterpret_cast<function_type>(address));                              \
+        return true;                                                                              \
+    }
+    EXECUTOR_FT_ABI("j-uMQE+unFY", int (*)(void*, const char*, long, void**));
+    EXECUTOR_FT_ABI("GNsiLzm4SH8", int (*)(void**));
+    EXECUTOR_FT_ABI("dH02CpEEcYk", int (*)(void*));
+    EXECUTOR_FT_ABI("40Wa2neSLM0", int (*)(void*, const unsigned char*, long, long, void**));
+    EXECUTOR_FT_ABI("OgFczHko0w8", int (*)(void*));
+    EXECUTOR_FT_ABI("xuY99Qcb108", int (*)(void*, long, long, unsigned int, unsigned int));
+    EXECUTOR_FT_ABI("bcM5xfX2SeA", void (*)(void*, const void*, const void*));
+    EXECUTOR_FT_ABI("G4v5vCrrp40", int (*)(void*, int));
+    EXECUTOR_FT_ABI("M156RuYoUbU", int (*)(void*, unsigned int, int));
+    EXECUTOR_FT_ABI("obnSzeb-KXk", unsigned int (*)(void*, unsigned long));
+    EXECUTOR_FT_ABI("LPtlB241JSg", int (*)(void*, unsigned int, unsigned int, unsigned int, void*));
+    EXECUTOR_FT_ABI("eMKHL+Cj50k", int (*)(void*, void**));
+    EXECUTOR_FT_ABI("c1nbr8oSWlg", int (*)(void**, int, const void*, int));
+    EXECUTOR_FT_ABI("0rKmI1ZbMAc", int (*)(void**, void*, int));
+    EXECUTOR_FT_ABI("BBRhYfYBDgU", int (*)(void**, void*, int, int));
+    EXECUTOR_FT_ABI("RdrrejUMiJ0", void (*)(void*));
+    EXECUTOR_FT_ABI("eqGCaeizvWM", int (*)(void*, void**));
+    EXECUTOR_FT_ABI("B3uU5aDZn94", void (*)(void*, long, int, int, long));
+    EXECUTOR_FT_ABI("VW4GD-TaIUc", int (*)(void*, int));
+    EXECUTOR_FT_ABI("GiuNQjoj4fs", int (*)(void*, unsigned char*));
+    EXECUTOR_FT_ABI("lJxMIwj81SQ", int (*)(void*, unsigned int, unsigned int));
+    EXECUTOR_FT_ABI("TCRmigbq7lc", int (*)(void*, int));
+    EXECUTOR_FT_ABI("wPQ0rMK4-JU", int (*)(void*, unsigned long, int));
+#undef EXECUTOR_FT_ABI
+    return false;
+}
 #endif
 
 u64 GetStub(const char* nid) {
     if (const auto* override = FindExecutorStubOverride(nid)) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         if (const u64 fast = GetAndroidX64FastGuestLibcStringStub(override->name)) {
             std::fprintf(stderr,
                          "[EXECUTOR_AEROLIB_OVERRIDE_FAST_X64] nid=%s name=%s address=%p\n",
@@ -9956,6 +13149,7 @@ u64 GetStub(const char* nid) {
             std::fflush(stderr);
             return fast;
         }
+        override->register_abi(override->name, override->address);
         const u64 address =
             GetAndroidX64NativeHleStub(override->name, override->address, "override");
         std::fprintf(stderr,
@@ -9973,46 +13167,89 @@ u64 GetStub(const char* nid) {
 #endif
     }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (const u64 ft = ResolveExecutorFreeTypeHle(nid)) {
+        if (!RegisterExecutorFreeTypeAbi(nid, ft)) {
+            __android_log_print(ANDROID_LOG_FATAL, "LSX4Native",
+                                "[EXECUTOR_FEX_FREETYPE_ABI_REJECT] nid=%s target=%p",
+                                nid != nullptr ? nid : "<null>",
+                                reinterpret_cast<void*>(ft));
+        }
         return GetAndroidX64NativeHleStub(nid, ft, "freetype");
     }
 
     const std::string semantic_nid = nid ? nid : "";
+    const bool current_jit = ExecutorJitActiveForStubGeneration();
     std::scoped_lock low_stub_lock(g_android_x64_low_stub_mutex);
     if (const auto cached = g_android_x64_low_stub_by_nid.find(semantic_nid);
         cached != g_android_x64_low_stub_by_nid.end()) {
+        u64 leased_target = 0;
+        {
+            std::scoped_lock names_lock(g_android_x64_hle_names_mutex);
+            const auto target =
+                g_android_x64_hle_target_by_stub.find(cached->second);
+            if (target != g_android_x64_hle_target_by_stub.end()) {
+                leased_target = target->second;
+            }
+        }
+        if (!current_jit && leased_target != 0 &&
+            !ResolveAndroidX64HleAbiDescriptor(leased_target, nullptr)) {
+            return 0;
+        }
         return cached->second;
     }
 #endif
 
-    if (
-#ifdef __ANDROID__
-        !AndroidHasLowStubSlot()
-#else
-        UsedStubEntries >= MAX_STUBS
-#endif
-    ) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    const auto entry = FindByNid(nid);
+    const bool traceable = entry && IsExecutorTraceableGpuStubName(entry->name);
+    const bool leased = traceable && !current_jit;
+    const AndroidX64StubReservation reservation =
+        ReserveAndroidX64LowStub(leased);
+    if (!reservation) {
+        if (reservation.failure ==
+            AndroidX64StubReservationFailure::ManifestSealed) {
+            const auto cursors = SnapshotAndroidX64StubCursors();
+            __android_log_print(
+                ANDROID_LOG_ERROR, "LSX4Native",
+                "[EXECUTOR_AEROLIB_GPU_STUB_LATE_REJECT] nid=%s "
+                "generation=%llu low=%u high=%u",
+                nid != nullptr ? nid : "<null>",
+                static_cast<unsigned long long>(cursors.manifest_generation),
+                cursors.low, cursors.high);
+            return 0;
+        }
         return GetAndroidX64ZeroStub(AndroidX64FallbackStubSlot);
-#else
-        return (u64)&UnknownStub;
-#endif
     }
-
+    const u32 slot = reservation.slot;
+#else
+    if (UsedStubEntries >= MAX_STUBS) {
+        return (u64)&UnknownStub;
+    }
     const u32 slot = UsedStubEntries++;
     const auto entry = FindByNid(nid);
+#endif
     if (!entry) {
         stub_nids_unknown[slot] = nid;
     } else {
         stub_nids[slot] = entry;
     }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     u64 address = 0;
-    if (entry && IsExecutorTraceableGpuStubName(entry->name)) {
+    if (traceable) {
         const u64 native = reinterpret_cast<u64>(stub_handlers[slot]);
-        address = GetAndroidX64HleStub(slot, native);
+        if (current_jit) {
+            address = GetAndroidX64LegacyHleStub(slot, native);
+        } else {
+            RegisterAndroidX64TypedHleTarget(
+                entry->name, native, stub_handlers[slot]);
+            address = GetAndroidX64HleStub(
+                reservation, native, entry->name ? entry->name : "<gpu-stub>");
+        }
+        if (address == 0) {
+            return 0;
+        }
         {
             std::scoped_lock lock(g_android_x64_hle_names_mutex);
             g_android_x64_hle_names_by_native[native] = entry->name ? entry->name : "";
@@ -10051,7 +13288,7 @@ u64 GetStub(const char* nid) {
 #endif
 }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 static u64 g_mono_managed_dir_str = 0;
 u64 ExecutorMonoManagedDirString() {
     if (g_mono_managed_dir_str) {
@@ -10068,25 +13305,45 @@ u64 ExecutorMonoManagedDirString() {
 }
 
 static void ExecutorReadGuestCStr(u64 ptr, char* out, int cap) {
-    out[0] = 0;
-    if (!ptr) {
+    if (out == nullptr || cap <= 0) {
         return;
     }
-    for (int k = 0; k < cap - 1; ++k) {
-        char c = 0;
-        std::memcpy(&c, reinterpret_cast<const void*>(ptr + k), 1);
-        if (c == 0) { out[k] = 0; break; }
-        out[k] = (c >= 0x20 && c < 0x7f) ? c : '.';
-        out[k + 1] = 0;
+    out[0] = 0;
+    std::string value;
+    if (!ExecutorReadGuestCString(ptr, value)) {
+        return;
     }
+    const auto length = std::min<std::size_t>(value.size(),
+                                              static_cast<std::size_t>(cap - 1));
+    std::memcpy(out, value.data(), length);
+    out[length] = 0;
 }
 
 u64 ExecutorMonoPathLog(u64 path_ptr, u64 arg1_ptr) {
-    g_mono_loadhook_ready.store(1, std::memory_order_relaxed);
-    char buf[96];
-    char buf1[96];
+    // This interposer is also reached by titles that do not use Mono. Its
+    // arguments are then opaque ABI values rather than guaranteed C strings
+    // (Bloodborne has passed 0xaf here). Arm the Mono load-hook poll only after
+    // a mapped guest string proves that this is a real Mono/Managed path.
+    char buf[96]{};
+    char buf1[96]{};
     ExecutorReadGuestCStr(path_ptr, buf, sizeof(buf));
     ExecutorReadGuestCStr(arg1_ptr, buf1, sizeof(buf1));
+    const auto looks_like_mono_path = [](const char* const value) {
+        return value != nullptr && value[0] != '\0' &&
+               (std::strstr(value, "Managed") != nullptr ||
+                std::strstr(value, "managed") != nullptr ||
+                std::strstr(value, "Mono") != nullptr ||
+                std::strstr(value, "mono") != nullptr);
+    };
+    if (!looks_like_mono_path(buf) && !looks_like_mono_path(buf1)) {
+        return 0;
+    }
+    g_mono_loadhook_ready.store(1, std::memory_order_relaxed);
+    static const bool trace_paths =
+        ExecutorRuntimeFlagExists("lsx4-home/run-trace-mono-paths");
+    if (!trace_paths) {
+        return 0;
+    }
     __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
                         "[EXECUTOR_MONO_SETPATH_CALLED] arg0=0x%llx \"%s\" arg1=0x%llx \"%s\"",
                         static_cast<unsigned long long>(path_ptr), buf,
@@ -10254,7 +13511,7 @@ static void ExecutorEnsureUnityLogIcallReg() {
     }
     if (g_unitylog_icall_noop == 0) {
         g_unitylog_icall_noop = GetAndroidX64NativeHleStub(
-            "writelog_noop", reinterpret_cast<u64>(&ExecutorWriteStringToUnityLogNoop), "mono");
+            "writelog_noop", &ExecutorWriteStringToUnityLogNoop, "mono");
     }
 }
 
@@ -10291,10 +13548,12 @@ static void ExecutorEnsureEnvironmentNewLineIcallReg() {
         !g_env_newline_cstr || !g_env_newline_cache) {
         return;
     }
-    if (g_android_x64_native_hle_next_slot <= UsedStubEntries) {
+    const AndroidX64StubReservation reservation =
+        ReserveAndroidX64HighStubs(1, false);
+    if (!reservation) {
         return;
     }
-    const u32 slot = --g_android_x64_native_hle_next_slot;
+    const u32 slot = reservation.slot;
     u8* code = GetAndroidX64StubSlot(slot);
     if (!code) {
         return;
@@ -10748,7 +14007,7 @@ void ExecutorMaybeInstallMonoLoadHookLogger() {
         return;
     }
     const u64 stub = GetAndroidX64NativeHleStub(
-        "mono_loadhook_log", reinterpret_cast<u64>(&ExecutorMonoLoadHookLog), "mono");
+        "mono_loadhook_log", &ExecutorMonoLoadHookLog, "mono");
     void* node = stub ? ExecutorAllocDefaultMspaceOrFallback(16, 24) : nullptr;
     if (!stub || !node) {
         return;
@@ -10760,7 +14019,7 @@ void ExecutorMaybeInstallMonoLoadHookLogger() {
     std::memcpy(reinterpret_cast<void*>(np + 16), &zero, 8);
     std::memcpy(reinterpret_cast<void*>(kLoadHookList), &np, 8);
     const u64 post_stub = GetAndroidX64NativeHleStub(
-        "mono_loadhook_post", reinterpret_cast<u64>(&ExecutorMonoLoadHookPostLog), "mono");
+        "mono_loadhook_post", &ExecutorMonoLoadHookPostLog, "mono");
     void* post_node = post_stub ? ExecutorAllocDefaultMspaceOrFallback(16, 24) : nullptr;
     if (post_stub && post_node) {
         const u64 pp = reinterpret_cast<u64>(post_node);
@@ -11419,22 +14678,22 @@ u64 ExecutorBuildMonoCorlibSearchHook() {
         return 0;
     }
     const u64 should = GetAndroidX64NativeHleStub(
-        "mono_corlib_decide", reinterpret_cast<u64>(&ExecutorMonoCorlibShouldResolve), "mono");
+        "mono_corlib_decide", &ExecutorMonoCorlibShouldResolve, "mono");
     const u64 synthfn = GetAndroidX64NativeHleStub(
-        "mono_corlib_synth", reinterpret_cast<u64>(&ExecutorMonoCorlibSynth), "mono");
+        "mono_corlib_synth", &ExecutorMonoCorlibSynth, "mono");
     const u64 imgprobe = GetAndroidX64NativeHleStub(
-        "mono_img_probe", reinterpret_cast<u64>(&ExecutorMonoImageProbe), "mono");
+        "mono_img_probe", &ExecutorMonoImageProbe, "mono");
     const u64 fixguid = GetAndroidX64NativeHleStub(
-        "mono_fix_guid", reinterpret_cast<u64>(&ExecutorMonoFixImageGuid), "mono");
+        "mono_fix_guid", &ExecutorMonoFixImageGuid, "mono");
     if (!should || !synthfn || !imgprobe || !fixguid) {
         return 0;
     }
     const u64 domain_get = g_mono_domain_get_addr;
     const u64 domain_open = g_mono_domain_assembly_open_addr;
     const u64 open_enter = GetAndroidX64NativeHleStub(
-        "mono_search_open_enter", reinterpret_cast<u64>(&ExecutorMonoSearchOpenEnter), "mono");
+        "mono_search_open_enter", &ExecutorMonoSearchOpenEnter, "mono");
     const u64 open_leave = GetAndroidX64NativeHleStub(
-        "mono_search_open_leave", reinterpret_cast<u64>(&ExecutorMonoSearchOpenLeave), "mono");
+        "mono_search_open_leave", &ExecutorMonoSearchOpenLeave, "mono");
     const bool use_domain_open =
         domain_get && domain_open && open_enter && open_leave &&
         access("/data/data/app.lsx4.android/files/lsx4-home/run-disable-mono-search-open",
@@ -11443,11 +14702,12 @@ u64 ExecutorBuildMonoCorlibSearchHook() {
         access("/data/data/app.lsx4.android/files/lsx4-home/run-mono-search-synth",
                F_OK) == 0;
     constexpr u32 kSearchHookSlots = 3;
-    if (g_android_x64_native_hle_next_slot <= UsedStubEntries + (kSearchHookSlots - 1)) {
+    const AndroidX64StubReservation reservation =
+        ReserveAndroidX64HighStubs(kSearchHookSlots, false);
+    if (!reservation) {
         return 0;
     }
-    g_android_x64_native_hle_next_slot -= kSearchHookSlots;
-    const u32 slot = g_android_x64_native_hle_next_slot;
+    const u32 slot = reservation.slot;
     u8* code = GetAndroidX64StubSlot(slot);
     if (!code) {
         return 0;
@@ -11586,12 +14846,14 @@ u64 ExecutorMakeMonoConfigInterposer(u64 real_addr) {
         return real_addr;
     }
     const u64 logger = GetAndroidX64NativeHleStub("mono_path_log",
-                                                  reinterpret_cast<u64>(&ExecutorMonoPathLog),
+                                                  &ExecutorMonoPathLog,
                                                   "mono");
-    if (g_android_x64_native_hle_next_slot <= UsedStubEntries) {
+    const AndroidX64StubReservation reservation =
+        ReserveAndroidX64HighStubs(1, false);
+    if (!reservation) {
         return real_addr;
     }
-    const u32 slot = --g_android_x64_native_hle_next_slot;
+    const u32 slot = reservation.slot;
     u8* code = GetAndroidX64StubSlot(slot);
     if (!code || !logger) {
         return real_addr;
@@ -11634,11 +14896,13 @@ u64 ExecutorMakeMonoDomainOpenInterposer(u64 real_addr) {
         g_mono_add_internal_call_addr && g_unity_compare_base_objects_icall_name &&
         g_unity_compare_base_objects_icall_target && g_unity_compare_base_objects_icall_once;
     const u64 logger = GetAndroidX64NativeHleStub(
-        "mono_domain_open_log", reinterpret_cast<u64>(&ExecutorMonoDomainOpenLog), "mono");
-    if (g_android_x64_native_hle_next_slot <= UsedStubEntries) {
+        "mono_domain_open_log", &ExecutorMonoDomainOpenLog, "mono");
+    const AndroidX64StubReservation reservation =
+        ReserveAndroidX64HighStubs(1, false);
+    if (!reservation) {
         return real_addr;
     }
-    const u32 slot = --g_android_x64_native_hle_next_slot;
+    const u32 slot = reservation.slot;
     u8* code = GetAndroidX64StubSlot(slot);
     if (!code || !logger) {
         return real_addr;
@@ -11748,15 +15012,17 @@ u64 ExecutorMakeMonoPathInterposer(u64 real_addr, bool register_preload_hook) {
         return real_addr;
     }
     const u64 logger = GetAndroidX64NativeHleStub("mono_path_log",
-                                                  reinterpret_cast<u64>(&ExecutorMonoPathLog),
+                                                  &ExecutorMonoPathLog,
                                                   "mono");
     (void)register_preload_hook;
     const bool do_hook = false;
     const u64 hook_stub = do_hook ? ExecutorBuildMonoCorlibSearchHook() : 0;
-    if (g_android_x64_native_hle_next_slot <= UsedStubEntries) {
+    const AndroidX64StubReservation reservation =
+        ReserveAndroidX64HighStubs(1, false);
+    if (!reservation) {
         return real_addr;
     }
-    const u32 slot = --g_android_x64_native_hle_next_slot;
+    const u32 slot = reservation.slot;
     u8* code = GetAndroidX64StubSlot(slot);
     if (!code || !logger) {
         return real_addr;
@@ -11819,14 +15085,14 @@ void ExecutorPatchLibcInternalAllocators(u64 exec_seg_addr, u64 exec_seg_size) {
         0x54, 0x53, 0x48, 0x83, 0xec, 0x18, 0x48, 0x89, 0xf3, 0x45, 0x31};
 
     const u64 malloc_stub = GetAndroidX64NativeHleStub(
-        "executor_int_malloc", reinterpret_cast<u64>(&ExecutorLibcMalloc), "libc_internal");
+        "executor_int_malloc", &ExecutorLibcMalloc, "libc_internal");
     const u64 mspace_calloc_stub = GetAndroidX64NativeHleStub(
-        "executor_int_mspace_calloc", reinterpret_cast<u64>(&ExecutorMspaceCalloc),
+        "executor_int_mspace_calloc", &ExecutorMspaceCalloc,
         "libc_internal");
     const u64 realloc_stub = GetAndroidX64NativeHleStub(
-        "executor_int_realloc", reinterpret_cast<u64>(&ExecutorLibcRealloc), "libc_internal");
+        "executor_int_realloc", &ExecutorLibcRealloc, "libc_internal");
     const u64 free_stub = GetAndroidX64NativeHleStub(
-        "executor_int_free", reinterpret_cast<u64>(&ExecutorLibcFree), "libc_internal");
+        "executor_int_free", &ExecutorLibcFree, "libc_internal");
     if (!malloc_stub || !mspace_calloc_stub || !realloc_stub || !free_stub) {
         std::fprintf(stderr,
                      "[EXECUTOR_LIBC_INTERNAL_REDIRECT] stub alloc failed m=%p c=%p r=%p f=%p (skipped)\n",

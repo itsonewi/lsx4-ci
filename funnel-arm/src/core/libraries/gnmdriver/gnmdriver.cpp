@@ -1,3 +1,11 @@
+#if defined(LSX4_APPLE_RUNTIME)
+#include "AppleHostServices.h"
+#define LSX4_GNM_HOST_TID() Lsx4::Apple::HostThreadId()
+#else
+#define LSX4_GNM_HOST_TID() gettid()
+#endif
+#include <stdexcept>
+#include "executor/optional_host_import.h"
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -12,18 +20,19 @@
 #include <string>
 #include <thread>
 #include <vector>
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 #include <android/log.h>
 #include <pthread.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
 extern "C" int executor_lsx4_android_install_mono_explicit_sigsegv_guard()
-    __attribute__((weak));
-extern "C" void executor_live_dump_posix_sem_records(const char* reason) __attribute__((weak));
+    LSX4_OPTIONAL_HOST_IMPORT;
+extern "C" void executor_live_dump_posix_sem_records(const char* reason) LSX4_OPTIONAL_HOST_IMPORT;
 #endif
 
 #include "executor/gnmcap_format.h"
+#include "executor/android_performance_hint.h"
 #include "gnm_error.h"
 #include "gnmdriver.h"
 
@@ -54,29 +63,45 @@ extern Frontend::WindowSDL* g_window;
 std::unique_ptr<Vulkan::Presenter> presenter;
 std::unique_ptr<AmdGpu::Liverpool> liverpool;
 
-#ifdef __ANDROID__
-extern "C" std::uint64_t executor_imt_overflow_count() __attribute__((weak));
-extern "C" std::uint64_t executor_imt_alloc_overflow_count() __attribute__((weak));
-extern "C" std::uint64_t executor_imt_tail_overflow_count() __attribute__((weak));
-extern "C" void executor_mono_vtnull_dump() __attribute__((weak));
-extern "C" void executor_mono_vcall_entry_dump() __attribute__((weak));
-extern "C" void executor_lsx4_register_guest_gc_roots() __attribute__((weak));
-extern "C" void executor_mono_value_copy_dump() __attribute__((weak));
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+extern "C" std::uint64_t executor_imt_overflow_count() LSX4_OPTIONAL_HOST_IMPORT;
+extern "C" std::uint64_t executor_imt_alloc_overflow_count() LSX4_OPTIONAL_HOST_IMPORT;
+extern "C" std::uint64_t executor_imt_tail_overflow_count() LSX4_OPTIONAL_HOST_IMPORT;
+extern "C" void executor_mono_vtnull_dump() LSX4_OPTIONAL_HOST_IMPORT;
+extern "C" void executor_mono_vcall_entry_dump() LSX4_OPTIONAL_HOST_IMPORT;
+extern "C" void executor_lsx4_register_guest_gc_roots() LSX4_OPTIONAL_HOST_IMPORT;
+extern "C" void executor_mono_value_copy_dump() LSX4_OPTIONAL_HOST_IMPORT;
 extern "C" void executor_lsx4_android_dump_box64_emu_states(const char* reason)
-    __attribute__((weak));
+    LSX4_OPTIONAL_HOST_IMPORT;
 extern "C" void executor_live_hle_flight_dump(const char* reason, u64 builder_total,
                                               u64 builder_draw, u64 builder_shader,
                                               u64 active_cb, u64 active_dw)
-    __attribute__((weak));
-extern "C" void executor_jit_dump_thread_states(const char* reason) __attribute__((weak));
+    LSX4_OPTIONAL_HOST_IMPORT;
+extern "C" void executor_jit_dump_thread_states(const char* reason) LSX4_OPTIONAL_HOST_IMPORT;
 extern "C" void executor_live_dump_unity_thread_rips(const char* reason, int pulse);
-extern "C" void executor_live_dump_kernel_sem_records(const char* reason) __attribute__((weak));
+extern "C" void executor_live_dump_kernel_sem_records(const char* reason) LSX4_OPTIONAL_HOST_IMPORT;
 extern "C" void executor_live_dump_mutex_wait_ledger(const char* reason, int pulse)
-    __attribute__((weak));
-extern "C" int executor_lsx4_android_runtime_jit_active() __attribute__((weak));
+    LSX4_OPTIONAL_HOST_IMPORT;
+extern "C" int executor_lsx4_android_runtime_jit_active() LSX4_OPTIONAL_HOST_IMPORT;
 
 static bool ExecutorTraceLiveWide() {
     static const bool enabled = std::getenv("EXECUTOR_TRACE_LIVE_WIDE_HOT") != nullptr;
+    return enabled;
+}
+
+static bool ExecutorLiveTelemetryEnabled() {
+    // Live counters are diagnostic-only. Production must stay quiet even if a
+    // launcher forgot the legacy run-live-quiet marker, so diagnostics require
+    // a positive opt-in instead of relying on a negative environment gate.
+    static const bool enabled = [] {
+        const char* value = std::getenv("EXECUTOR_LIVE_TELEMETRY");
+        const bool environment_enabled =
+            value != nullptr && value[0] != '\0' && value[0] != '0';
+        return ExecutorTraceLiveWide() || environment_enabled ||
+               ::access("/data/data/app.lsx4.android/files/lsx4-home/"
+                        "run-diagnostic-gnm-live-telemetry",
+                        F_OK) == 0;
+    }();
     return enabled;
 }
 
@@ -108,6 +133,9 @@ static std::array<ExecutorLiveSubmittedDcb, 16> g_live_submitted_dcbs{};
 static std::size_t g_live_submitted_dcb_cursor{};
 
 static void ExecutorLiveFrameStats(const char* event, u64 frames) {
+    if (!ExecutorLiveTelemetryEnabled()) {
+        return;
+    }
     using Clock = std::chrono::steady_clock;
     static std::mutex stats_mutex;
     static auto start = Clock::now();
@@ -241,6 +269,44 @@ static void ExecutorLiveGnmBuilderLog(const char* api, const char* result, const
                                       u32 size, const char* detail = "",
                                       const ExecutorLiveGnmBuilderKind kind =
                                           ExecutorLiveGnmBuilderKind::Auto) {
+    const bool collect_live_telemetry = ExecutorLiveTelemetryEnabled();
+    // Active command-buffer bounds feed only the non-JIT submit-done fallback.
+    // Once the guest has used the explicit submit path, that fallback is
+    // permanently ineligible.  Avoid all string scans and atomics from then on
+    // unless live diagnostics were explicitly requested.
+    if (!collect_live_telemetry &&
+        g_live_submit_calls.load(std::memory_order_relaxed) != 0) {
+        return;
+    }
+    if (api && cmdbuf && result && std::strcmp(result, "OK") == 0) {
+        const auto begin = reinterpret_cast<uintptr_t>(cmdbuf);
+        const auto end = begin + static_cast<uintptr_t>(size) * sizeof(u32);
+        if (std::strstr(api, "DrawInit") != nullptr) {
+            g_live_active_cmdbuf.store(begin, std::memory_order_relaxed);
+            g_live_active_cmdbuf_end.store(end, std::memory_order_relaxed);
+            g_live_active_cmdbuf_size.store(size, std::memory_order_relaxed);
+        } else {
+            const auto base = g_live_active_cmdbuf.load(std::memory_order_relaxed);
+            if (base != 0 && begin >= base && begin - base < (1u << 20)) {
+                auto previous_end = g_live_active_cmdbuf_end.load(std::memory_order_relaxed);
+                while (end > previous_end &&
+                       !g_live_active_cmdbuf_end.compare_exchange_weak(
+                           previous_end, end, std::memory_order_relaxed)) {
+                }
+                const auto tracked_end =
+                    g_live_active_cmdbuf_end.load(std::memory_order_relaxed);
+                if (tracked_end > base) {
+                    g_live_active_cmdbuf_size.store(
+                        static_cast<u32>((tracked_end - base) / sizeof(u32)),
+                        std::memory_order_relaxed);
+                }
+            }
+        }
+    }
+    if (!collect_live_telemetry) {
+        return;
+    }
+
     if (api) {
         const bool is_shader = kind == ExecutorLiveGnmBuilderKind::Shader ||
                                (kind == ExecutorLiveGnmBuilderKind::Auto &&
@@ -277,31 +343,12 @@ static void ExecutorLiveGnmBuilderLog(const char* api, const char* result, const
         }
         if (cmdbuf && result && std::strcmp(result, "OK") == 0) {
             const auto begin = reinterpret_cast<uintptr_t>(cmdbuf);
-            const auto end = begin + static_cast<uintptr_t>(size) * sizeof(u32);
             if (std::strstr(api, "DrawInit") != nullptr) {
-                g_live_active_cmdbuf.store(begin, std::memory_order_relaxed);
-                g_live_active_cmdbuf_end.store(end, std::memory_order_relaxed);
-                g_live_active_cmdbuf_size.store(size, std::memory_order_relaxed);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                 AmdGpu::RenderWaveTrace::BuilderBegin(begin);
 #endif
-            } else {
-                const auto base = g_live_active_cmdbuf.load(std::memory_order_relaxed);
-                if (base != 0 && begin >= base && begin - base < (1u << 20)) {
-                    auto previous_end = g_live_active_cmdbuf_end.load(std::memory_order_relaxed);
-                    while (end > previous_end &&
-                           !g_live_active_cmdbuf_end.compare_exchange_weak(
-                               previous_end, end, std::memory_order_relaxed)) {
-                    }
-                    const auto tracked_end = g_live_active_cmdbuf_end.load(std::memory_order_relaxed);
-                    if (tracked_end > base) {
-                        g_live_active_cmdbuf_size.store(
-                            static_cast<u32>((tracked_end - base) / sizeof(u32)),
-                            std::memory_order_relaxed);
-                    }
-                }
             }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             if (kind == ExecutorLiveGnmBuilderKind::Auto &&
                 ExecutorLiveGnmApiIsActualDraw(api)) {
                 AmdGpu::RenderWaveTrace::BuilderDraw(ExecutorRenderWaveCmdbufIdentity(cmdbuf),
@@ -362,7 +409,7 @@ static void ExecutorLiveGnmUnknownLog(const char* name) {
                         "builderTotal=%llu builderDraw=%llu activeCb=0x%llx activeSize=%u",
                         name ? name : "<null>", thread_name[0] ? thread_name : "<unnamed>",
                         static_cast<unsigned long long>(
-                            static_cast<uintptr_t>(pthread_self())),
+                            uintptr_t(pthread_self())),
                         static_cast<unsigned long long>(
                             g_live_gnm_builder_total.load(std::memory_order_relaxed)),
                         static_cast<unsigned long long>(
@@ -663,7 +710,7 @@ std::mutex g_presenter_init_mutex;
 
 bool EnsureGnmPresenter(const char* reason) {
     if (presenter) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         if (ExecutorTraceLiveWide()) {
             __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
                                 "[EXECUTOR_LIVE_GNM_PRESENTER] result=already reason=%s",
@@ -674,7 +721,7 @@ bool EnsureGnmPresenter(const char* reason) {
     }
     std::scoped_lock init_lock{g_presenter_init_mutex};
     if (presenter) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         if (ExecutorTraceLiveWide()) {
             __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
                                 "[EXECUTOR_LIVE_GNM_PRESENTER] result=already_after_lock reason=%s",
@@ -686,7 +733,7 @@ bool EnsureGnmPresenter(const char* reason) {
     if (!g_window) {
         LOG_ERROR(Lib_GnmDriver, "EXECUTOR_GNM_PRESENTER phase=ensure result=no_window reason={}",
                   reason);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
                             "[EXECUTOR_LIVE_GNM_PRESENTER] result=no_window reason=%s",
                             reason ? reason : "<null>");
@@ -697,7 +744,7 @@ bool EnsureGnmPresenter(const char* reason) {
         presenter = std::make_unique<Vulkan::Presenter>(*g_window, liverpool.get());
         Libraries::VideoOut::ReplayBufferRegistrationsToPresenter();
         LOG_INFO(Lib_GnmDriver, "EXECUTOR_GNM_PRESENTER phase=ensure result=OK reason={}", reason);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
                             "[EXECUTOR_LIVE_GNM_PRESENTER] result=OK reason=%s",
                             reason ? reason : "<null>");
@@ -708,7 +755,7 @@ bool EnsureGnmPresenter(const char* reason) {
         LOG_ERROR(Lib_GnmDriver,
                   "EXECUTOR_GNM_PRESENTER phase=ensure result=failed reason={} error={}", reason,
                   e.what());
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
                             "[EXECUTOR_LIVE_GNM_PRESENTER] result=failed reason=%s error=%s",
                             reason ? reason : "<null>", e.what());
@@ -719,7 +766,7 @@ bool EnsureGnmPresenter(const char* reason) {
         LOG_ERROR(Lib_GnmDriver,
                   "EXECUTOR_GNM_PRESENTER phase=ensure result=failed reason={} error=unknown",
                   reason);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
                             "[EXECUTOR_LIVE_GNM_PRESENTER] result=failed reason=%s error=unknown",
                             reason ? reason : "<null>");
@@ -781,16 +828,32 @@ static void ResetSubmissionLock(Platform::InterruptId irq) {
 static bool WaitGpuIdle(const char* where = "gnm_wait_gpu_idle") {
     HLE_TRACE;
     std::unique_lock lock{m_submission};
-#ifdef __ANDROID__
-    (void)where;
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     constexpr auto WaitSlice = std::chrono::milliseconds{250};
+    // A PS4 submit after sceGnmSubmitDone does not wait for the GPU; the lock
+    // only orders frames. A GPU queue parked on a label that this thread writes
+    // after submitting never goes idle, so the lock is released after a bound.
+    constexpr auto MaxLockWait = std::chrono::milliseconds{100};
+    const auto lock_deadline = std::chrono::steady_clock::now() + MaxLockWait;
     while (submission_lock != 0) {
         if (liverpool && liverpool->IsRendererTerminal()) {
             submission_lock = 0;
             cv_lock.notify_all();
             return false;
         }
-        cv_lock.wait_for(lock, WaitSlice, [] { return submission_lock == 0; });
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= lock_deadline) {
+            static std::atomic<u32> released_logs{0};
+            if (released_logs.fetch_add(1, std::memory_order_relaxed) < 16) {
+                std::fprintf(stderr, "[LSX4_SUBMIT_LOCK_RELEASED] where=%s waitMs=%lld\n",
+                             where, static_cast<long long>(MaxLockWait.count()));
+            }
+            submission_lock = 0;
+            cv_lock.notify_all();
+            break;
+        }
+        cv_lock.wait_until(lock, std::min(lock_deadline, now + WaitSlice),
+                           [] { return submission_lock == 0; });
     }
     if (liverpool && liverpool->IsRendererTerminal()) {
         return false;
@@ -802,7 +865,7 @@ static bool WaitGpuIdle(const char* where = "gnm_wait_gpu_idle") {
 #endif
 }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 static bool ExecutorEnvFlag(const char* name) {
     const char* value = std::getenv(name);
     return value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0;
@@ -864,7 +927,7 @@ static inline bool IsValidEventType(Platform::InterruptId id) {
 
 s32 PS4_SYSV_ABI sceGnmAddEqEvent(OrbisKernelEqueue eq, u64 id, void* udata) {
     LOG_TRACE(Lib_GnmDriver, "called");
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (ExecutorTraceHotGnmEqEvent()) {
         __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
                             "[EXECUTOR_LIVE_GNM_EQ_EVENT] op=add_enter eq=%ld id=0x%llx udata=%p",
@@ -874,7 +937,7 @@ s32 PS4_SYSV_ABI sceGnmAddEqEvent(OrbisKernelEqueue eq, u64 id, void* udata) {
 
     auto equeue = GetEqueue(eq);
     if (!equeue) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         __android_log_print(ANDROID_LOG_WARN, "LSX4Native",
                             "[EXECUTOR_LIVE_GNM_EQ_EVENT] op=add_missing_eq eq=%ld id=0x%llx",
                             eq, static_cast<unsigned long long>(id));
@@ -903,7 +966,7 @@ s32 PS4_SYSV_ABI sceGnmAddEqEvent(OrbisKernelEqueue eq, u64 id, void* udata) {
             equeue->TriggerEvent(static_cast<GnmEventType>(id),
                                  OrbisKernelEvent::Filter::GraphicsCore,
                                  reinterpret_cast<void*>(id));
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             if (id == static_cast<u64>(GnmEventType::GfxEop)) {
                 AmdGpu::ExecutorEopTraceEqTrigger(id, static_cast<s64>(eq));
             }
@@ -916,7 +979,7 @@ s32 PS4_SYSV_ABI sceGnmAddEqEvent(OrbisKernelEqueue eq, u64 id, void* udata) {
 #endif
         },
         equeue);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (ExecutorTraceHotGnmEqEvent()) {
         __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
                             "[EXECUTOR_LIVE_GNM_EQ_EVENT] op=add_return eq=%ld id=0x%llx rc=0",
@@ -1051,7 +1114,22 @@ void PS4_SYSV_ABI sceGnmDingDong(u32 gnm_vqid, u32 next_offs_dw) {
     HLE_TRACE;
     LOG_DEBUG(Lib_GnmDriver, "vqid {}, offset_dw {}", gnm_vqid, next_offs_dw);
 
-    if (gnm_vqid == 0) {
+    if (gnm_vqid == 0 || gnm_vqid > Liverpool::NumComputeRings) {
+        return;
+    }
+
+    const auto vqid = gnm_vqid - 1;
+    auto& offs_dw = asc_next_offs_dw[vqid];
+
+    if (next_offs_dw == offs_dw) {
+        return;
+    }
+
+    // ASC is a real GPU submission path and may precede the first graphics
+    // submit.  The Android FEX route creates the presenter lazily, so consume
+    // no ring data until its rasterizer exists; otherwise ProcessCompute
+    // advances the queue while silently dropping initialization dispatches.
+    if (!EnsureGnmPresenter("sceGnmDingDong")) {
         return;
     }
 
@@ -1063,14 +1141,14 @@ void PS4_SYSV_ABI sceGnmDingDong(u32 gnm_vqid, u32 next_offs_dw) {
         DebugState.PauseGuestThreads();
     }
 
-    auto vqid = gnm_vqid - 1;
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    // The translated guest and the renderer can access one allocation through
+    // different normal-cacheable host VA aliases.  Publish all ring writes once
+    // at the guest-to-GPU ownership boundary before copying either wrap segment.
+    // This is one CPU DMB, not a GPU wait, lock, poll, or per-packet check.
+    std::atomic_thread_fence(std::memory_order_acq_rel);
+#endif
     auto& asc_queue = liverpool->asc_queues[{vqid}];
-
-    auto& offs_dw = asc_next_offs_dw[vqid];
-
-    if (next_offs_dw == offs_dw) {
-        return;
-    }
 
     if (next_offs_dw < offs_dw && next_offs_dw != 0) {
         liverpool->SubmitAsc(gnm_vqid, {reinterpret_cast<const u32*>(asc_queue.map_addr) + offs_dw,
@@ -1208,7 +1286,7 @@ u32 PS4_SYSV_ABI sceGnmDispatchInitDefaultHardwareState(u32* cmdbuf, u32 size) {
 s32 PS4_SYSV_ABI sceGnmDrawIndex(u32* cmdbuf, u32 size, u32 index_count, uintptr_t index_addr,
                                  u32 flags, u32 type) {
     LOG_TRACE(Lib_GnmDriver, "called");
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (ExecutorTraceLiveWide()) {
         __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
                             "[EXECUTOR_LIVE_GNM_DRAW] api=sceGnmDrawIndex cmdbuf=%p size=%u count=%u index=0x%llx flags=0x%x type=%u",
@@ -1242,13 +1320,13 @@ s32 PS4_SYSV_ABI sceGnmDrawIndex(u32* cmdbuf, u32 size, u32 index_count, uintptr
         draw_index->draw_initiator = sceKernelIsNeoMode() ? flags & 0xe0000000u : 0;
 
         WriteTrailingNop<3>(cmdbuf + 6);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         ExecutorLiveGnmBuilderLog("sceGnmDrawIndex", "OK", cmdbuf, size);
         ExecutorLiveDumpBuilderTail("sceGnmDrawIndex", cmdbuf, size);
 #endif
         return ORBIS_OK;
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmBuilderLog("sceGnmDrawIndex", "bad_args", cmdbuf, size);
 #endif
     return -1;
@@ -1256,7 +1334,7 @@ s32 PS4_SYSV_ABI sceGnmDrawIndex(u32* cmdbuf, u32 size, u32 index_count, uintptr
 
 s32 PS4_SYSV_ABI sceGnmDrawIndexAuto(u32* cmdbuf, u32 size, u32 index_count, u32 flags) {
     LOG_TRACE(Lib_GnmDriver, "called");
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (ExecutorTraceLiveWide()) {
         __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
                             "[EXECUTOR_LIVE_GNM_DRAW] api=sceGnmDrawIndexAuto cmdbuf=%p size=%u count=%u flags=0x%x",
@@ -1283,13 +1361,13 @@ s32 PS4_SYSV_ABI sceGnmDrawIndexAuto(u32* cmdbuf, u32 size, u32 index_count, u32
             cmdbuf, PM4ShaderType::ShaderGraphics, index_count,
             sceKernelIsNeoMode() ? flags & 0xe0000000u | 2u : 2u);
         WriteTrailingNop<3>(cmdbuf);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         ExecutorLiveGnmBuilderLog("sceGnmDrawIndexAuto", "OK", cmdbuf - 3, size);
         ExecutorLiveDumpBuilderTail("sceGnmDrawIndexAuto", cmdbuf - 3, size);
 #endif
         return ORBIS_OK;
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmBuilderLog("sceGnmDrawIndexAuto", "bad_args", cmdbuf, size);
 #endif
     return -1;
@@ -1316,12 +1394,12 @@ s32 PS4_SYSV_ABI sceGnmDrawIndexIndirect(u32* cmdbuf, u32 size, u32 data_offset,
 
         cmdbuf += 4;
         WriteTrailingNop<3>(cmdbuf);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         ExecutorLiveGnmBuilderLog("sceGnmDrawIndexIndirect", "OK", cmdbuf - 7, size);
 #endif
         return ORBIS_OK;
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmBuilderLog("sceGnmDrawIndexIndirect", "bad_args", cmdbuf, size);
 #endif
     return -1;
@@ -1359,12 +1437,12 @@ s32 PS4_SYSV_ABI sceGnmDrawIndexIndirectCountMulti(u32* cmdbuf, u32 size, u32 da
 
         cmdbuf += 9;
         WriteTrailingNop<2>(cmdbuf);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         ExecutorLiveGnmBuilderLog("sceGnmDrawIndexIndirectCountMulti", "OK", cmdbuf - 14, size);
 #endif
         return ORBIS_OK;
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmBuilderLog("sceGnmDrawIndexIndirectCountMulti", "bad_args", cmdbuf, size);
 #endif
     return -1;
@@ -1394,12 +1472,12 @@ int PS4_SYSV_ABI sceGnmDrawIndexIndirectMulti(u32* cmdbuf, u32 size, u32 data_of
 
         cmdbuf += 6;
         WriteTrailingNop<3>(cmdbuf);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         ExecutorLiveGnmBuilderLog("sceGnmDrawIndexIndirectMulti", "OK", cmdbuf - 9, size);
 #endif
         return ORBIS_OK;
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmBuilderLog("sceGnmDrawIndexIndirectMulti", "bad_args", cmdbuf, size);
 #endif
     return -1;
@@ -1423,12 +1501,12 @@ s32 PS4_SYSV_ABI sceGnmDrawIndexOffset(u32* cmdbuf, u32 size, u32 index_offset, 
                            sceKernelIsNeoMode() ? flags & 0xe0000000u : 0u);
 
         WriteTrailingNop<3>(cmdbuf);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         ExecutorLiveGnmBuilderLog("sceGnmDrawIndexOffset", "OK", cmdbuf - 5, size);
 #endif
         return ORBIS_OK;
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmBuilderLog("sceGnmDrawIndexOffset", "bad_args", cmdbuf, size);
 #endif
     return -1;
@@ -1454,12 +1532,12 @@ s32 PS4_SYSV_ABI sceGnmDrawIndirect(u32* cmdbuf, u32 size, u32 data_offset, u32 
 
         cmdbuf += 4;
         WriteTrailingNop<3>(cmdbuf);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         ExecutorLiveGnmBuilderLog("sceGnmDrawIndirect", "OK", cmdbuf - 7, size);
 #endif
         return ORBIS_OK;
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmBuilderLog("sceGnmDrawIndirect", "bad_args", cmdbuf, size);
 #endif
     return -1;
@@ -1492,12 +1570,12 @@ s32 PS4_SYSV_ABI sceGnmDrawIndirectMulti(u32* cmdbuf, u32 size, u32 data_offset,
 
         cmdbuf += 6;
         WriteTrailingNop<3>(cmdbuf);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         ExecutorLiveGnmBuilderLog("sceGnmDrawIndirectMulti", "OK", cmdbuf - 9, size);
 #endif
         return ORBIS_OK;
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmBuilderLog("sceGnmDrawIndirectMulti", "bad_args", cmdbuf, size);
 #endif
     return -1;
@@ -1507,7 +1585,7 @@ u32 PS4_SYSV_ABI sceGnmDrawInitDefaultHardwareState(u32* cmdbuf, u32 size) {
     LOG_TRACE(Lib_GnmDriver, "called");
 
     if (size < HwInitPacketSize) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         ExecutorLiveGnmBuilderLog("sceGnmDrawInitDefaultHardwareState", "bad_size", cmdbuf, size);
 #endif
         return 0;
@@ -1529,7 +1607,7 @@ u32 PS4_SYSV_ABI sceGnmDrawInitDefaultHardwareState(u32* cmdbuf, u32 size) {
     };
 
     const u32 written = SetupContext(cmdbuf, size, true);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmBuilderLog("sceGnmDrawInitDefaultHardwareState", "OK", cmdbuf, written,
                               "written=256");
 #endif
@@ -1540,7 +1618,7 @@ u32 PS4_SYSV_ABI sceGnmDrawInitDefaultHardwareState175(u32* cmdbuf, u32 size) {
     LOG_TRACE(Lib_GnmDriver, "called");
 
     if (size < HwInitPacketSize) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         ExecutorLiveGnmBuilderLog("sceGnmDrawInitDefaultHardwareState175", "bad_size", cmdbuf,
                                   size);
 #endif
@@ -1556,7 +1634,7 @@ u32 PS4_SYSV_ABI sceGnmDrawInitDefaultHardwareState175(u32* cmdbuf, u32 size) {
     const auto cmdbuf_left = cmdbuf_end - cmdbuf - 1;
     WriteTrailingNop(cmdbuf, cmdbuf_left);
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmBuilderLog("sceGnmDrawInitDefaultHardwareState175", "OK", cmdbuf_begin,
                               HwInitPacketSize,
                               "written=256");
@@ -1568,7 +1646,7 @@ u32 PS4_SYSV_ABI sceGnmDrawInitDefaultHardwareState200(u32* cmdbuf, u32 size) {
     LOG_TRACE(Lib_GnmDriver, "called");
 
     if (size < HwInitPacketSize) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         ExecutorLiveGnmBuilderLog("sceGnmDrawInitDefaultHardwareState200", "bad_size", cmdbuf,
                                   size);
 #endif
@@ -1602,7 +1680,7 @@ u32 PS4_SYSV_ABI sceGnmDrawInitDefaultHardwareState200(u32* cmdbuf, u32 size) {
     };
 
     const u32 written = SetupContext200(cmdbuf, size, true);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmBuilderLog("sceGnmDrawInitDefaultHardwareState200", "OK", cmdbuf, written,
                               "written=256");
 #endif
@@ -1613,7 +1691,7 @@ u32 PS4_SYSV_ABI sceGnmDrawInitDefaultHardwareState350(u32* cmdbuf, u32 size) {
     LOG_TRACE(Lib_GnmDriver, "called");
 
     if (size < HwInitPacketSize) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         ExecutorLiveGnmBuilderLog("sceGnmDrawInitDefaultHardwareState350", "bad_size", cmdbuf,
                                   size);
 #endif
@@ -1647,7 +1725,7 @@ u32 PS4_SYSV_ABI sceGnmDrawInitDefaultHardwareState350(u32* cmdbuf, u32 size) {
     };
 
     const u32 written = SetupContext350(cmdbuf, size, true);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmBuilderLog("sceGnmDrawInitDefaultHardwareState350", "OK", cmdbuf, written,
                               "written=256");
 #endif
@@ -1659,7 +1737,7 @@ u32 PS4_SYSV_ABI sceGnmDrawInitToDefaultContextState(u32* cmdbuf, u32 size) {
 
     constexpr auto CtxInitPacketSize = 0x20u;
     if (size != CtxInitPacketSize) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         ExecutorLiveGnmBuilderLog("sceGnmDrawInitToDefaultContextState", "bad_size", cmdbuf, size);
 #endif
         return 0;
@@ -1670,7 +1748,7 @@ u32 PS4_SYSV_ABI sceGnmDrawInitToDefaultContextState(u32* cmdbuf, u32 size) {
     } else {
         std::memcpy(cmdbuf, CtxInitSequence.data(), CtxInitSequence.size() * 4);
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmBuilderLog("sceGnmDrawInitToDefaultContextState", "OK", cmdbuf, size,
                               "written=32");
 #endif
@@ -1682,7 +1760,7 @@ u32 PS4_SYSV_ABI sceGnmDrawInitToDefaultContextState400(u32* cmdbuf, u32 size) {
 
     constexpr auto CtxInitPacketSize = 0x100u;
     if (size != CtxInitPacketSize) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         ExecutorLiveGnmBuilderLog("sceGnmDrawInitToDefaultContextState400", "bad_size", cmdbuf,
                                   size);
 #endif
@@ -1699,7 +1777,7 @@ u32 PS4_SYSV_ABI sceGnmDrawInitToDefaultContextState400(u32* cmdbuf, u32 size) {
     } else {
         std::memcpy(cmdbuf, CtxInitSequence400.data(), CtxInitSequence400.size() * 4);
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmBuilderLog("sceGnmDrawInitToDefaultContextState400", "OK", cmdbuf, size,
                               "written=256");
 #endif
@@ -1920,7 +1998,7 @@ void PS4_SYSV_ABI sceGnmGpuPaDebugLeave() {
 s32 PS4_SYSV_ABI sceGnmInsertDingDongMarker(u32* cmdbuf, u32 size) {
     LOG_TRACE(Lib_GnmDriver, "called");
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     static std::atomic<bool> traced{false};
     if (!traced.exchange(true, std::memory_order_relaxed)) {
         __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
@@ -1943,12 +2021,12 @@ s32 PS4_SYSV_ABI sceGnmInsertPopMarker(u32* cmdbuf, u32 size) {
         cmdbuf =
             WritePacket<PM4ItOpcode::Nop>(cmdbuf, PM4ShaderType::ShaderGraphics,
                                           PM4CmdNop::PayloadType::DebugMarkerPop, 0u, 0u, 0u, 0u);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         ExecutorLiveGnmBuilderLog("sceGnmInsertPopMarker", "OK", cmdbuf - 6, size);
 #endif
         return ORBIS_OK;
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmBuilderLog("sceGnmInsertPopMarker", "bad_args", cmdbuf, size);
 #endif
     return -1;
@@ -1956,10 +2034,14 @@ s32 PS4_SYSV_ABI sceGnmInsertPopMarker(u32* cmdbuf, u32 size) {
 
 s32 PS4_SYSV_ABI sceGnmInsertPushColorMarker(u32* cmdbuf, u32 size, const char* marker, u32 color) {
     LOG_TRACE(Lib_GnmDriver, "called");
-#ifdef __ANDROID__
-    char detail[160]{};
-    std::snprintf(detail, sizeof(detail), "marker=\"%.96s\" color=0x%x",
-                  marker ? marker : "<null>", color);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    const char* detail = "";
+    char detail_buffer[160];
+    if (ExecutorLiveTelemetryEnabled()) {
+        std::snprintf(detail_buffer, sizeof(detail_buffer), "marker=\"%.96s\" color=0x%x",
+                      marker ? marker : "<null>", color);
+        detail = detail_buffer;
+    }
 #endif
 
     if (cmdbuf && marker) {
@@ -1976,13 +2058,13 @@ s32 PS4_SYSV_ABI sceGnmInsertPushColorMarker(u32* cmdbuf, u32 size, const char* 
                 color;
             std::memset(reinterpret_cast<u8*>(&nop->data_block[1]) + marker_len + 8 + sizeof(u32),
                         0, packet_size * 4 - marker_len - 8 - sizeof(u32));
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             ExecutorLiveGnmBuilderLog("sceGnmInsertPushColorMarker", "OK", cmdbuf, size, detail);
 #endif
             return ORBIS_OK;
         }
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmBuilderLog("sceGnmInsertPushColorMarker", "bad_args", cmdbuf, size, detail);
 #endif
     return -1;
@@ -1990,9 +2072,14 @@ s32 PS4_SYSV_ABI sceGnmInsertPushColorMarker(u32* cmdbuf, u32 size, const char* 
 
 s32 PS4_SYSV_ABI sceGnmInsertPushMarker(u32* cmdbuf, u32 size, const char* marker) {
     LOG_TRACE(Lib_GnmDriver, "called");
-#ifdef __ANDROID__
-    char detail[144]{};
-    std::snprintf(detail, sizeof(detail), "marker=\"%.96s\"", marker ? marker : "<null>");
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    const char* detail = "";
+    char detail_buffer[144];
+    if (ExecutorLiveTelemetryEnabled()) {
+        std::snprintf(detail_buffer, sizeof(detail_buffer), "marker=\"%.96s\"",
+                      marker ? marker : "<null>");
+        detail = detail_buffer;
+    }
 #endif
 
     if (cmdbuf && marker) {
@@ -2007,13 +2094,13 @@ s32 PS4_SYSV_ABI sceGnmInsertPushMarker(u32* cmdbuf, u32 size, const char* marke
             std::memcpy(&nop->data_block[1], marker, marker_len);
             std::memset(reinterpret_cast<u8*>(&nop->data_block[1]) + marker_len, 0,
                         packet_size * 4 - marker_len);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             ExecutorLiveGnmBuilderLog("sceGnmInsertPushMarker", "OK", cmdbuf, size, detail);
 #endif
             return ORBIS_OK;
         }
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmBuilderLog("sceGnmInsertPushMarker", "bad_args", cmdbuf, size, detail);
 #endif
     return -1;
@@ -2026,9 +2113,14 @@ int PS4_SYSV_ABI sceGnmInsertSetColorMarker() {
 
 s32 PS4_SYSV_ABI sceGnmInsertSetMarker(u32* cmdbuf, u32 size, const char* marker) {
     LOG_TRACE(Lib_GnmDriver, "called");
-#ifdef __ANDROID__
-    char detail[144]{};
-    std::snprintf(detail, sizeof(detail), "marker=\"%.96s\"", marker ? marker : "<null>");
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    const char* detail = "";
+    char detail_buffer[144];
+    if (ExecutorLiveTelemetryEnabled()) {
+        std::snprintf(detail_buffer, sizeof(detail_buffer), "marker=\"%.96s\"",
+                      marker ? marker : "<null>");
+        detail = detail_buffer;
+    }
 #endif
 
     if (cmdbuf && marker) {
@@ -2043,13 +2135,13 @@ s32 PS4_SYSV_ABI sceGnmInsertSetMarker(u32* cmdbuf, u32 size, const char* marker
             std::memcpy(&nop->data_block[1], marker, marker_len);
             std::memset(reinterpret_cast<u8*>(&nop->data_block[1]) + marker_len, 0,
                         packet_size * 4 - marker_len);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             ExecutorLiveGnmBuilderLog("sceGnmInsertSetMarker", "OK", cmdbuf, size, detail);
 #endif
             return ORBIS_OK;
         }
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmBuilderLog("sceGnmInsertSetMarker", "bad_args", cmdbuf, size, detail);
 #endif
     return -1;
@@ -2064,7 +2156,7 @@ s32 PS4_SYSV_ABI sceGnmInsertWaitFlipDone(u32* cmdbuf, u32 size, s32 vo_handle, 
     LOG_TRACE(Lib_GnmDriver, "called");
 
     if (size != 7) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         __android_log_print(ANDROID_LOG_ERROR, "LSX4Native",
                             "[EXECUTOR_LIVE_GNM_WAIT_FLIP] result=bad_size cmdbuf=%p size=%u handle=%d buf=%u",
                             cmdbuf, size, vo_handle, buf_idx);
@@ -2082,7 +2174,7 @@ s32 PS4_SYSV_ABI sceGnmInsertWaitFlipDone(u32* cmdbuf, u32 size, s32 vo_handle, 
     const bool resolved_buf =
         VideoOut::ExecutorResolveVoBufferIndex(vo_handle, buf_idx, &effective_buf_idx);
     const auto* labels = reinterpret_cast<const u64*>(label_addr);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (ExecutorTraceLiveWide()) {
         const u64 label0 = labels ? labels[0] : 0;
         const u64 label1 = labels ? labels[1] : 0;
@@ -2114,8 +2206,10 @@ s32 PS4_SYSV_ABI sceGnmInsertWaitFlipDone(u32* cmdbuf, u32 size, s32 vo_handle, 
     wait_reg_mem->ref = 0u;
     wait_reg_mem->mask = 0xffff'ffffu;
     wait_reg_mem->poll_interval = 10u;
-#ifdef __ANDROID__
-    if (std::getenv("EXECUTOR_LIVE_FORCE_FLIP_DONE") != nullptr) {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    static const bool force_flip_done =
+        std::getenv("EXECUTOR_LIVE_FORCE_FLIP_DONE") != nullptr;
+    if (force_flip_done) {
         const uintptr_t poll_addr = *reinterpret_cast<uintptr_t*>(&wait_reg_mem->poll_addr_lo);
         const u32 value = wait_reg_mem->ref;
         const bool wrote = VideoOut::ExecutorTryWriteVoLabelAlias(
@@ -2135,13 +2229,18 @@ s32 PS4_SYSV_ABI sceGnmInsertWaitFlipDone(u32* cmdbuf, u32 size, s32 vo_handle, 
             wait_reg_mem->poll_interval, wait_reg_mem->raw);
     }
 #endif
-#ifdef __ANDROID__
-    char builder_detail[160]{};
-    const uintptr_t builder_poll_addr = *reinterpret_cast<uintptr_t*>(&wait_reg_mem->poll_addr_lo);
-    std::snprintf(builder_detail, sizeof(builder_detail),
-                  "handle=%d requested=%u effective=%u resolved=%u wait=%u poll=0x%llx",
-                  vo_handle, buf_idx, effective_buf_idx, resolved_buf ? 1u : 0u, wait_buf_idx,
-                  static_cast<unsigned long long>(builder_poll_addr));
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    const char* builder_detail = "";
+    char builder_detail_buffer[160];
+    if (ExecutorLiveTelemetryEnabled()) {
+        const uintptr_t builder_poll_addr =
+            *reinterpret_cast<uintptr_t*>(&wait_reg_mem->poll_addr_lo);
+        std::snprintf(builder_detail_buffer, sizeof(builder_detail_buffer),
+                      "handle=%d requested=%u effective=%u resolved=%u wait=%u poll=0x%llx",
+                      vo_handle, buf_idx, effective_buf_idx, resolved_buf ? 1u : 0u, wait_buf_idx,
+                      static_cast<unsigned long long>(builder_poll_addr));
+        builder_detail = builder_detail_buffer;
+    }
     ExecutorLiveGnmBuilderLog("sceGnmInsertWaitFlipDone", "OK", cmdbuf, size, builder_detail);
     ExecutorLiveDumpBuilderTail("sceGnmInsertWaitFlipDone", cmdbuf, size);
 #endif
@@ -2155,8 +2254,8 @@ int PS4_SYSV_ABI sceGnmIsCoredumpValid() {
 
 bool PS4_SYSV_ABI sceGnmIsUserPaEnabled() {
     LOG_TRACE(Lib_GnmDriver, "called");
-    const bool enabled = std::getenv("EXECUTOR_LIVE_GNM_USER_PA") != nullptr;
-#ifdef __ANDROID__
+    static const bool enabled = std::getenv("EXECUTOR_LIVE_GNM_USER_PA") != nullptr;
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (ExecutorTraceLiveWide()) {
         __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
                             "[EXECUTOR_LIVE_GNM_RETURN] api=sceGnmIsUserPaEnabled value=%u",
@@ -2173,7 +2272,7 @@ int PS4_SYSV_ABI sceGnmLogicalCuIndexToPhysicalCuIndex() {
 
 s32 PS4_SYSV_ABI sceGnmLogicalCuMaskToPhysicalCuMask(s64, s32 logical_cu_mask) {
     LOG_INFO(Lib_GnmDriver, "called, logical_cu_mask: {}", logical_cu_mask);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     static std::atomic<bool> traced{false};
     if (!traced.exchange(true, std::memory_order_relaxed)) {
         __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
@@ -2221,6 +2320,7 @@ int PS4_SYSV_ABI sceGnmMapComputeQueue(u32 pipe_id, u32 queue_id, VAddr ring_bas
              gnm_vqid);
 
     const auto& queue = liverpool->asc_queues[vqid];
+    asc_next_offs_dw[vqid.index] = 0;
     *queue.read_addr = 0u;
 
     return gnm_vqid;
@@ -2283,7 +2383,7 @@ s32 PS4_SYSV_ABI sceGnmRegisterResource(void* res_handle, void* owner_handle, co
 
 int PS4_SYSV_ABI sceGnmRequestFlipAndSubmitDone() {
     LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
                         "[EXECUTOR_LIVE_GNM_REQUEST_SUBMIT_DONE] api=sceGnmRequestFlipAndSubmitDone");
 #endif
@@ -2292,7 +2392,7 @@ int PS4_SYSV_ABI sceGnmRequestFlipAndSubmitDone() {
 
 int PS4_SYSV_ABI sceGnmRequestFlipAndSubmitDoneForWorkload() {
     LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     __android_log_print(
         ANDROID_LOG_INFO, "LSX4Native",
         "[EXECUTOR_LIVE_GNM_REQUEST_SUBMIT_DONE] api=sceGnmRequestFlipAndSubmitDoneForWorkload");
@@ -2422,6 +2522,28 @@ s32 PS4_SYSV_ABI sceGnmSetCsShaderWithModifier(u32* cmdbuf, u32 size, const u32*
     return ORBIS_OK;
 }
 
+#if defined(LSX4_APPLE_RUNTIME)
+// Built-in GCN arrays reside below the Apple guest arena in Mach-O. Publish
+// unchanged bytes through the shared memory manager so GPU ownership and
+// snapshot tracking use the same route as guest-provided shader programs.
+static uintptr_t PublishAppleEmbeddedShader(std::span<const u32> code) {
+    constexpr u64 alignment = 0x4000;
+    const u64 bytes = Common::AlignUp(AmdGpu::ShaderBinaryProbeBytes, alignment);
+    auto* memory = Core::Memory::Instance();
+    void* mapped{};
+    const auto result = memory->MapMemory(&mapped, Core::DEFAULT_MAPPING_BASE, bytes,
+        Core::MemoryProt::CpuReadWrite | Core::MemoryProt::GpuRead,
+        Core::MemoryMapFlags{}, Core::VMAType::Flexible, "gnm_embedded_shader");
+    if (result != 0 || mapped == nullptr)
+        throw std::runtime_error("Unable to publish built-in GCN shader");
+    std::memcpy(mapped, code.data(), code.size_bytes());
+    if (memory->Protect(reinterpret_cast<VAddr>(mapped), bytes,
+                        Core::MemoryProt::CpuRead | Core::MemoryProt::GpuRead) != 0)
+        throw std::runtime_error("Unable to protect built-in GCN shader");
+    return reinterpret_cast<uintptr_t>(mapped);
+}
+#endif
+
 s32 PS4_SYSV_ABI sceGnmSetEmbeddedPsShader(u32* cmdbuf, u32 size, u32 shader_id,
                                            u32 shader_modifier) {
     LOG_TRACE(Lib_GnmDriver, "called");
@@ -2443,7 +2565,11 @@ s32 PS4_SYSV_ABI sceGnmSetEmbeddedPsShader(u32* cmdbuf, u32 size, u32 shader_id,
         0x0fe000f0u, 0u, 0xc0000u, 4u, 0u, 4u, 2u, 2u, 0u, 0u, 0x10u, 0xfu, 0xcu, 0u, 0u, 0u,
     };
 
+#if defined(LSX4_APPLE_RUNTIME)
+    static const auto shader0_addr = PublishAppleEmbeddedShader(ps0_code);
+#else
     const auto shader0_addr = uintptr_t(ps0_code.data());
+#endif
     const static u32 ps0_regs[] = {
         u32(shader0_addr >> 8), u32(shader0_addr >> 40), 0xc0000u, 4u, 0u, 4u, 2u, 2u, 0u, 0u, 0x10u, 0xfu, 0xcu};
 
@@ -2457,7 +2583,11 @@ s32 PS4_SYSV_ABI sceGnmSetEmbeddedPsShader(u32* cmdbuf, u32 size, u32 shader_id,
         0x0fe000f2u, 0u, 0x2000u, 0u, 0u, 2u, 2u, 2u, 0u, 0u, 0x10u, 3u, 0xcu,
     };
 
+#if defined(LSX4_APPLE_RUNTIME)
+    static const auto shader1_addr = PublishAppleEmbeddedShader(ps1_code);
+#else
     const auto shader1_addr = uintptr_t(ps1_code.data());
+#endif
     const static u32 ps1_regs[] = {
         u32(shader1_addr >> 8), u32(shader1_addr >> 40), 0x2000u, 0u, 0u, 2u, 2u, 2u, 0u, 0u, 0x10u, 3u, 0xcu};
     const auto ps_regs = shader_id == 0 ? ps0_regs : ps1_regs;
@@ -2508,7 +2638,11 @@ s32 PS4_SYSV_ABI sceGnmSetEmbeddedVsShader(u32* cmdbuf, u32 size, u32 shader_id,
         0x0fe000f1u, 0u, 0x000c0000u, 4u, 0u, 4u, 0u, 7u,
     };
 
+#if defined(LSX4_APPLE_RUNTIME)
+    static const auto shader_addr = PublishAppleEmbeddedShader(shader_code);
+#else
     const auto shader_addr = uintptr_t(shader_code.data());
+#endif
     const static u32 vs_regs[] = {
         u32(shader_addr >> 8), u32(shader_addr >> 40), 0xc0000u, 4, 0, 4, 0, 7};
 
@@ -2552,7 +2686,7 @@ s32 PS4_SYSV_ABI sceGnmSetEsShader(u32* cmdbuf, u32 size, const u32* es_regs, u3
     cmdbuf = PM4CmdSetData::SetShReg(cmdbuf, 0xcau, var, es_regs[3]);
 
     WriteTrailingNop<11>(cmdbuf);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     AmdGpu::RenderWaveTrace::BuilderShader(
         AmdGpu::RenderWaveTrace::Stage::Es, ExecutorRenderWaveCmdbufIdentity(cmdbuf_begin),
         reinterpret_cast<uintptr_t>(cmdbuf_begin), u64{es_regs[0]} << 8);
@@ -2591,7 +2725,7 @@ s32 PS4_SYSV_ABI sceGnmSetGsShader(u32* cmdbuf, u32 size, const u32* gs_regs) {
     cmdbuf = PM4CmdSetData::SetContextReg(cmdbuf, 0x2e4u, gs_regs[6]);
 
     WriteTrailingNop<11>(cmdbuf);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     AmdGpu::RenderWaveTrace::BuilderShader(
         AmdGpu::RenderWaveTrace::Stage::Gs, ExecutorRenderWaveCmdbufIdentity(cmdbuf_begin),
         reinterpret_cast<uintptr_t>(cmdbuf_begin), u64{gs_regs[0]} << 8);
@@ -2624,7 +2758,7 @@ s32 PS4_SYSV_ABI sceGnmSetHsShader(u32* cmdbuf, u32 size, const u32* hs_regs, u3
     cmdbuf = PM4CmdSetData::SetContextReg(cmdbuf, 0x2d6u, param4);
 
     WriteTrailingNop<11>(cmdbuf);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     AmdGpu::RenderWaveTrace::BuilderShader(
         AmdGpu::RenderWaveTrace::Stage::Hs, ExecutorRenderWaveCmdbufIdentity(cmdbuf_begin),
         reinterpret_cast<uintptr_t>(cmdbuf_begin), u64{hs_regs[0]} << 8);
@@ -2663,7 +2797,7 @@ s32 PS4_SYSV_ABI sceGnmSetLsShader(u32* cmdbuf, u32 size, const u32* ls_regs, u3
     cmdbuf = PM4CmdSetData::SetShReg(cmdbuf, 0x14au, var, ls_regs[3]);
 
     WriteTrailingNop<11>(cmdbuf);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     AmdGpu::RenderWaveTrace::BuilderShader(
         AmdGpu::RenderWaveTrace::Stage::Ls, ExecutorRenderWaveCmdbufIdentity(cmdbuf_begin),
         reinterpret_cast<uintptr_t>(cmdbuf_begin), u64{ls_regs[0]} << 8);
@@ -2674,7 +2808,7 @@ s32 PS4_SYSV_ABI sceGnmSetLsShader(u32* cmdbuf, u32 size, const u32* ls_regs, u3
 s32 PS4_SYSV_ABI sceGnmSetPsShader(u32* cmdbuf, u32 size, const u32* ps_regs) {
     LOG_TRACE(Lib_GnmDriver, "called");
     const u32* cmdbuf_begin = cmdbuf;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (ExecutorTraceLiveWide()) {
         __android_log_print(
             ANDROID_LOG_INFO, "LSX4Native",
@@ -2685,7 +2819,7 @@ s32 PS4_SYSV_ABI sceGnmSetPsShader(u32* cmdbuf, u32 size, const u32* ps_regs) {
 #endif
 
     if (!cmdbuf || size <= 0x27) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         ExecutorLiveGnmBuilderLog("sceGnmSetPsShader", "bad_size", cmdbuf, size, "",
                                   ExecutorLiveGnmBuilderKind::Shader);
 #endif
@@ -2699,7 +2833,7 @@ s32 PS4_SYSV_ABI sceGnmSetPsShader(u32* cmdbuf, u32 size, const u32* ps_regs) {
     } else {
         if (ps_regs[1] != 0) {
             LOG_ERROR(Lib_GnmDriver, "Invalid shader address.");
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             ExecutorLiveGnmBuilderLog("sceGnmSetPsShader", "bad_shader_addr", cmdbuf, size, "",
                                       ExecutorLiveGnmBuilderKind::Shader);
 #endif
@@ -2720,7 +2854,7 @@ s32 PS4_SYSV_ABI sceGnmSetPsShader(u32* cmdbuf, u32 size, const u32* ps_regs) {
 
         WriteTrailingNop<11>(cmdbuf);
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     AmdGpu::RenderWaveTrace::BuilderShader(
         AmdGpu::RenderWaveTrace::Stage::Ps, ExecutorRenderWaveCmdbufIdentity(cmdbuf_begin),
         reinterpret_cast<uintptr_t>(cmdbuf_begin), ps_regs ? u64{ps_regs[0]} << 8 : 0);
@@ -2735,7 +2869,7 @@ s32 PS4_SYSV_ABI sceGnmSetPsShader(u32* cmdbuf, u32 size, const u32* ps_regs) {
 s32 PS4_SYSV_ABI sceGnmSetPsShader350(u32* cmdbuf, u32 size, const u32* ps_regs) {
     LOG_TRACE(Lib_GnmDriver, "called");
     const u32* cmdbuf_begin = cmdbuf;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (ExecutorTraceLiveWide()) {
         __android_log_print(
             ANDROID_LOG_INFO, "LSX4Native",
@@ -2746,7 +2880,7 @@ s32 PS4_SYSV_ABI sceGnmSetPsShader350(u32* cmdbuf, u32 size, const u32* ps_regs)
 #endif
 
     if (!cmdbuf || size <= 0x27) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         ExecutorLiveGnmBuilderLog("sceGnmSetPsShader350", "bad_size", cmdbuf, size, "",
                                   ExecutorLiveGnmBuilderKind::Shader);
 #endif
@@ -2761,7 +2895,7 @@ s32 PS4_SYSV_ABI sceGnmSetPsShader350(u32* cmdbuf, u32 size, const u32* ps_regs)
     } else {
         if (ps_regs[1] != 0) {
             LOG_ERROR(Lib_GnmDriver, "Invalid shader address.");
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             ExecutorLiveGnmBuilderLog("sceGnmSetPsShader350", "bad_shader_addr", cmdbuf, size,
                                       "", ExecutorLiveGnmBuilderKind::Shader);
 #endif
@@ -2782,7 +2916,7 @@ s32 PS4_SYSV_ABI sceGnmSetPsShader350(u32* cmdbuf, u32 size, const u32* ps_regs)
 
         WriteTrailingNop<11>(cmdbuf);
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     AmdGpu::RenderWaveTrace::BuilderShader(
         AmdGpu::RenderWaveTrace::Stage::Ps, ExecutorRenderWaveCmdbufIdentity(cmdbuf_begin),
         reinterpret_cast<uintptr_t>(cmdbuf_begin), ps_regs ? u64{ps_regs[0]} << 8 : 0);
@@ -2853,7 +2987,7 @@ s32 PS4_SYSV_ABI sceGnmSetVgtControl(u32* cmdbuf, u32 size, u32 prim_group_sz_mi
 s32 PS4_SYSV_ABI sceGnmSetVsShader(u32* cmdbuf, u32 size, const u32* vs_regs, u32 shader_modifier) {
     LOG_TRACE(Lib_GnmDriver, "called");
     const u32* cmdbuf_begin = cmdbuf;
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (ExecutorTraceLiveWide()) {
         __android_log_print(
             ANDROID_LOG_INFO, "LSX4Native",
@@ -2864,7 +2998,7 @@ s32 PS4_SYSV_ABI sceGnmSetVsShader(u32* cmdbuf, u32 size, const u32* vs_regs, u3
 #endif
 
     if (!cmdbuf || size <= 0x1c) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         ExecutorLiveGnmBuilderLog("sceGnmSetVsShader", "bad_size", cmdbuf, size, "",
                                   ExecutorLiveGnmBuilderKind::Shader);
 #endif
@@ -2873,7 +3007,7 @@ s32 PS4_SYSV_ABI sceGnmSetVsShader(u32* cmdbuf, u32 size, const u32* vs_regs, u3
 
     if (!vs_regs) {
         LOG_ERROR(Lib_GnmDriver, "Null pointer passed as argument");
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         ExecutorLiveGnmBuilderLog("sceGnmSetVsShader", "null_regs", cmdbuf, size, "",
                                   ExecutorLiveGnmBuilderKind::Shader);
 #endif
@@ -2882,7 +3016,7 @@ s32 PS4_SYSV_ABI sceGnmSetVsShader(u32* cmdbuf, u32 size, const u32* vs_regs, u3
 
     if (shader_modifier & 0xfcfffc3f) {
         LOG_ERROR(Lib_GnmDriver, "Invalid modifier mask");
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         ExecutorLiveGnmBuilderLog("sceGnmSetVsShader", "bad_modifier", cmdbuf, size, "",
                                   ExecutorLiveGnmBuilderKind::Shader);
 #endif
@@ -2891,7 +3025,7 @@ s32 PS4_SYSV_ABI sceGnmSetVsShader(u32* cmdbuf, u32 size, const u32* vs_regs, u3
 
     if (vs_regs[1] != 0) {
         LOG_ERROR(Lib_GnmDriver, "Invalid shader address");
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         ExecutorLiveGnmBuilderLog("sceGnmSetVsShader", "bad_shader_addr", cmdbuf, size, "",
                                   ExecutorLiveGnmBuilderKind::Shader);
 #endif
@@ -2906,7 +3040,7 @@ s32 PS4_SYSV_ABI sceGnmSetVsShader(u32* cmdbuf, u32 size, const u32* vs_regs, u3
     cmdbuf = PM4CmdSetData::SetContextReg(cmdbuf, 0x1c3u, vs_regs[5]);
 
     WriteTrailingNop<11>(cmdbuf);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     AmdGpu::RenderWaveTrace::BuilderShader(
         AmdGpu::RenderWaveTrace::Stage::Vs, ExecutorRenderWaveCmdbufIdentity(cmdbuf_begin),
         reinterpret_cast<uintptr_t>(cmdbuf_begin), u64{vs_regs[0]} << 8);
@@ -3127,7 +3261,7 @@ static inline s32 PatchFlipRequest(u32* cmdbuf, u32 size, u32 vo_handle, u32 buf
     u32 effective_buf_idx = buf_idx;
     if (VideoOut::ExecutorResolveVoBufferIndex(static_cast<s32>(vo_handle), buf_idx,
                                                &effective_buf_idx)) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         if (effective_buf_idx != buf_idx) {
             __android_log_print(ANDROID_LOG_WARN, "LSX4Native",
                                 "[EXECUTOR_GNM_FLIP_INDEX_FIXUP] handle=%u requested=%u effective=%u",
@@ -3204,16 +3338,18 @@ static inline s32 PatchFlipRequest(u32* cmdbuf, u32 size, u32 vo_handle, u32 buf
         }
     }
 
-#ifdef __ANDROID__
-    static std::atomic<u32> patched_flip_write_log_count{0};
-    const u32 patched_flip_write_log =
-        patched_flip_write_log_count.fetch_add(1, std::memory_order_relaxed);
-    if (patched_flip_write_log < 8) {
-        __android_log_print(
-            ANDROID_LOG_INFO, "LSX4Native",
-            "[EXECUTOR_PATCHED_FLIP_WRITTEN] ordinal=%u dcb=%p sizeDw=%u source=0x%x marker=0x%x count=%u buffer=%u",
-            patched_flip_write_log + 1, cmdbuf - (size - 64), size, backup[1],
-            nop->data_block[0], nop->header.count.Value(), buf_idx);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    if (ExecutorTraceLiveWide()) {
+        static std::atomic<u32> patched_flip_write_log_count{0};
+        const u32 patched_flip_write_log =
+            patched_flip_write_log_count.fetch_add(1, std::memory_order_relaxed);
+        if (patched_flip_write_log < 8) {
+            __android_log_print(
+                ANDROID_LOG_INFO, "LSX4Native",
+                "[EXECUTOR_PATCHED_FLIP_WRITTEN] ordinal=%u dcb=%p sizeDw=%u source=0x%x marker=0x%x count=%u buffer=%u",
+                patched_flip_write_log + 1, cmdbuf - (size - 64), size, backup[1],
+                nop->data_block[0], nop->header.count.Value(), buf_idx);
+        }
     }
 #endif
 
@@ -3233,6 +3369,18 @@ s32 PS4_SYSV_ABI sceGnmSubmitAndFlipCommandBuffersForWorkload(
     u32 workload, u32 count, u32* dcb_gpu_addrs[], u32* dcb_sizes_in_bytes, u32* ccb_gpu_addrs[],
     u32* ccb_sizes_in_bytes, u32 vo_handle, u32 buf_idx, u32 flip_mode, s64 flip_arg) {
     LOG_DEBUG(Lib_GnmDriver, "called [buf = {}]", buf_idx);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    if (ExecutorTraceLiveWide()) {
+        LOG_INFO(Lib_GnmDriver,
+                 "EXECUTOR_GNM_FLIP_ATTEMPT api=sceGnmSubmitAndFlipCommandBuffersForWorkload "
+                 "workload={} count={} vo_handle={} buf_idx={} flip_mode={} flip_arg={}",
+                 workload, count, vo_handle, buf_idx, flip_mode, flip_arg);
+        LOG_INFO(Lib_GnmDriver,
+                 "EXECUTOR_GNM_FLIP api=sceGnmSubmitAndFlipCommandBuffersForWorkload workload={} "
+                 "count={} vo_handle={} buf_idx={} flip_mode={} flip_arg={}",
+                 workload, count, vo_handle, buf_idx, flip_mode, flip_arg);
+    }
+#else
     LOG_INFO(Lib_GnmDriver,
              "EXECUTOR_GNM_FLIP_ATTEMPT api=sceGnmSubmitAndFlipCommandBuffersForWorkload "
              "workload={} count={} vo_handle={} buf_idx={} flip_mode={} flip_arg={}",
@@ -3241,6 +3389,7 @@ s32 PS4_SYSV_ABI sceGnmSubmitAndFlipCommandBuffersForWorkload(
              "EXECUTOR_GNM_FLIP api=sceGnmSubmitAndFlipCommandBuffersForWorkload workload={} "
              "count={} vo_handle={} buf_idx={} flip_mode={} flip_arg={}",
              workload, count, vo_handle, buf_idx, flip_mode, flip_arg);
+#endif
 
     auto* cmdbuf = dcb_gpu_addrs[count - 1];
     const auto size_dw = dcb_sizes_in_bytes[count - 1] / 4;
@@ -3258,7 +3407,7 @@ s32 PS4_SYSV_ABI sceGnmSubmitAndFlipCommandBuffersForWorkload(
 
 bool ExecutorEnsureLiverpoolForReplay() {
     if (liverpool) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
                             "[EXECUTOR_REPLAY_LIVERPOOL] result=already");
 #endif
@@ -3269,14 +3418,14 @@ bool ExecutorEnsureLiverpoolForReplay() {
         if (Config::copyGPUCmdBuffers()) {
             liverpool->ReserveCopyBufferSpace();
         }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
                             "[EXECUTOR_REPLAY_LIVERPOOL] result=created");
 #endif
         return true;
     } catch (const std::exception& e) {
         liverpool.reset();
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         __android_log_print(ANDROID_LOG_ERROR, "LSX4Native",
                             "[EXECUTOR_REPLAY_LIVERPOOL] result=failed error=%s", e.what());
 #endif
@@ -3289,7 +3438,7 @@ bool ExecutorEnsureGnmPresenter(const char* reason) {
 }
 
 bool ExecutorPresentReplayRT() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     g_live_present_rt_requests.fetch_add(1, std::memory_order_relaxed);
 #endif
     if (presenter) {
@@ -3299,7 +3448,7 @@ bool ExecutorPresentReplayRT() {
 }
 
 ExecutorGnmHudStats ExecutorGetGnmHudStats() noexcept {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     return {
         .builder_total = g_live_gnm_builder_total.load(std::memory_order_relaxed),
         .actual_draw = g_live_actual_draws.load(std::memory_order_relaxed),
@@ -3314,7 +3463,7 @@ ExecutorGnmHudStats ExecutorGetGnmHudStats() noexcept {
 }
 
 bool ExecutorLivePresentRtEnabled() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     static const bool enabled = std::getenv("EXECUTOR_LIVE_PRESENT_RT") != nullptr;
     return enabled;
 #else
@@ -3323,7 +3472,7 @@ bool ExecutorLivePresentRtEnabled() {
 }
 
 bool ExecutorLiveDirectPresentActive() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     return presenter && presenter->ExecutorLiveDirectPresentActive();
 #else
     return false;
@@ -3499,6 +3648,14 @@ bool ExecutorReplayForcePsConst() {
     return v;
 }
 
+bool ExecutorDiagnosticForcePsConstSolid() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("EXECUTOR_FORCE_PS_CONST_SOLID");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled;
+}
+
 bool ExecutorReplayIsRelocated(u64 addr) {
     if (!g_replay_active || addr == 0) {
         return false;
@@ -3562,7 +3719,7 @@ void ExecutorGnmCaptureOnDraw() {
 }
 
 void ExecutorGnmRecordActualDraw(u64 count) noexcept {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     g_live_actual_draws.fetch_add(count, std::memory_order_relaxed);
 #else
     (void)count;
@@ -3625,7 +3782,7 @@ static void ExecutorCaptureSubmitGnmcap(std::span<const u32> dcb_span, std::span
         return;
     }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (g_gnm_submit_seen++ < g_gnm_capture_skip) {
         return;
     }
@@ -3679,9 +3836,16 @@ int PS4_SYSV_ABI sceGnmSubmitCommandBuffersForWorkload(u32 workload, u32 count,
                                                        u32* dcb_sizes_in_bytes,
                                                        const u32* ccb_gpu_addrs[],
                                                        u32* ccb_sizes_in_bytes) {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    // Guest writes and CopyGuestPm4Words may use distinct host VA aliases for
+    // the same normal-cacheable backing.  The direct-HLE acquire fence cannot
+    // order the guest's preceding stores before those alias reads.  Publish the
+    // whole submission once here; one DMB covers init plus every DCB/CCB pair.
+    std::atomic_thread_fence(std::memory_order_acq_rel);
+#endif
     HLE_TRACE;
     LOG_DEBUG(Lib_GnmDriver, "called");
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     g_live_submit_calls.fetch_add(1, std::memory_order_relaxed);
     ExecutorLiveFrameStats("submit_enter", frames_submitted);
     if (ExecutorTraceLiveWide()) {
@@ -3736,13 +3900,13 @@ int PS4_SYSV_ABI sceGnmSubmitCommandBuffersForWorkload(u32 workload, u32 count,
         }
     }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     const bool live_sync_submit = ExecutorLiveGnmSyncSubmit();
     const bool live_gpu_trace = ExecutorTraceLiveWide();
     ExecutorLogLiveGnmStage("before_presenter", workload, 0, 0, 0);
 #endif
     const bool presenter_ready = EnsureGnmPresenter("sceGnmSubmitCommandBuffersForWorkload");
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (live_gpu_trace) {
         __android_log_print(
             ANDROID_LOG_INFO, "LSX4Native",
@@ -3755,7 +3919,7 @@ int PS4_SYSV_ABI sceGnmSubmitCommandBuffersForWorkload(u32 workload, u32 count,
     if (!WaitGpuIdle("sceGnmSubmitCommandBuffersForWorkload")) {
         return ORBIS_OK;
     }
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLogLiveGnmStage("after_submission_lock_idle", workload, 0, 0, 0);
 
     auto submit_gfx_live = [&](std::span<const u32> submit_dcb, std::span<const u32> submit_ccb,
@@ -3838,17 +4002,20 @@ int PS4_SYSV_ABI sceGnmSubmitCommandBuffersForWorkload(u32 workload, u32 count,
 
         const auto& dcb_span = std::span{dcb_gpu_addrs[cbpair], dcb_size_dw};
         const auto& ccb_span = std::span{ccb, ccb_size_dw};
-#ifdef __ANDROID__
-        char dcb_tag[64]{};
-        std::snprintf(dcb_tag, sizeof(dcb_tag), "submit_work%u_pair%u", workload, cbpair);
-        ExecutorLiveClassifyDcb(dcb_tag, dcb_gpu_addrs[cbpair], dcb_size_dw);
-        ExecutorLiveRememberExplicitDcb(dcb_gpu_addrs[cbpair],
-                                        ExecutorLiveAnalyzeDcb(dcb_gpu_addrs[cbpair], dcb_size_dw));
-        if (ccb && ccb_size_dw != 0) {
-            char ccb_tag[64]{};
-            std::snprintf(ccb_tag, sizeof(ccb_tag), "submit_work%u_pair%u_ccb", workload,
-                          cbpair);
-            ExecutorLiveDumpDwords(ccb_tag, ccb, std::min<u32>(ccb_size_dw, 16u));
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+        if (ExecutorLiveTelemetryEnabled()) {
+            char dcb_tag[64]{};
+            std::snprintf(dcb_tag, sizeof(dcb_tag), "submit_work%u_pair%u", workload, cbpair);
+            ExecutorLiveClassifyDcb(dcb_tag, dcb_gpu_addrs[cbpair], dcb_size_dw);
+            ExecutorLiveRememberExplicitDcb(
+                dcb_gpu_addrs[cbpair],
+                ExecutorLiveAnalyzeDcb(dcb_gpu_addrs[cbpair], dcb_size_dw));
+            if (ccb && ccb_size_dw != 0) {
+                char ccb_tag[64]{};
+                std::snprintf(ccb_tag, sizeof(ccb_tag), "submit_work%u_pair%u_ccb", workload,
+                              cbpair);
+                ExecutorLiveDumpDwords(ccb_tag, ccb, std::min<u32>(ccb_size_dw, 16u));
+            }
         }
 #endif
 
@@ -3883,7 +4050,7 @@ int PS4_SYSV_ABI sceGnmSubmitCommandBuffersForWorkload(u32 workload, u32 count,
         submit_gfx_live(dcb_span, ccb_span, "live_submit", cbpair);
     }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLogLiveGnmStage("before_return_ok", workload, 0, 0, 0);
 #endif
     return ORBIS_OK;
@@ -3897,9 +4064,12 @@ s32 PS4_SYSV_ABI sceGnmSubmitCommandBuffers(u32 count, const u32* dcb_gpu_addrs[
 }
 
 int PS4_SYSV_ABI sceGnmSubmitDone() {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    Executor::AndroidPerformanceHint::ReportProducerCycleComplete();
+#endif
     HLE_TRACE;
     LOG_DEBUG(Lib_GnmDriver, "called");
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (executor_lsx4_register_guest_gc_roots) {
         executor_lsx4_register_guest_gc_roots();
     }
@@ -3930,8 +4100,9 @@ int PS4_SYSV_ABI sceGnmSubmitDone() {
     }
     AmdGpu::ExecutorEopTraceSubmitDonePulse(submit_done_call);
     const bool submit_done_log =
-        submit_done_call <= 16 || (submit_done_call & (submit_done_call - 1)) == 0 ||
-        std::getenv("EXECUTOR_TRACE_LIVE_WIDE") != nullptr;
+        ExecutorLiveTelemetryEnabled() &&
+        (submit_done_call <= 16 || (submit_done_call & (submit_done_call - 1)) == 0 ||
+         std::getenv("EXECUTOR_TRACE_LIVE_WIDE") != nullptr);
     if (submit_done_log) {
         if (executor_mono_vtnull_dump) {
             executor_mono_vtnull_dump();
@@ -3971,8 +4142,18 @@ int PS4_SYSV_ABI sceGnmSubmitDone() {
         g_live_gnm_builder_draw.load(std::memory_order_relaxed) == 0) {
         executor_live_dump_unity_thread_rips("submitdone", static_cast<int>(submit_done_call));
     }
+    // Temporary live frontier probe: run-live-wait-trace already asks for an
+    // emulator-state dump, but older FEX adapters do not export the aggregate
+    // dump symbol.  Reuse the backend-neutral per-thread register oracle while
+    // the final startup submits are still in flight.
+    if (std::getenv("EXECUTOR_TRACE_LIVE_EMU_DUMP") != nullptr &&
+        submit_done_call >= 4 && submit_done_call <= 8) {
+        executor_live_dump_unity_thread_rips("submitdone-wait-trace",
+                                             static_cast<int>(submit_done_call));
+    }
     static std::atomic<bool> sync_frontier_dump_started{false};
-    if (executor_live_hle_flight_dump && submit_done_call == 10 &&
+    if (ExecutorLiveTelemetryEnabled() && executor_live_hle_flight_dump &&
+        submit_done_call == 10 &&
         g_live_gnm_builder_draw.load(std::memory_order_relaxed) == 0 &&
         !sync_frontier_dump_started.exchange(true, std::memory_order_relaxed)) {
         std::thread([] {
@@ -3982,7 +4163,7 @@ int PS4_SYSV_ABI sceGnmSubmitDone() {
                 g_live_gnm_builder_total.load(std::memory_order_relaxed),
                 g_live_gnm_builder_draw.load(std::memory_order_relaxed),
                 g_live_gnm_builder_shader.load(std::memory_order_relaxed),
-                reinterpret_cast<u64>(g_live_active_cmdbuf.load(std::memory_order_relaxed)),
+                static_cast<u64>(g_live_active_cmdbuf.load(std::memory_order_relaxed)),
                 g_live_active_cmdbuf_size.load(std::memory_order_relaxed));
             if (executor_live_dump_kernel_sem_records) {
                 executor_live_dump_kernel_sem_records("submitdone-sync-frontier");
@@ -3996,7 +4177,7 @@ int PS4_SYSV_ABI sceGnmSubmitDone() {
                 g_live_gnm_builder_total.load(std::memory_order_relaxed),
                 g_live_gnm_builder_draw.load(std::memory_order_relaxed),
                 g_live_gnm_builder_shader.load(std::memory_order_relaxed),
-                reinterpret_cast<u64>(g_live_active_cmdbuf.load(std::memory_order_relaxed)),
+                static_cast<u64>(g_live_active_cmdbuf.load(std::memory_order_relaxed)),
                 g_live_active_cmdbuf_size.load(std::memory_order_relaxed));
             if (executor_live_dump_kernel_sem_records) {
                 executor_live_dump_kernel_sem_records("submitdone-late-sync-frontier");
@@ -4021,7 +4202,7 @@ int PS4_SYSV_ABI sceGnmSubmitDone() {
                 g_live_gnm_builder_total.load(std::memory_order_relaxed),
                 g_live_gnm_builder_draw.load(std::memory_order_relaxed),
                 g_live_gnm_builder_shader.load(std::memory_order_relaxed),
-                reinterpret_cast<u64>(g_live_active_cmdbuf.load(std::memory_order_relaxed)),
+                static_cast<u64>(g_live_active_cmdbuf.load(std::memory_order_relaxed)),
                 g_live_active_cmdbuf_size.load(std::memory_order_relaxed));
         }
         executor_jit_dump_thread_states("submitdone-no-workload-draw");
@@ -4078,18 +4259,22 @@ int PS4_SYSV_ABI sceGnmSubmitDone() {
     const auto active_cb =
         reinterpret_cast<const u32*>(g_live_active_cmdbuf.load(std::memory_order_relaxed));
     const auto active_size = g_live_active_cmdbuf_size.load(std::memory_order_relaxed);
-    const auto analysis = ExecutorLiveAnalyzeDcb(active_cb, std::min<u32>(active_size, 4096u));
     const u64 previous_hash = g_live_autosubmitted_hash.load(std::memory_order_relaxed);
     const bool guest_used_explicit_submit =
         g_live_submit_calls.load(std::memory_order_relaxed) != 0;
     const bool jit_active = executor_lsx4_android_runtime_jit_active &&
                                   executor_lsx4_android_runtime_jit_active() != 0;
-    const bool active_dcb_already_submitted = ExecutorLiveWasExplicitlySubmitted(active_cb, analysis);
+    ExecutorLiveDcbAnalysis analysis{};
+    bool active_dcb_already_submitted = false;
+    if (!jit_active && !guest_used_explicit_submit) {
+        analysis = ExecutorLiveAnalyzeDcb(active_cb, std::min<u32>(active_size, 4096u));
+        active_dcb_already_submitted = ExecutorLiveWasExplicitlySubmitted(active_cb, analysis);
+    }
     const bool suppress_active_dcb =
         jit_active || active_dcb_already_submitted || guest_used_explicit_submit;
     if (!suppress_active_dcb && active_cb && analysis.draws != 0 &&
         analysis.valid_dwords != 0 && analysis.hash != previous_hash) {
-        Core::g_executor_render_tid.store(static_cast<int>(gettid()), std::memory_order_relaxed);
+        Core::g_executor_render_tid.store(static_cast<int>(LSX4_GNM_HOST_TID()), std::memory_order_relaxed);
         __android_log_print(
             ANDROID_LOG_WARN, "LSX4Native",
             "[EXECUTOR_LIVE_GNM_SUBMITDONE_DRAIN] stage=enter cb=%p validDw=%u draws=%u "
@@ -4110,6 +4295,10 @@ int PS4_SYSV_ABI sceGnmSubmitDone() {
                 analysis.valid_dwords, analysis.draws);
             __android_log_print(ANDROID_LOG_WARN, "LSX4Native",
                                 "[EXECUTOR_LIVE_GNM_SUBMITDONE_DRAIN] stage=before_submitgfx");
+            // This diagnostic non-JIT fallback bypasses the normal public submit
+            // boundary.  Pay one CPU DMB only when it actually hands guest-built
+            // commands to the physical-backing alias reader.
+            std::atomic_thread_fence(std::memory_order_acq_rel);
             liverpool->SubmitGfx(std::span<const u32>{active_cb, analysis.valid_dwords}, {});
             __android_log_print(ANDROID_LOG_WARN, "LSX4Native",
                                 "[EXECUTOR_LIVE_GNM_SUBMITDONE_DRAIN] stage=before_waitidle");
@@ -4134,7 +4323,7 @@ int PS4_SYSV_ABI sceGnmSubmitDone() {
         submission_lock = true;
     }
     liverpool->SubmitDone();
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (executor_live_dump_posix_sem_records &&
         (std::getenv("EXECUTOR_TRACE_LIVE_SYNC") ||
          std::getenv("EXECUTOR_TRACE_LIVE_WIDE"))) {
@@ -4144,9 +4333,9 @@ int PS4_SYSV_ABI sceGnmSubmitDone() {
     send_init_packet = true;
     ++frames_submitted;
     DebugState.IncGnmFrameNum();
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 #endif
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (submit_done_log) {
         __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
                             "[EXECUTOR_LIVE_GNM_SUBMIT_DONE] call=%llu stage=return frames=%llu",
@@ -4162,6 +4351,10 @@ int PS4_SYSV_ABI sceGnmSubmitDone() {
 }
 
 int PS4_SYSV_ABI sceGnmUnmapComputeQueue(u32 vqid) {
+    if (vqid == 0 || vqid > Liverpool::NumComputeRings) {
+        return ORBIS_GNM_ERROR_COMPUTEQUEUE_INVALID_QUEUE_ID;
+    }
+    asc_next_offs_dw[vqid - 1] = 0;
     liverpool->asc_queues.erase(Common::SlotId{vqid - 1});
     return ORBIS_OK;
 }
@@ -4452,7 +4645,7 @@ bool PS4_SYSV_ABI sceRazorIsLoaded() {
 }
 
 int PS4_SYSV_ABI Func_063D065A2D6359C3() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmUnknownLog("Func_063D065A2D6359C3");
 #endif
     LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
@@ -4460,7 +4653,7 @@ int PS4_SYSV_ABI Func_063D065A2D6359C3() {
 }
 
 int PS4_SYSV_ABI Func_0CABACAFB258429D() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmUnknownLog("Func_0CABACAFB258429D");
 #endif
     LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
@@ -4468,7 +4661,7 @@ int PS4_SYSV_ABI Func_0CABACAFB258429D() {
 }
 
 int PS4_SYSV_ABI Func_150CF336FC2E99A3() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmUnknownLog("Func_150CF336FC2E99A3");
 #endif
     LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
@@ -4476,7 +4669,7 @@ int PS4_SYSV_ABI Func_150CF336FC2E99A3() {
 }
 
 int PS4_SYSV_ABI Func_17CA687F9EE52D49() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmUnknownLog("Func_17CA687F9EE52D49");
 #endif
     LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
@@ -4484,7 +4677,7 @@ int PS4_SYSV_ABI Func_17CA687F9EE52D49() {
 }
 
 int PS4_SYSV_ABI Func_1870B89F759C6B45() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmUnknownLog("Func_1870B89F759C6B45");
 #endif
     LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
@@ -4492,7 +4685,7 @@ int PS4_SYSV_ABI Func_1870B89F759C6B45() {
 }
 
 int PS4_SYSV_ABI Func_26F9029EF68A955E() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmUnknownLog("Func_26F9029EF68A955E");
 #endif
     LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
@@ -4500,7 +4693,7 @@ int PS4_SYSV_ABI Func_26F9029EF68A955E() {
 }
 
 int PS4_SYSV_ABI Func_301E3DBBAB092DB0() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmUnknownLog("Func_301E3DBBAB092DB0");
 #endif
     LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
@@ -4508,7 +4701,7 @@ int PS4_SYSV_ABI Func_301E3DBBAB092DB0() {
 }
 
 int PS4_SYSV_ABI Func_30BAFE172AF17FEF() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmUnknownLog("Func_30BAFE172AF17FEF");
 #endif
     LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
@@ -4516,7 +4709,7 @@ int PS4_SYSV_ABI Func_30BAFE172AF17FEF() {
 }
 
 int PS4_SYSV_ABI Func_3E6A3E8203D95317() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmUnknownLog("Func_3E6A3E8203D95317");
 #endif
     LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
@@ -4524,7 +4717,7 @@ int PS4_SYSV_ABI Func_3E6A3E8203D95317() {
 }
 
 int PS4_SYSV_ABI Func_40FEEF0C6534C434() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmUnknownLog("Func_40FEEF0C6534C434");
 #endif
     LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
@@ -4532,7 +4725,7 @@ int PS4_SYSV_ABI Func_40FEEF0C6534C434() {
 }
 
 int PS4_SYSV_ABI Func_416B9079DE4CBACE() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmUnknownLog("Func_416B9079DE4CBACE");
 #endif
     LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
@@ -4540,7 +4733,7 @@ int PS4_SYSV_ABI Func_416B9079DE4CBACE() {
 }
 
 int PS4_SYSV_ABI Func_4774D83BB4DDBF9A() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmUnknownLog("Func_4774D83BB4DDBF9A");
 #endif
     LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
@@ -4548,7 +4741,7 @@ int PS4_SYSV_ABI Func_4774D83BB4DDBF9A() {
 }
 
 int PS4_SYSV_ABI Func_50678F1CCEEB9A00() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmUnknownLog("Func_50678F1CCEEB9A00");
 #endif
     LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
@@ -4556,7 +4749,7 @@ int PS4_SYSV_ABI Func_50678F1CCEEB9A00() {
 }
 
 int PS4_SYSV_ABI Func_54A2EC5FA4C62413() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmUnknownLog("Func_54A2EC5FA4C62413");
 #endif
     LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
@@ -4564,7 +4757,7 @@ int PS4_SYSV_ABI Func_54A2EC5FA4C62413() {
 }
 
 int PS4_SYSV_ABI Func_5A9C52C83138AE6B() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmUnknownLog("Func_5A9C52C83138AE6B");
 #endif
     LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
@@ -4572,7 +4765,7 @@ int PS4_SYSV_ABI Func_5A9C52C83138AE6B() {
 }
 
 int PS4_SYSV_ABI Func_5D22193A31EA1142() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmUnknownLog("Func_5D22193A31EA1142");
 #endif
     LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
@@ -4580,7 +4773,7 @@ int PS4_SYSV_ABI Func_5D22193A31EA1142() {
 }
 
 int PS4_SYSV_ABI Func_725A36DEBB60948D() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmUnknownLog("Func_725A36DEBB60948D");
 #endif
     LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
@@ -4588,7 +4781,7 @@ int PS4_SYSV_ABI Func_725A36DEBB60948D() {
 }
 
 int PS4_SYSV_ABI Func_8021A502FA61B9BB() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmUnknownLog("Func_8021A502FA61B9BB");
 #endif
     LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
@@ -4596,7 +4789,7 @@ int PS4_SYSV_ABI Func_8021A502FA61B9BB() {
 }
 
 int PS4_SYSV_ABI Func_9D002FE0FA40F0E6() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmUnknownLog("Func_9D002FE0FA40F0E6");
 #endif
     LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
@@ -4604,7 +4797,7 @@ int PS4_SYSV_ABI Func_9D002FE0FA40F0E6() {
 }
 
 int PS4_SYSV_ABI Func_9D297F36A7028B71() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmUnknownLog("Func_9D297F36A7028B71");
 #endif
     LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
@@ -4612,7 +4805,7 @@ int PS4_SYSV_ABI Func_9D297F36A7028B71() {
 }
 
 int PS4_SYSV_ABI Func_A2D7EC7A7BCF79B3() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmUnknownLog("Func_A2D7EC7A7BCF79B3");
 #endif
     LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
@@ -4620,7 +4813,7 @@ int PS4_SYSV_ABI Func_A2D7EC7A7BCF79B3() {
 }
 
 int PS4_SYSV_ABI Func_AA12A3CB8990854A() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmUnknownLog("Func_AA12A3CB8990854A");
 #endif
     LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
@@ -4628,7 +4821,7 @@ int PS4_SYSV_ABI Func_AA12A3CB8990854A() {
 }
 
 int PS4_SYSV_ABI Func_ADC8DDC005020BC6() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmUnknownLog("Func_ADC8DDC005020BC6");
 #endif
     LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
@@ -4636,7 +4829,7 @@ int PS4_SYSV_ABI Func_ADC8DDC005020BC6() {
 }
 
 int PS4_SYSV_ABI Func_B0A8688B679CB42D() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmUnknownLog("Func_B0A8688B679CB42D");
 #endif
     LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
@@ -4644,7 +4837,7 @@ int PS4_SYSV_ABI Func_B0A8688B679CB42D() {
 }
 
 int PS4_SYSV_ABI Func_B489020B5157A5FF() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmUnknownLog("Func_B489020B5157A5FF");
 #endif
     LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
@@ -4652,7 +4845,7 @@ int PS4_SYSV_ABI Func_B489020B5157A5FF() {
 }
 
 int PS4_SYSV_ABI Func_BADE7B4C199140DD() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmUnknownLog("Func_BADE7B4C199140DD");
 #endif
     LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
@@ -4660,7 +4853,7 @@ int PS4_SYSV_ABI Func_BADE7B4C199140DD() {
 }
 
 int PS4_SYSV_ABI Func_D1511B9DCFFB3DD9() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmUnknownLog("Func_D1511B9DCFFB3DD9");
 #endif
     LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
@@ -4668,7 +4861,7 @@ int PS4_SYSV_ABI Func_D1511B9DCFFB3DD9() {
 }
 
 int PS4_SYSV_ABI Func_D53446649B02E58E() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmUnknownLog("Func_D53446649B02E58E");
 #endif
     LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
@@ -4676,7 +4869,7 @@ int PS4_SYSV_ABI Func_D53446649B02E58E() {
 }
 
 int PS4_SYSV_ABI Func_D8B6E8E28E1EF0A3() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmUnknownLog("Func_D8B6E8E28E1EF0A3");
 #endif
     LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
@@ -4684,7 +4877,7 @@ int PS4_SYSV_ABI Func_D8B6E8E28E1EF0A3() {
 }
 
 int PS4_SYSV_ABI Func_D93D733A19DD7454() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmUnknownLog("Func_D93D733A19DD7454");
 #endif
     LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
@@ -4692,7 +4885,7 @@ int PS4_SYSV_ABI Func_D93D733A19DD7454() {
 }
 
 int PS4_SYSV_ABI Func_DE995443BC2A8317() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmUnknownLog("Func_DE995443BC2A8317");
 #endif
     LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
@@ -4700,7 +4893,7 @@ int PS4_SYSV_ABI Func_DE995443BC2A8317() {
 }
 
 int PS4_SYSV_ABI Func_DF6E9528150C23FF() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmUnknownLog("Func_DF6E9528150C23FF");
 #endif
     LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
@@ -4708,7 +4901,7 @@ int PS4_SYSV_ABI Func_DF6E9528150C23FF() {
 }
 
 int PS4_SYSV_ABI Func_ECB4C6BA41FE3350() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmUnknownLog("Func_ECB4C6BA41FE3350");
 #endif
     LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
@@ -4726,7 +4919,7 @@ int PS4_SYSV_ABI sceGnmDebugReset() {
 }
 
 int PS4_SYSV_ABI Func_C4C328B7CF3B4171() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmUnknownLog("Func_C4C328B7CF3B4171");
 #endif
     LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
@@ -4765,7 +4958,7 @@ int PS4_SYSV_ABI sceGnmRegisterOwnerForSystem() {
 }
 
 int PS4_SYSV_ABI Func_1C43886B16EE5530() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmUnknownLog("Func_1C43886B16EE5530");
 #endif
     LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
@@ -4773,7 +4966,7 @@ int PS4_SYSV_ABI Func_1C43886B16EE5530() {
 }
 
 int PS4_SYSV_ABI Func_81037019ECCD0E01() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmUnknownLog("Func_81037019ECCD0E01");
 #endif
     LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
@@ -4781,7 +4974,7 @@ int PS4_SYSV_ABI Func_81037019ECCD0E01() {
 }
 
 int PS4_SYSV_ABI Func_BFB41C057478F0BF() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmUnknownLog("Func_BFB41C057478F0BF");
 #endif
     LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
@@ -4789,7 +4982,7 @@ int PS4_SYSV_ABI Func_BFB41C057478F0BF() {
 }
 
 int PS4_SYSV_ABI Func_E51D44DB8151238C() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmUnknownLog("Func_E51D44DB8151238C");
 #endif
     LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
@@ -4797,7 +4990,7 @@ int PS4_SYSV_ABI Func_E51D44DB8151238C() {
 }
 
 int PS4_SYSV_ABI Func_F916890425496553() {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     ExecutorLiveGnmUnknownLog("Func_F916890425496553");
 #endif
     LOG_ERROR(Lib_GnmDriver, "(STUBBED) called");
@@ -4805,9 +4998,12 @@ int PS4_SYSV_ABI Func_F916890425496553() {
 }
 
 void RegisterLib(Core::Loader::SymbolsResolver* sym) {
+#if defined(LSX4_APPLE_RUNTIME)
+    if (!g_window) throw std::runtime_error("Apple Metal surface is not attached");
+#endif
     LOG_INFO(Lib_GnmDriver, "Initializing presenter");
     liverpool = std::make_unique<AmdGpu::Liverpool>();
-#if defined(__ANDROID__) && defined(EXECUTOR_ANDROID_NATIVE_CORE_PROBE_NO_DESKTOP_MEDIA_USB)
+#if (defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)) && defined(EXECUTOR_ANDROID_NATIVE_CORE_PROBE_NO_DESKTOP_MEDIA_USB)
     const bool jit_active = executor_lsx4_android_runtime_jit_active &&
                                   executor_lsx4_android_runtime_jit_active() != 0;
     if (jit_active) {

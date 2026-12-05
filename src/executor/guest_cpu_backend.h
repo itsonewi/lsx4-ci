@@ -27,4 +27,4 @@ constexpr const char* GuestCpuBackendName(
         : "current-aarch64-jit";
 }
 
-}
+} // namespace Executor

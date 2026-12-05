@@ -2,11 +2,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <utility>
 #include <boost/container/small_vector.hpp>
 #ifdef __ANDROID__
 #include <android/log.h>
 #include <cstdlib>
+#include <unistd.h>
 #endif
 
 #include "common/assert.h"
@@ -59,6 +62,209 @@ static bool IsPrimitiveTopologyList(const vk::PrimitiveTopology topology) {
            topology == vk::PrimitiveTopology::ePatchList;
 }
 
+namespace {
+
+#ifdef __ANDROID__
+bool ExecutorPipelineCreateInfoTraceEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("EXECUTOR_TRACE_PIPELINE_CREATE_INFO");
+        const bool environment_enabled =
+            value != nullptr && value[0] != '\0' && value[0] != '0';
+        return environment_enabled ||
+               ::access("/data/data/app.lsx4.android/files/lsx4-home/"
+                        "run-diagnostic-pipeline-create-info",
+                        F_OK) == 0;
+    }();
+    return enabled;
+}
+#endif
+
+enum class ExecutorGraphicsPipelineBuildStage : std::size_t {
+    SerializationSupport,
+    DescriptorBindings,
+    DescriptorSetLayout,
+    PipelineLayout,
+    RenderPass,
+    VkCreateGraphicsPipelines,
+    Count,
+};
+
+#ifdef __ANDROID__
+
+bool ExecutorGraphicsPipelineBuildProfileEnabled() noexcept {
+    // Explicit marker only, cached for the process lifetime. A normal pipeline
+    // build performs no clock or log operation when the marker is absent.
+    static const bool enabled =
+        ::access("/data/data/app.lsx4.android/files/lsx4-home/"
+                 "run-diagnostic-pipeline-build-profile",
+                 F_OK) == 0;
+    return enabled;
+}
+
+u64 ExecutorGraphicsPipelineBuildProfileNowNs() noexcept {
+    return static_cast<u64>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+}
+
+class ExecutorGraphicsPipelineBuildProfile;
+thread_local ExecutorGraphicsPipelineBuildProfile*
+    executor_active_graphics_pipeline_build_profile{};
+
+class ExecutorGraphicsPipelineBuildProfile {
+public:
+    ExecutorGraphicsPipelineBuildProfile(
+        const u64 pipeline_hash, const bool preloading,
+        const vk::PipelineCreateFlags build_flags, const vk::Result& build_result,
+        const vk::UniquePipeline& pipeline) noexcept
+        : enabled_{ExecutorGraphicsPipelineBuildProfileEnabled()},
+          pipeline_hash_{pipeline_hash}, preloading_{preloading},
+          build_flags_{build_flags}, build_result_{build_result}, pipeline_{pipeline} {
+        if (!enabled_) {
+            return;
+        }
+        previous_ = executor_active_graphics_pipeline_build_profile;
+        executor_active_graphics_pipeline_build_profile = this;
+        begin_ns_ = ExecutorGraphicsPipelineBuildProfileNowNs();
+    }
+
+    ~ExecutorGraphicsPipelineBuildProfile() {
+        if (!enabled_) {
+            return;
+        }
+        const u64 end_ns = ExecutorGraphicsPipelineBuildProfileNowNs();
+        executor_active_graphics_pipeline_build_profile = previous_;
+        const u64 total_ns = Delta(end_ns, begin_ns_);
+        u64 accounted_ns{};
+        for (const u64 stage_ns : stage_ns_) {
+            accounted_ns += stage_ns;
+        }
+        const u64 other_ns = total_ns > accounted_ns ? total_ns - accounted_ns : 0;
+        const auto us = [](const u64 ns) {
+            return static_cast<unsigned long long>(ns / 1'000);
+        };
+        __android_log_print(
+            ANDROID_LOG_INFO, "LSX4Native",
+            "[EXECUTOR_GRAPHICS_PIPELINE_BUILD_PROFILE] schema=1 hash=0x%llx "
+            "preloading=%d flags=0x%x valid=%d result=%d totalUs=%llu "
+            "serializationUs=%llu descriptorBindingsUs=%llu descriptorLayoutUs=%llu "
+            "pipelineLayoutUs=%llu renderPassUs=%llu vkCreateUs=%llu otherUs=%llu",
+            static_cast<unsigned long long>(pipeline_hash_), preloading_ ? 1 : 0,
+            static_cast<unsigned>(VkPipelineCreateFlags(build_flags_)), pipeline_ ? 1 : 0,
+            static_cast<int>(build_result_), us(total_ns),
+            us(Stage(ExecutorGraphicsPipelineBuildStage::SerializationSupport)),
+            us(Stage(ExecutorGraphicsPipelineBuildStage::DescriptorBindings)),
+            us(Stage(ExecutorGraphicsPipelineBuildStage::DescriptorSetLayout)),
+            us(Stage(ExecutorGraphicsPipelineBuildStage::PipelineLayout)),
+            us(Stage(ExecutorGraphicsPipelineBuildStage::RenderPass)),
+            us(Stage(ExecutorGraphicsPipelineBuildStage::VkCreateGraphicsPipelines)),
+            us(other_ns));
+    }
+
+    ExecutorGraphicsPipelineBuildProfile(const ExecutorGraphicsPipelineBuildProfile&) = delete;
+    ExecutorGraphicsPipelineBuildProfile& operator=(
+        const ExecutorGraphicsPipelineBuildProfile&) = delete;
+
+    static ExecutorGraphicsPipelineBuildProfile* Active() noexcept {
+        return executor_active_graphics_pipeline_build_profile;
+    }
+
+    [[nodiscard]] u64 BeginStage() const noexcept {
+        return enabled_ ? ExecutorGraphicsPipelineBuildProfileNowNs() : 0;
+    }
+
+    void EndStage(const ExecutorGraphicsPipelineBuildStage stage,
+                  const u64 begin_ns) noexcept {
+        if (!enabled_) {
+            return;
+        }
+        stage_ns_[static_cast<std::size_t>(stage)] += Delta(
+            ExecutorGraphicsPipelineBuildProfileNowNs(), begin_ns);
+    }
+
+    void RecordDescriptorLayout(const u64 bindings_begin_ns,
+                                const u64 layout_begin_ns,
+                                const u64 layout_end_ns) noexcept {
+        if (!enabled_) {
+            return;
+        }
+        stage_ns_[static_cast<std::size_t>(
+            ExecutorGraphicsPipelineBuildStage::DescriptorBindings)] +=
+            Delta(layout_begin_ns, bindings_begin_ns);
+        stage_ns_[static_cast<std::size_t>(
+            ExecutorGraphicsPipelineBuildStage::DescriptorSetLayout)] +=
+            Delta(layout_end_ns, layout_begin_ns);
+    }
+
+private:
+    static u64 Delta(const u64 end_ns, const u64 begin_ns) noexcept {
+        return end_ns >= begin_ns ? end_ns - begin_ns : 0;
+    }
+
+    [[nodiscard]] u64 Stage(const ExecutorGraphicsPipelineBuildStage stage) const noexcept {
+        return stage_ns_[static_cast<std::size_t>(stage)];
+    }
+
+    bool enabled_{};
+    u64 pipeline_hash_{};
+    bool preloading_{};
+    vk::PipelineCreateFlags build_flags_{};
+    const vk::Result& build_result_;
+    const vk::UniquePipeline& pipeline_;
+    ExecutorGraphicsPipelineBuildProfile* previous_{};
+    u64 begin_ns_{};
+    std::array<u64, static_cast<std::size_t>(
+                        ExecutorGraphicsPipelineBuildStage::Count)>
+        stage_ns_{};
+};
+
+#else
+
+class ExecutorGraphicsPipelineBuildProfile {
+public:
+    ExecutorGraphicsPipelineBuildProfile(u64, bool, vk::PipelineCreateFlags,
+                                         const vk::Result&,
+                                         const vk::UniquePipeline&) noexcept {}
+
+    static ExecutorGraphicsPipelineBuildProfile* Active() noexcept {
+        return nullptr;
+    }
+
+    [[nodiscard]] u64 BeginStage() const noexcept {
+        return 0;
+    }
+
+    void EndStage(ExecutorGraphicsPipelineBuildStage, u64) noexcept {}
+    void RecordDescriptorLayout(u64, u64, u64) noexcept {}
+};
+
+#endif
+
+class ExecutorGraphicsPipelineBuildStageScope {
+public:
+    explicit ExecutorGraphicsPipelineBuildStageScope(
+        const ExecutorGraphicsPipelineBuildStage stage) noexcept
+        : profile_{ExecutorGraphicsPipelineBuildProfile::Active()}, stage_{stage} {
+        if (profile_ != nullptr) {
+            begin_ns_ = profile_->BeginStage();
+        }
+    }
+
+    ~ExecutorGraphicsPipelineBuildStageScope() {
+        if (profile_ != nullptr) {
+            profile_->EndStage(stage_, begin_ns_);
+        }
+    }
+
+private:
+    ExecutorGraphicsPipelineBuildProfile* profile_{};
+    ExecutorGraphicsPipelineBuildStage stage_{};
+    u64 begin_ns_{};
+};
+
+} // namespace
+
 GraphicsPipeline::GraphicsPipeline(
     const Instance& instance, Scheduler& scheduler, DescriptorHeap& desc_heap,
     const Shader::Profile& profile, const GraphicsPipelineKey& key_,
@@ -70,10 +276,14 @@ GraphicsPipeline::GraphicsPipeline(
     : Pipeline{instance, scheduler, desc_heap, profile, pipeline_cache}, key{key_},
       fetch_shader{std::move(fetch_shader_)} {
     pipeline_hash = std::hash<GraphicsPipelineKey>{}(key);
+    ExecutorGraphicsPipelineBuildProfile build_profile{
+        pipeline_hash, preloading, build_flags, build_result, pipeline};
     const vk::Device device = instance.GetDevice();
     ScopedAuxiliaryShaderModules auxiliary_modules{device};
     std::ranges::copy(infos, stages.begin());
     if (!preloading) {
+        ExecutorGraphicsPipelineBuildStageScope serialization_profile{
+            ExecutorGraphicsPipelineBuildStage::SerializationSupport};
         PrepareSerializationSupport(instance, key, infos, runtime_infos, fetch_shader, sdata);
     }
     if (!BuildDescSetLayout(sdata, preloading)) {
@@ -94,7 +304,10 @@ GraphicsPipeline::GraphicsPipeline(
         .pushConstantRangeCount = 1,
         .pPushConstantRanges = &push_constants,
     };
+    const u64 pipeline_layout_profile_begin = build_profile.BeginStage();
     auto [layout_result, layout] = instance.GetDevice().createPipelineLayoutUnique(layout_info);
+    build_profile.EndStage(ExecutorGraphicsPipelineBuildStage::PipelineLayout,
+                           pipeline_layout_profile_begin);
     if (layout_result != vk::Result::eSuccess) {
         build_result = layout_result;
         LOG_ERROR(Render_Vulkan, "Failed to create graphics pipeline layout: {}",
@@ -122,19 +335,45 @@ GraphicsPipeline::GraphicsPipeline(
 #else
     constexpr bool kBisectSkipTess = false;
 #endif
+    const bool is_rect_or_quad = key.prim_type == AmdGpu::PrimitiveType::RectList ||
+                                 key.prim_type == AmdGpu::PrimitiveType::QuadList;
+    const bool can_emulate_rect_or_quad_with_tess =
+        !kBisectSkipTess && instance.IsTessellationSupported();
     auto topology = LiverpoolToVK::PrimitiveType(key.prim_type);
-    if (kBisectSkipTess && (key.prim_type == AmdGpu::PrimitiveType::RectList ||
-                            key.prim_type == AmdGpu::PrimitiveType::QuadList)) {
+    if (!can_emulate_rect_or_quad_with_tess && is_rect_or_quad) {
         topology = vk::PrimitiveTopology::eTriangleList;
     }
+    const bool use_legacy_render_pass = instance.UseLegacyRenderPass();
     const vk::PipelineInputAssemblyStateCreateInfo input_assembly = {
         .topology = topology,
+        .primitiveRestartEnable =
+            use_legacy_render_pass &&
+            (key.legacy_fixed_state_flags & LegacyPrimitiveRestart) != 0,
     };
 
-    const bool is_rect_list =
-        !kBisectSkipTess && key.prim_type == AmdGpu::PrimitiveType::RectList;
-    const bool is_quad_list =
-        !kBisectSkipTess && key.prim_type == AmdGpu::PrimitiveType::QuadList;
+    const bool is_rect_list = can_emulate_rect_or_quad_with_tess &&
+                              key.prim_type == AmdGpu::PrimitiveType::RectList;
+    const bool is_quad_list = can_emulate_rect_or_quad_with_tess &&
+                              key.prim_type == AmdGpu::PrimitiveType::QuadList;
+    const auto ensure_auxiliary_spirv = [&](std::vector<u32>& code, AuxShaderType type) {
+        constexpr u32 SpirvMagic = 0x07230203;
+        const u32 supported_spirv = instance.GetCapabilityProfile().spirv_version;
+        if (code.size() >= 2 && code[0] == SpirvMagic && code[1] <= supported_spirv) {
+            return;
+        }
+        const auto& fs_info = runtime_infos[u32(Shader::LogicalStage::Fragment)].fs_info;
+        code = Shader::Backend::SPIRV::EmitAuxilaryTessShader(type, fs_info,
+                                                              supported_spirv);
+    };
+    if (is_rect_list || is_quad_list) {
+        if (infos[u32(Shader::LogicalStage::TessellationControl)] == nullptr) {
+            ensure_auxiliary_spirv(
+                sdata.tcs, is_quad_list ? AuxShaderType::QuadListTCS : AuxShaderType::RectListTCS);
+        }
+        if (infos[u32(Shader::LogicalStage::TessellationEval)] == nullptr) {
+            ensure_auxiliary_spirv(sdata.tes, AuxShaderType::PassthroughTES);
+        }
+    }
     const vk::PipelineTessellationStateCreateInfo tessellation_state = {
         .patchControlPoints = is_rect_list ? 3U : (is_quad_list ? 4U : key.patch_control_points),
     };
@@ -149,6 +388,15 @@ GraphicsPipeline::GraphicsPipeline(
             .rasterizerDiscardEnable = false,
 #endif
             .polygonMode = LiverpoolToVK::PolygonMode(key.polygon_mode),
+            .cullMode = use_legacy_render_pass
+                            ? vk::CullModeFlags{key.legacy_cull_mode}
+                            : vk::CullModeFlagBits::eNone,
+            .frontFace = use_legacy_render_pass
+                             ? static_cast<vk::FrontFace>(key.legacy_front_face)
+                             : vk::FrontFace::eCounterClockwise,
+            .depthBiasEnable =
+                use_legacy_render_pass &&
+                (key.legacy_fixed_state_flags & LegacyDepthBias) != 0,
             .lineWidth = 1.0f,
         },
         vk::PipelineRasterizationProvokingVertexStateCreateInfoEXT{
@@ -174,26 +422,40 @@ GraphicsPipeline::GraphicsPipeline(
 
     const vk::PipelineViewportStateCreateInfo viewport_info = {
         .pNext = instance.IsDepthClipControlSupported() ? &clip_control : nullptr,
+        .viewportCount = use_legacy_render_pass ? std::max<u32>(key.legacy_viewport_count, 1u) : 0u,
+        .scissorCount = use_legacy_render_pass ? std::max<u32>(key.legacy_viewport_count, 1u) : 0u,
     };
 
-    boost::container::static_vector<vk::DynamicState, 32> dynamic_states = {
-        vk::DynamicState::eViewportWithCount,  vk::DynamicState::eScissorWithCount,
-        vk::DynamicState::eBlendConstants,     vk::DynamicState::eDepthTestEnable,
-        vk::DynamicState::eDepthWriteEnable,   vk::DynamicState::eDepthCompareOp,
-        vk::DynamicState::eDepthBiasEnable,    vk::DynamicState::eDepthBias,
-        vk::DynamicState::eStencilTestEnable,  vk::DynamicState::eStencilReference,
-        vk::DynamicState::eStencilCompareMask, vk::DynamicState::eStencilWriteMask,
-        vk::DynamicState::eStencilOp,          vk::DynamicState::eCullMode,
-        vk::DynamicState::eFrontFace,          vk::DynamicState::eLineWidth,
-        vk::DynamicState::ePrimitiveRestartEnable,
-    };
+    boost::container::static_vector<vk::DynamicState, 32> dynamic_states;
+    if (use_legacy_render_pass) {
+        dynamic_states = {
+            vk::DynamicState::eViewport,           vk::DynamicState::eScissor,
+            vk::DynamicState::eBlendConstants,     vk::DynamicState::eDepthBias,
+            vk::DynamicState::eStencilReference,   vk::DynamicState::eStencilCompareMask,
+            vk::DynamicState::eStencilWriteMask,   vk::DynamicState::eLineWidth,
+        };
+    } else {
+        dynamic_states = {
+            vk::DynamicState::eViewportWithCount,  vk::DynamicState::eScissorWithCount,
+            vk::DynamicState::eBlendConstants,     vk::DynamicState::eDepthTestEnable,
+            vk::DynamicState::eDepthWriteEnable,   vk::DynamicState::eDepthCompareOp,
+            vk::DynamicState::eDepthBiasEnable,    vk::DynamicState::eDepthBias,
+            vk::DynamicState::eStencilTestEnable,  vk::DynamicState::eStencilReference,
+            vk::DynamicState::eStencilCompareMask, vk::DynamicState::eStencilWriteMask,
+            vk::DynamicState::eStencilOp,          vk::DynamicState::eCullMode,
+            vk::DynamicState::eFrontFace,          vk::DynamicState::eLineWidth,
+            vk::DynamicState::ePrimitiveRestartEnable,
+        };
+    }
 
 #ifndef __ANDROID__
     dynamic_states.push_back(vk::DynamicState::eRasterizerDiscardEnable);
 #endif
 
     if (instance.IsDepthBoundsSupported()) {
-        dynamic_states.push_back(vk::DynamicState::eDepthBoundsTestEnable);
+        if (!use_legacy_render_pass) {
+            dynamic_states.push_back(vk::DynamicState::eDepthBoundsTestEnable);
+        }
         dynamic_states.push_back(vk::DynamicState::eDepthBounds);
     }
     if (instance.IsDynamicColorWriteMaskSupported()) {
@@ -202,9 +464,9 @@ GraphicsPipeline::GraphicsPipeline(
     if (instance.IsCoarseFragmentShadingSupported()) {
         dynamic_states.push_back(vk::DynamicState::eFragmentShadingRateKHR);
     }
-    if (instance.IsVertexInputDynamicState()) {
+    if (!use_legacy_render_pass && instance.IsVertexInputDynamicState()) {
         dynamic_states.push_back(vk::DynamicState::eVertexInputEXT);
-    } else if (!sdata.vertex_bindings.empty()) {
+    } else if (!use_legacy_render_pass && !sdata.vertex_bindings.empty()) {
         dynamic_states.push_back(vk::DynamicState::eVertexInputBindingStride);
     }
 
@@ -297,6 +559,20 @@ GraphicsPipeline::GraphicsPipeline(
         color_format0 = color_formats[0];
     }
 
+    u32 legacy_color_attachment_count = key.num_color_attachments;
+    if (instance.GetCapabilityProfile().ShouldCompactLegacyUnusedColorAttachments()) {
+        u32 defined_color_mask = 0;
+        for (u32 index = 0; index < key.num_color_attachments; ++index) {
+            if (color_formats[index] != vk::Format::eUndefined) {
+                defined_color_mask |= 1U << index;
+            }
+        }
+        legacy_color_attachment_count =
+            CompactTrailingAttachmentCount(key.num_color_attachments, defined_color_mask);
+    }
+    const u32 pipeline_color_attachment_count =
+        use_legacy_render_pass ? legacy_color_attachment_count : key.num_color_attachments;
+
     std::array<vk::SampleCountFlagBits, AmdGpu::NUM_COLOR_BUFFERS> color_samples;
     std::ranges::transform(key.color_samples, color_samples.begin(), [&instance](u8 num_samples) {
         return num_samples ? LiverpoolToVK::NumSamples(num_samples, instance.GetColorSampleCounts())
@@ -387,16 +663,129 @@ GraphicsPipeline::GraphicsPipeline(
         .logicOpEnable =
             instance.IsLogicOpSupported() && key.logic_op != AmdGpu::ColorControl::LogicOp::Copy,
         .logicOp = LiverpoolToVK::LogicOp(key.logic_op),
-        .attachmentCount = key.num_color_attachments,
-        .pAttachments = attachments.data(),
+        .attachmentCount = pipeline_color_attachment_count,
+        .pAttachments = pipeline_color_attachment_count != 0 ? attachments.data() : nullptr,
         .blendConstants = std::array{1.0f, 1.0f, 1.0f, 1.0f},
     };
 
-    constexpr vk::PipelineDepthStencilStateCreateInfo depth_stencil_info = {};
+    const vk::PipelineDepthStencilStateCreateInfo depth_stencil_info = {
+        .depthTestEnable =
+            use_legacy_render_pass &&
+            (key.legacy_fixed_state_flags & LegacyDepthTest) != 0,
+        .depthWriteEnable =
+            use_legacy_render_pass &&
+            (key.legacy_fixed_state_flags & LegacyDepthWrite) != 0,
+        .depthCompareOp = use_legacy_render_pass
+                              ? static_cast<vk::CompareOp>(key.legacy_depth_compare_op)
+                              : vk::CompareOp::eNever,
+        .depthBoundsTestEnable =
+            use_legacy_render_pass &&
+            (key.legacy_fixed_state_flags & LegacyDepthBoundsTest) != 0,
+        .stencilTestEnable =
+            use_legacy_render_pass &&
+            (key.legacy_fixed_state_flags & LegacyStencilTest) != 0,
+        .front = vk::StencilOpState{
+            .failOp = static_cast<vk::StencilOp>(key.legacy_stencil_front[0]),
+            .passOp = static_cast<vk::StencilOp>(key.legacy_stencil_front[1]),
+            .depthFailOp = static_cast<vk::StencilOp>(key.legacy_stencil_front[2]),
+            .compareOp = static_cast<vk::CompareOp>(key.legacy_stencil_front[3]),
+        },
+        .back = vk::StencilOpState{
+            .failOp = static_cast<vk::StencilOp>(key.legacy_stencil_back[0]),
+            .passOp = static_cast<vk::StencilOp>(key.legacy_stencil_back[1]),
+            .depthFailOp = static_cast<vk::StencilOp>(key.legacy_stencil_back[2]),
+            .compareOp = static_cast<vk::CompareOp>(key.legacy_stencil_back[3]),
+        },
+    };
 
+    if (use_legacy_render_pass) {
+        std::array<vk::AttachmentDescription, AmdGpu::NUM_COLOR_BUFFERS + 1> descriptions{};
+        std::array<vk::AttachmentReference, AmdGpu::NUM_COLOR_BUFFERS> color_references{};
+        u32 description_count = 0;
+        for (u32 index = 0; index < key.num_color_attachments; ++index) {
+            if (color_formats[index] == vk::Format::eUndefined) {
+                color_references[index] = vk::AttachmentReference{
+                    .attachment = VK_ATTACHMENT_UNUSED,
+                    .layout = vk::ImageLayout::eColorAttachmentOptimal,
+                };
+                continue;
+            }
+            const u32 attachment = description_count++;
+            descriptions[attachment] = vk::AttachmentDescription{
+                .format = color_formats[index],
+                .samples = LiverpoolToVK::NumSamples(key.color_samples[index],
+                                                       instance.GetColorSampleCounts()),
+                .loadOp = vk::AttachmentLoadOp::eLoad,
+                .storeOp = vk::AttachmentStoreOp::eStore,
+                .stencilLoadOp = vk::AttachmentLoadOp::eDontCare,
+                .stencilStoreOp = vk::AttachmentStoreOp::eDontCare,
+                .initialLayout = vk::ImageLayout::eColorAttachmentOptimal,
+                .finalLayout = vk::ImageLayout::eColorAttachmentOptimal,
+            };
+            color_references[index] = vk::AttachmentReference{
+                .attachment = attachment,
+                .layout = vk::ImageLayout::eColorAttachmentOptimal,
+            };
+        }
+
+        vk::AttachmentReference depth_reference{
+            .attachment = VK_ATTACHMENT_UNUSED,
+            .layout = vk::ImageLayout::eDepthStencilAttachmentOptimal,
+        };
+        if (depth_format != vk::Format::eUndefined) {
+            const u32 attachment = description_count++;
+            descriptions[attachment] = vk::AttachmentDescription{
+                .format = depth_format,
+                .samples = LiverpoolToVK::NumSamples(key.depth_samples,
+                                                       instance.GetDepthSampleCounts()),
+                .loadOp = vk::AttachmentLoadOp::eLoad,
+                .storeOp = vk::AttachmentStoreOp::eStore,
+                .stencilLoadOp = vk::AttachmentLoadOp::eLoad,
+                .stencilStoreOp = vk::AttachmentStoreOp::eStore,
+                .initialLayout = vk::ImageLayout::eDepthStencilAttachmentOptimal,
+                .finalLayout = vk::ImageLayout::eDepthStencilAttachmentOptimal,
+            };
+            depth_reference.attachment = attachment;
+        }
+
+        const vk::SubpassDescription subpass{
+            .pipelineBindPoint = vk::PipelineBindPoint::eGraphics,
+            .colorAttachmentCount = legacy_color_attachment_count,
+            .pColorAttachments = legacy_color_attachment_count != 0
+                                     ? color_references.data()
+                                     : nullptr,
+            .pDepthStencilAttachment = depth_format != vk::Format::eUndefined
+                                           ? &depth_reference
+                                           : nullptr,
+        };
+        const vk::RenderPassCreateInfo render_pass_info{
+            .attachmentCount = description_count,
+            .pAttachments = descriptions.data(),
+            .subpassCount = 1,
+            .pSubpasses = &subpass,
+        };
+        const u64 render_pass_profile_begin = build_profile.BeginStage();
+        auto [render_pass_result, render_pass] = device.createRenderPassUnique(render_pass_info);
+        build_profile.EndStage(ExecutorGraphicsPipelineBuildStage::RenderPass,
+                               render_pass_profile_begin);
+        if (render_pass_result != vk::Result::eSuccess) {
+            build_result = render_pass_result;
+#ifdef __ANDROID__
+            __android_log_print(ANDROID_LOG_ERROR, "LSX4Native",
+                                "[EXECUTOR_GRAPHICS_PIPELINE_FAILURE] phase=renderPass hash=0x%llx result=%d",
+                                static_cast<unsigned long long>(pipeline_hash),
+                                static_cast<int>(render_pass_result));
+#endif
+            return;
+        }
+        legacy_render_pass = std::move(render_pass);
+    }
+
+    const vk::PipelineCreateFlags effective_build_flags =
+        use_legacy_render_pass ? vk::PipelineCreateFlags{} : build_flags;
     const vk::GraphicsPipelineCreateInfo pipeline_info = {
-        .pNext = &pipeline_rendering_ci,
-        .flags = build_flags,
+        .pNext = use_legacy_render_pass ? nullptr : &pipeline_rendering_ci,
+        .flags = effective_build_flags,
         .stageCount = static_cast<u32>(shader_stages.size()),
         .pStages = shader_stages.data(),
         .pVertexInputState = !instance.IsVertexInputDynamicState() ? &vertex_input_info : nullptr,
@@ -406,21 +795,28 @@ GraphicsPipeline::GraphicsPipeline(
         .pRasterizationState = &raster_chain.get(),
         .pMultisampleState = &sdata.multisampling,
         .pDepthStencilState =
-            !instance.IsExtendedDynamicState3Supported() ? &depth_stencil_info : nullptr,
+            use_legacy_render_pass ||
+                    instance.GetCapabilityProfile().HasQuirk(
+                        CapabilityQuirk::RequireStaticDepthStencil) ||
+                    !instance.IsExtendedDynamicState3Supported()
+                ? &depth_stencil_info
+                : nullptr,
         .pColorBlendState = &color_blending,
         .pDynamicState = &dynamic_info,
         .layout = *pipeline_layout,
+        .renderPass = use_legacy_render_pass ? *legacy_render_pass : vk::RenderPass{},
     };
 
 #ifdef __ANDROID__
-    static std::atomic<unsigned> pipeline_ci_log_budget{0};
-    const unsigned pipeline_ci_log_index =
-        pipeline_ci_log_budget.fetch_add(1, std::memory_order_relaxed);
-    if (pipeline_ci_log_index < 16 ||
-        std::getenv("EXECUTOR_TRACE_PIPELINE_CREATE_INFO") != nullptr) {
-        __android_log_print(ANDROID_LOG_WARN, "LSX4Native",
+    if (ExecutorPipelineCreateInfoTraceEnabled()) {
+        static std::atomic<unsigned> pipeline_ci_log_budget{0};
+        const unsigned pipeline_ci_log_index =
+            pipeline_ci_log_budget.fetch_add(1, std::memory_order_relaxed);
+        if (pipeline_ci_log_index < 16) {
+            __android_log_print(ANDROID_LOG_WARN, "LSX4Native",
                         "[EXECUTOR_PIPELINE_CI_COUNTS] hash=0x%llx vs=0x%llx ps=0x%llx "
-                        "stages=%u vtxBindings=%u vtxAttrs=%u divisors=%u colorAttach=%u "
+                        "vsPgm=0x%llx psPgm=0x%llx "
+                        "stages=%u vtxBindings=%u vtxAttrs=%u divisors=%u colorAttach=%u/%u "
                         "dynStates=%u tessState=%u tessPoints=%u prim=%u samples=%u color0Samples=%u "
                         "colorFmt0=%u depthFmt=%u stencilFmt=%u",
                         static_cast<unsigned long long>(pipeline_hash),
@@ -428,11 +824,20 @@ GraphicsPipeline::GraphicsPipeline(
                             key.stage_hashes[u32(Shader::LogicalStage::Vertex)]),
                         static_cast<unsigned long long>(
                             key.stage_hashes[u32(Shader::LogicalStage::Fragment)]),
+                        static_cast<unsigned long long>(
+                            infos[u32(Shader::LogicalStage::Vertex)]
+                                ? infos[u32(Shader::LogicalStage::Vertex)]->pgm_hash
+                                : 0),
+                        static_cast<unsigned long long>(
+                            infos[u32(Shader::LogicalStage::Fragment)]
+                                ? infos[u32(Shader::LogicalStage::Fragment)]->pgm_hash
+                                : 0),
                         static_cast<unsigned>(shader_stages.size()),
                         static_cast<unsigned>(sdata.vertex_bindings.size()),
                         static_cast<unsigned>(sdata.vertex_attributes.size()),
                         static_cast<unsigned>(sdata.divisors.size()),
                         static_cast<unsigned>(key.num_color_attachments),
+                        static_cast<unsigned>(pipeline_color_attachment_count),
                         static_cast<unsigned>(dynamic_states.size()),
                         has_tessellation_stages ? 1U : 0U,
                         static_cast<unsigned>(tessellation_state.patchControlPoints),
@@ -440,6 +845,7 @@ GraphicsPipeline::GraphicsPipeline(
                         static_cast<unsigned>(key.color_samples[0]),
                         static_cast<unsigned>(color_format0), static_cast<unsigned>(depth_format),
                         static_cast<unsigned>(key.stencil_format));
+        }
     }
     static const bool kBisectSkipVkPipelineCreate =
         std::getenv("EXECUTOR_BISECT_SKIP_VK_PIPELINE_CREATE") != nullptr;
@@ -450,11 +856,28 @@ GraphicsPipeline::GraphicsPipeline(
         return;
     }
 #endif
+    const u64 vk_create_profile_begin = build_profile.BeginStage();
     auto [pipeline_result, pipe] =
         device.createGraphicsPipelineUnique(pipeline_cache, pipeline_info);
+    build_profile.EndStage(
+        ExecutorGraphicsPipelineBuildStage::VkCreateGraphicsPipelines,
+        vk_create_profile_begin);
     build_result = pipeline_result;
     if (pipeline_result != vk::Result::eSuccess) {
+        // ePipelineCompileRequired is the expected fail-fast signal used by
+        // managed async compilation.  Logging every miss through Android's
+        // logd IPC makes the cold path more expensive without reporting an
+        // error.  Preserve full diagnostics for every unexpected failure.
         if (pipeline_result != vk::Result::ePipelineCompileRequired) {
+#ifdef __ANDROID__
+            __android_log_print(
+                ANDROID_LOG_ERROR, "LSX4Native",
+                "[EXECUTOR_GRAPHICS_PIPELINE_FAILURE] phase=pipeline hash=0x%llx result=%d flags=0x%x legacy=%d",
+                static_cast<unsigned long long>(pipeline_hash),
+                static_cast<int>(pipeline_result),
+                static_cast<unsigned>(VkPipelineCreateFlags(effective_build_flags)),
+                use_legacy_render_pass ? 1 : 0);
+#endif
             LOG_ERROR(Render_Vulkan, "Failed to create graphics pipeline: {}",
                       vk::to_string(pipeline_result));
         }
@@ -534,20 +957,24 @@ void GraphicsPipeline::PrepareSerializationSupport(
 #else
     constexpr bool kBisectSkipTess = false;
 #endif
-    const bool is_rect_list =
-        !kBisectSkipTess && key.prim_type == AmdGpu::PrimitiveType::RectList;
-    const bool is_quad_list =
-        !kBisectSkipTess && key.prim_type == AmdGpu::PrimitiveType::QuadList;
+    const bool can_emulate_rect_or_quad_with_tess =
+        !kBisectSkipTess && instance.IsTessellationSupported();
+    const bool is_rect_list = can_emulate_rect_or_quad_with_tess &&
+                              key.prim_type == AmdGpu::PrimitiveType::RectList;
+    const bool is_quad_list = can_emulate_rect_or_quad_with_tess &&
+                              key.prim_type == AmdGpu::PrimitiveType::QuadList;
     if ((is_rect_list || is_quad_list) &&
         infos[u32(Shader::LogicalStage::TessellationControl)] == nullptr) {
         const auto type =
             is_quad_list ? AuxShaderType::QuadListTCS : AuxShaderType::RectListTCS;
-        sdata.tcs = Shader::Backend::SPIRV::EmitAuxilaryTessShader(type, fs_info);
+        sdata.tcs = Shader::Backend::SPIRV::EmitAuxilaryTessShader(
+            type, fs_info, instance.GetCapabilityProfile().spirv_version);
     }
     if ((is_rect_list || is_quad_list) &&
         infos[u32(Shader::LogicalStage::TessellationEval)] == nullptr) {
         sdata.tes = Shader::Backend::SPIRV::EmitAuxilaryTessShader(
-            AuxShaderType::PassthroughTES, fs_info);
+            AuxShaderType::PassthroughTES, fs_info,
+            instance.GetCapabilityProfile().spirv_version);
     }
 
     for (const auto* stage : infos) {
@@ -628,6 +1055,9 @@ template void GraphicsPipeline::GetVertexInputs(
     VertexInputs<AmdGpu::Buffer>& guest_buffers, u32 step_rate_0, u32 step_rate_1) const;
 
 bool GraphicsPipeline::BuildDescSetLayout(SerializationSupport& sdata, bool preloading) {
+    auto* const build_profile = ExecutorGraphicsPipelineBuildProfile::Active();
+    const u64 descriptor_bindings_profile_begin =
+        build_profile != nullptr ? build_profile->BeginStage() : 0;
     boost::container::small_vector<vk::DescriptorSetLayoutBinding, 32> bindings;
     u32 binding{};
     size_t storage_buffer_index{};
@@ -682,7 +1112,8 @@ bool GraphicsPipeline::BuildDescSetLayout(SerializationSupport& sdata, bool prel
             });
         }
     }
-    uses_push_descriptors = binding <= instance.MaxPushDescriptors();
+    uses_push_descriptors =
+        instance.IsPushDescriptorSupported() && binding <= instance.MaxPushDescriptors();
     const auto flags = uses_push_descriptors
                            ? vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR
                            : vk::DescriptorSetLayoutCreateFlagBits{};
@@ -691,14 +1122,29 @@ bool GraphicsPipeline::BuildDescSetLayout(SerializationSupport& sdata, bool prel
         .bindingCount = static_cast<u32>(bindings.size()),
         .pBindings = bindings.data(),
     };
+    const u64 descriptor_layout_profile_begin =
+        build_profile != nullptr ? build_profile->BeginStage() : 0;
     auto [layout_result, layout] =
         instance.GetDevice().createDescriptorSetLayoutUnique(desc_layout_ci);
+    if (build_profile != nullptr) {
+        const u64 descriptor_layout_profile_end = build_profile->BeginStage();
+        build_profile->RecordDescriptorLayout(descriptor_bindings_profile_begin,
+                                              descriptor_layout_profile_begin,
+                                              descriptor_layout_profile_end);
+    }
     if (layout_result != vk::Result::eSuccess) {
         build_result = layout_result;
         LOG_ERROR(Render_Vulkan, "Failed to create graphics descriptor set layout: {}",
                   vk::to_string(layout_result));
         return false;
     }
+#ifdef __ANDROID__
+    if (instance.GetCapabilityProfile().diagnostic_a750_descriptor_topology) {
+        RecordPipelineDescriptorTopology(
+            uses_push_descriptors, binding, instance.MaxPushDescriptors(),
+            instance.MaxUpdateAfterBindDescriptors());
+    }
+#endif
     desc_layout = std::move(layout);
     return true;
 }

@@ -40,7 +40,16 @@ struct PersistentSrtInfo {
     u32 flattened_bufsize_dw = 16;
     std::vector<PortableSrtNode> portable_nodes;
     std::vector<PortableSrtCopy> portable_copies;
+    // Derived exclusively from the immutable portable recipe. Keeping this out of the
+    // archive preserves its format while allowing the Android walker to skip rebuilding
+    // the same topology and bulk-read layout for every draw.
+    std::vector<u32> portable_node_span_dw;
+    std::vector<size_t> portable_node_bulk_offsets;
+    size_t portable_total_bulk_dwords{};
+    bool portable_layout_valid{};
+    bool portable_bulk_layout_valid{};
 
+    void PreparePortableLayout();
     void Serialize(Serialization::Archive& ar) const;
     bool Deserialize(Serialization::Archive& ar);
 };

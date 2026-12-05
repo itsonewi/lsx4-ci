@@ -24,9 +24,9 @@ std::size_t BuildCurrentHleGuestStub(
         cursor += sizeof(value);
     };
 
-
-
-
+    // This is the retiring-JIT ABI. ThunkOp consumes this frame and resumes
+    // the guest caller itself; adding FEX's hidden return slot/epilogue here
+    // makes Current restore RSP twice and eventually jump through null.
     emit({0x48, 0x81, 0xec, 0x88, 0x00, 0x00, 0x00});
     emit({0x48, 0xb8});
     emit_u64(thunk);
@@ -70,8 +70,8 @@ std::size_t BuildHleGuestStub(
         cursor += sizeof(value);
     };
 
-
-
+    // Reserve an aligned sideband frame and publish the incoming integer
+    // arguments, original RSP, preserved registers, and guest return address.
     emit({0x48, 0x81, 0xec, 0x88, 0x00, 0x00, 0x00});
     emit({0x48, 0xb8});
     emit_u64(thunk);
@@ -94,11 +94,11 @@ std::size_t BuildHleGuestStub(
     emit({0x48, 0x8b, 0x00});
     emit({0x48, 0x89, 0x84, 0x24, 0x80, 0x00, 0x00, 0x00});
 
-
-
-
-
-
+    // FEX ThunkOp completes Continue by popping its next guest RIP. Keep that
+    // private return slot below the bridge frame: BridgeThunk owns frame[0]
+    // for RAX, so using frame[0] as the return target would jump to the HLE
+    // result (commonly zero). The pop consumes this slot and restores RSP to
+    // the frame before entering the normal guest epilogue.
     emit({0x48, 0x83, 0xec, 0x08});
     emit({0x48, 0xb8});
     emit_u64(thunk + HleGuestEpilogueOffset);
@@ -108,12 +108,12 @@ std::size_t BuildHleGuestStub(
     std::ranges::copy(identity, code.begin() + cursor);
     cursor += identity.size();
 
-
-
-
-
-
-
+    // ThunkOp's private return enters here with RSP restored to the frame.
+    // Its BranchHint::Return has already consumed the original FEX call/return
+    // shadow-stack record, even though its temporary target is this epilogue.
+    // A second guest RET would consume another record on every HLE call and
+    // eventually walk callret_sp into its guard page. Restore the architectural
+    // stack explicitly and jump through the saved guest return address instead.
     emit({0x48, 0x8b, 0x04, 0x24});
     emit({0x4c, 0x8b, 0x94, 0x24, 0x80, 0x00, 0x00, 0x00});
     emit({0x4c, 0x8b, 0x5c, 0x24, 0x48});
@@ -170,8 +170,8 @@ void CompleteHleResult(const Lsx4FexHleCallFrameV3& source, const std::uint64_t 
 std::uint64_t StableRangeCookie(const std::uint64_t address, const std::uint64_t size,
                                 const std::uint32_t protection,
                                 const std::uint32_t range_flags) noexcept {
-
-
+    // SplitMix64 finalizer over the immutable PS5 range identity. Cookies are
+    // provenance keys, not guest-visible addresses.
     std::uint64_t value = address ^ (size << 1u) ^ (static_cast<std::uint64_t>(protection) << 32u) ^
                           range_flags ^ UINT64_C(0x5053354645585235);
     value ^= value >> 30u;
@@ -209,4 +209,4 @@ ExecutableRangeDelta PlanExecutableRangeUpdate(
     return delta;
 }
 
-}
+} // namespace Executor::Ps5Fex

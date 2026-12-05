@@ -2,10 +2,68 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <boost/container/static_vector.hpp>
+#include <cstdlib>
 #include "shader_recompiler/backend/spirv/emit_spirv_instructions.h"
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
 
 namespace Shader::Backend::SPIRV {
+
+namespace {
+
+bool DiagnosticForceFragmentImageConstant(const EmitContext& ctx) {
+    static const bool enabled = [] {
+        const char* value = std::getenv("EXECUTOR_FORCE_FS_IMAGE_CONST");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled && ctx.stage == Stage::Fragment;
+}
+
+bool DiagnosticForceScalarImageCoordinates() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("EXECUTOR_BISECT_SCALAR_IMAGE_COORDS");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled;
+}
+
+bool DiagnosticVisualizeFragmentImageCoordinates(const EmitContext& ctx) {
+    static const bool enabled = [] {
+        const char* value = std::getenv("EXECUTOR_DIAGNOSTIC_FS_IMAGE_COORDS");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled && ctx.stage == Stage::Fragment;
+}
+
+bool DiagnosticFragmentImageQuerySize(const EmitContext& ctx) {
+    static const bool enabled = [] {
+        const char* value = std::getenv("EXECUTOR_DIAGNOSTIC_FS_QUERY_SIZE");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled && ctx.stage == Stage::Fragment;
+}
+
+bool DiagnosticFragmentImageTexelFetch(const EmitContext& ctx) {
+    static const bool enabled = [] {
+        const char* value = std::getenv("EXECUTOR_DIAGNOSTIC_FS_TEXEL_FETCH");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled && ctx.stage == Stage::Fragment;
+}
+
+bool DiagnosticForceFragmentExplicitLod0(const EmitContext& ctx) {
+    static const bool enabled = [] {
+        const char* value = std::getenv("EXECUTOR_BISECT_FS_EXPLICIT_LOD0");
+        return value != nullptr && value[0] == '1';
+    }();
+    return enabled && ctx.stage == Stage::Fragment;
+}
+
+Id DiagnosticFragmentImageConstant(EmitContext& ctx) {
+    return ctx.OpCompositeConstruct(ctx.F32[4], ctx.ConstF32(0.25f), ctx.ConstF32(0.5f),
+                                    ctx.ConstF32(0.75f), ctx.ConstF32(1.0f));
+}
+
+} // namespace
 
 Id SignedImageScalar(EmitContext& ctx, const IR::Value& ir_value, Id value) {
     if (!Sirit::ValidId(value)) {
@@ -115,6 +173,15 @@ u32 TexelCoordinateCount(AmdGpu::ImageType view_type) {
     default:
         return 0;
     }
+}
+
+Id DiagnosticFragmentImageCoordinates(EmitContext& ctx, AmdGpu::ImageType view_type, Id coords) {
+    const u32 components = TexelCoordinateCount(view_type);
+    const Id x = components == 1 ? coords : ctx.OpCompositeExtract(ctx.F32[1], coords, 0);
+    const Id y = components >= 2 ? ctx.OpCompositeExtract(ctx.F32[1], coords, 1)
+                                 : ctx.f32_zero_value;
+    return ctx.OpCompositeConstruct(ctx.F32[4], x, y, ctx.f32_zero_value,
+                                    ctx.ConstF32(1.0f));
 }
 
 struct CoordinateVectorLane {
@@ -625,6 +692,9 @@ bool CollectAbsorbedVectorFloatCoordinateChain(EmitContext& ctx,
 
 Id FloatSampleCoordinates(EmitContext& ctx, AmdGpu::ImageType view_type,
                           const IR::Value& ir_coords, Id coords) {
+    if (DiagnosticForceScalarImageCoordinates()) {
+        return coords;
+    }
     const u32 num_components = TexelCoordinateCount(view_type);
     if (const Id vector_coords =
             TryEmitVectorFloatCoordinates(ctx, ir_coords, num_components);
@@ -665,12 +735,33 @@ Id EmitImageSampleRaw(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address1,
 
 Id EmitImageSampleImplicitLod(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id bias,
                               const IR::Value& offset) {
+    if (DiagnosticForceFragmentImageConstant(ctx)) {
+        return DiagnosticFragmentImageConstant(ctx);
+    }
     const auto& texture = ctx.images[handle & 0xFFFF];
     coords = FloatSampleCoordinates(ctx, texture.view_type, inst->Arg(1), coords);
+    if (DiagnosticFragmentImageQuerySize(ctx)) {
+        return CaptureDiagnosticFragmentImageQuerySize(ctx, handle);
+    }
+    if (DiagnosticFragmentImageTexelFetch(ctx)) {
+        return EmitDiagnosticFragmentImageTexelFetch(ctx, handle, coords);
+    }
+    if (DiagnosticVisualizeFragmentImageCoordinates(ctx)) {
+        return DiagnosticFragmentImageCoordinates(ctx, texture.view_type, coords);
+    }
     const Id image = LoadedSampledImage(ctx, handle & 0xFFFF);
     const Id result_type = texture.data_types->Get(4);
     const Id sampler = LoadedSampler(ctx, handle >> 16);
     const Id sampled_image = ctx.OpSampledImage(texture.sampled_type, image, sampler);
+    if (DiagnosticForceFragmentExplicitLod0(ctx)) {
+        ImageOperands explicit_operands;
+        explicit_operands.Add(spv::ImageOperandsMask::Lod, ctx.f32_zero_value);
+        explicit_operands.AddOffset(ctx, offset);
+        const Id sample = ctx.OpImageSampleExplicitLod(result_type, sampled_image, coords,
+                                                       explicit_operands.mask,
+                                                       explicit_operands.operands);
+        return texture.is_integer ? ctx.OpBitcast(ctx.F32[4], sample) : sample;
+    }
     ImageOperands operands;
     operands.Add(spv::ImageOperandsMask::Bias, bias);
     operands.AddOffset(ctx, offset);
@@ -683,8 +774,20 @@ Id EmitImageSampleImplicitLod(EmitContext& ctx, IR::Inst* inst, u32 handle, Id c
 
 Id EmitImageSampleExplicitLod(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id lod,
                               const IR::Value& offset) {
+    if (DiagnosticForceFragmentImageConstant(ctx)) {
+        return DiagnosticFragmentImageConstant(ctx);
+    }
     const auto& texture = ctx.images[handle & 0xFFFF];
     coords = FloatSampleCoordinates(ctx, texture.view_type, inst->Arg(1), coords);
+    if (DiagnosticFragmentImageQuerySize(ctx)) {
+        return CaptureDiagnosticFragmentImageQuerySize(ctx, handle);
+    }
+    if (DiagnosticFragmentImageTexelFetch(ctx)) {
+        return EmitDiagnosticFragmentImageTexelFetch(ctx, handle, coords);
+    }
+    if (DiagnosticVisualizeFragmentImageCoordinates(ctx)) {
+        return DiagnosticFragmentImageCoordinates(ctx, texture.view_type, coords);
+    }
     const Id image = LoadedSampledImage(ctx, handle & 0xFFFF);
     const Id result_type = texture.data_types->Get(4);
     const Id sampler = LoadedSampler(ctx, handle >> 16);
@@ -699,8 +802,14 @@ Id EmitImageSampleExplicitLod(EmitContext& ctx, IR::Inst* inst, u32 handle, Id c
 
 Id EmitImageSampleDrefImplicitLod(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id dref,
                                   Id bias, const IR::Value& offset) {
+    if (DiagnosticForceFragmentImageConstant(ctx)) {
+        return DiagnosticFragmentImageConstant(ctx);
+    }
     const auto& texture = ctx.images[handle & 0xFFFF];
     coords = FloatSampleCoordinates(ctx, texture.view_type, inst->Arg(1), coords);
+    if (DiagnosticVisualizeFragmentImageCoordinates(ctx)) {
+        return DiagnosticFragmentImageCoordinates(ctx, texture.view_type, coords);
+    }
     const Id image = LoadedSampledImage(ctx, handle & 0xFFFF);
     const Id result_type = texture.data_types->Get(1);
     const Id sampler = LoadedSampler(ctx, handle >> 16);
@@ -721,8 +830,14 @@ Id EmitImageSampleDrefImplicitLod(EmitContext& ctx, IR::Inst* inst, u32 handle, 
 
 Id EmitImageSampleDrefExplicitLod(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id dref,
                                   Id lod, const IR::Value& offset) {
+    if (DiagnosticForceFragmentImageConstant(ctx)) {
+        return DiagnosticFragmentImageConstant(ctx);
+    }
     const auto& texture = ctx.images[handle & 0xFFFF];
     coords = FloatSampleCoordinates(ctx, texture.view_type, inst->Arg(1), coords);
+    if (DiagnosticVisualizeFragmentImageCoordinates(ctx)) {
+        return DiagnosticFragmentImageCoordinates(ctx, texture.view_type, coords);
+    }
     const Id image = LoadedSampledImage(ctx, handle & 0xFFFF);
     const Id result_type = texture.data_types->Get(1);
     const Id sampler = LoadedSampler(ctx, handle >> 16);
@@ -739,8 +854,14 @@ Id EmitImageSampleDrefExplicitLod(EmitContext& ctx, IR::Inst* inst, u32 handle, 
 
 Id EmitImageGather(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords,
                    const IR::Value& offset) {
+    if (DiagnosticForceFragmentImageConstant(ctx)) {
+        return DiagnosticFragmentImageConstant(ctx);
+    }
     const auto& texture = ctx.images[handle & 0xFFFF];
     coords = FloatSampleCoordinates(ctx, texture.view_type, inst->Arg(1), coords);
+    if (DiagnosticVisualizeFragmentImageCoordinates(ctx)) {
+        return DiagnosticFragmentImageCoordinates(ctx, texture.view_type, coords);
+    }
     const Id image = LoadedSampledImage(ctx, handle & 0xFFFF);
     const Id result_type = texture.data_types->Get(4);
     const Id sampler = LoadedSampler(ctx, handle >> 16);
@@ -758,8 +879,14 @@ Id EmitImageGather(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords,
 
 Id EmitImageGatherDref(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords,
                        const IR::Value& offset, Id dref) {
+    if (DiagnosticForceFragmentImageConstant(ctx)) {
+        return DiagnosticFragmentImageConstant(ctx);
+    }
     const auto& texture = ctx.images[handle & 0xFFFF];
     coords = FloatSampleCoordinates(ctx, texture.view_type, inst->Arg(1), coords);
+    if (DiagnosticVisualizeFragmentImageCoordinates(ctx)) {
+        return DiagnosticFragmentImageCoordinates(ctx, texture.view_type, coords);
+    }
     const Id image = LoadedSampledImage(ctx, handle & 0xFFFF);
     const Id result_type = texture.data_types->Get(4);
     const Id sampler = LoadedSampler(ctx, handle >> 16);
@@ -801,9 +928,168 @@ Id EmitImageQueryDimensions(EmitContext& ctx, IR::Inst* inst, u32 handle, Id lod
     }
 }
 
+Id CaptureDiagnosticFragmentImageQuerySize(EmitContext& ctx, u32 handle) {
+    if (Sirit::ValidId(ctx.diagnostic_fragment_image_query_size)) {
+        return ctx.diagnostic_fragment_image_query_size;
+    }
+    const u32 image_index = handle & 0xFFFF;
+    if (image_index >= ctx.images.size()) {
+        return GetDiagnosticFragmentImageQuerySize(ctx);
+    }
+
+    // Query the pure image from the exact image operand used by this sample.
+    // No sampler-combination or texel-content instruction participates.
+    const auto& texture = ctx.images[image_index];
+    const Id image = texture.is_storage ? ctx.OpLoad(texture.image_type, texture.id)
+                                        : LoadedSampledImage(ctx, image_index);
+    const bool uses_lod = texture.view_type != AmdGpu::ImageType::Color2DMsaa &&
+                          texture.view_type != AmdGpu::ImageType::Color2DMsaaArray &&
+                          !texture.is_storage;
+    const auto query = [&](Id type) {
+        return uses_lod ? ctx.OpImageQuerySizeLod(type, image, ctx.ConstS32(0))
+                        : ctx.OpImageQuerySize(type, image);
+    };
+    Id width = ctx.u32_one_value;
+    Id height = ctx.u32_one_value;
+    switch (texture.view_type) {
+    case AmdGpu::ImageType::Color1D:
+        width = query(ctx.U32[1]);
+        break;
+    case AmdGpu::ImageType::Color1DArray: {
+        const Id size = query(ctx.U32[2]);
+        width = ctx.OpCompositeExtract(ctx.U32[1], size, 0);
+        break;
+    }
+    case AmdGpu::ImageType::Color2D:
+    case AmdGpu::ImageType::Color2DMsaa: {
+        const Id size = query(ctx.U32[2]);
+        width = ctx.OpCompositeExtract(ctx.U32[1], size, 0);
+        height = ctx.OpCompositeExtract(ctx.U32[1], size, 1);
+        break;
+    }
+    case AmdGpu::ImageType::Color2DArray:
+    case AmdGpu::ImageType::Color2DMsaaArray:
+    case AmdGpu::ImageType::Color3D: {
+        const Id size = query(ctx.U32[3]);
+        width = ctx.OpCompositeExtract(ctx.U32[1], size, 0);
+        height = ctx.OpCompositeExtract(ctx.U32[1], size, 1);
+        break;
+    }
+    default:
+        return GetDiagnosticFragmentImageQuerySize(ctx);
+    }
+    const auto low_byte_normalized = [&](Id component) {
+        const Id low_byte =
+            ctx.OpBitwiseAnd(ctx.U32[1], component, ctx.ConstU32(0xFFu));
+        return ctx.OpFMul(ctx.F32[1],
+                          ctx.OpConvertUToF(ctx.F32[1], low_byte),
+                          ctx.ConstF32(1.0f / 255.0f));
+    };
+    ctx.diagnostic_fragment_image_query_size =
+        ctx.OpCompositeConstruct(ctx.F32[4], low_byte_normalized(width),
+                                 low_byte_normalized(height), ctx.f32_zero_value,
+                                 ctx.ConstF32(1.0f));
+    return ctx.diagnostic_fragment_image_query_size;
+}
+
+Id GetDiagnosticFragmentImageQuerySize(EmitContext& ctx) {
+    if (Sirit::ValidId(ctx.diagnostic_fragment_image_query_size)) {
+        return ctx.diagnostic_fragment_image_query_size;
+    }
+    // Magenta means that the shader had no supported sampled image before its
+    // color export. A zero-sized/empty queried descriptor remains black.
+    ctx.diagnostic_fragment_image_query_size =
+        ctx.OpCompositeConstruct(ctx.F32[4], ctx.ConstF32(1.0f),
+                                 ctx.f32_zero_value, ctx.ConstF32(1.0f),
+                                 ctx.ConstF32(1.0f));
+    return ctx.diagnostic_fragment_image_query_size;
+}
+
+Id EmitDiagnosticFragmentImageTexelFetch(EmitContext& ctx, u32 handle, Id coords) {
+    const u32 image_index = handle & 0xFFFF;
+    const auto unsupported = [&] {
+        return ctx.OpCompositeConstruct(ctx.F32[4], ctx.ConstF32(1.0f),
+                                        ctx.f32_zero_value, ctx.ConstF32(1.0f),
+                                        ctx.ConstF32(1.0f));
+    };
+    if (image_index >= ctx.images.size()) {
+        return unsupported();
+    }
+
+    // Replace this exact sample with a sampler-free fetch at the same
+    // normalized coordinates. Clamp every integer coordinate because image
+    // fetch does not apply sampler address modes and out-of-range access is
+    // undefined.
+    const auto& texture = ctx.images[image_index];
+    if (texture.is_storage || texture.view_type == AmdGpu::ImageType::Cube) {
+        return unsupported();
+    }
+    const u32 num_components = TexelCoordinateCount(texture.view_type);
+    if (num_components == 0) {
+        return unsupported();
+    }
+    const Id image = LoadedSampledImage(ctx, image_index);
+    const bool multisampled = texture.view_type == AmdGpu::ImageType::Color2DMsaa ||
+                              texture.view_type == AmdGpu::ImageType::Color2DMsaaArray;
+    const Id image_size = multisampled
+                              ? ctx.OpImageQuerySize(ctx.U32[num_components], image)
+                              : ctx.OpImageQuerySizeLod(ctx.U32[num_components], image,
+                                                        ctx.ConstS32(0));
+    const u32 normalized_components =
+        texture.view_type == AmdGpu::ImageType::Color1DArray
+            ? 1u
+            : (texture.view_type == AmdGpu::ImageType::Color2DArray ||
+                       texture.view_type == AmdGpu::ImageType::Color2DMsaaArray
+                   ? 2u
+                   : num_components);
+    std::array<Id, 3> integer_components{};
+    for (u32 component = 0; component < num_components; ++component) {
+        const Id float_coordinate =
+            num_components == 1
+                ? coords
+                : ctx.OpCompositeExtract(ctx.F32[1], coords, component);
+        const Id extent =
+            num_components == 1
+                ? image_size
+                : ctx.OpCompositeExtract(ctx.U32[1], image_size, component);
+        const Id safe_extent = ctx.OpUMax(ctx.U32[1], extent, ctx.u32_one_value);
+        const Id max_coordinate_u =
+            ctx.OpISub(ctx.U32[1], safe_extent, ctx.u32_one_value);
+        const Id scaled =
+            component < normalized_components
+                ? ctx.OpFMul(ctx.F32[1], float_coordinate,
+                             ctx.OpConvertUToF(ctx.F32[1], safe_extent))
+                : float_coordinate;
+        const Id integer_coordinate = ctx.OpConvertFToS(ctx.S32[1], scaled);
+        const Id max_coordinate = ctx.OpBitcast(ctx.S32[1], max_coordinate_u);
+        integer_components[component] =
+            ctx.OpSMax(ctx.S32[1],
+                       ctx.OpSMin(ctx.S32[1], integer_coordinate, max_coordinate),
+                       ctx.ConstS32(0));
+    }
+    const Id integer_coords =
+        num_components == 1
+            ? integer_components[0]
+            : ctx.OpCompositeConstruct(
+                  ctx.S32[num_components],
+                  std::span<const Id>{integer_components.data(), num_components});
+    const Id color_type = texture.data_types->Get(4);
+    const Id texel = multisampled
+                         ? ctx.OpImageFetch(color_type, image, integer_coords,
+                                            spv::ImageOperandsMask::Sample,
+                                            ctx.ConstS32(0))
+                         : ctx.OpImageFetch(color_type, image, integer_coords,
+                                            spv::ImageOperandsMask::Lod,
+                                            ctx.ConstS32(0));
+    return texture.is_integer ? ctx.OpBitcast(ctx.F32[4], texel) : texel;
+}
+
 Id EmitImageQueryLod(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords) {
     const auto& texture = ctx.images[handle & 0xFFFF];
     coords = FloatSampleCoordinates(ctx, texture.view_type, inst->Arg(1), coords);
+    if (DiagnosticVisualizeFragmentImageCoordinates(ctx)) {
+        return DiagnosticFragmentImageCoordinates(ctx, texture.view_type, coords);
+    }
     const Id image = LoadedSampledImage(ctx, handle & 0xFFFF);
     const Id sampler = LoadedSampler(ctx, handle >> 16);
     const Id sampled_image = ctx.OpSampledImage(texture.sampled_type, image, sampler);
@@ -813,6 +1099,9 @@ Id EmitImageQueryLod(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords) {
 
 Id EmitImageGradient(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id derivatives_dx,
                      Id derivatives_dy, const IR::Value& offset, const IR::Value& lod_clamp) {
+    if (DiagnosticForceFragmentImageConstant(ctx)) {
+        return DiagnosticFragmentImageConstant(ctx);
+    }
     const auto& texture = ctx.images[handle & 0xFFFF];
     coords = FloatSampleCoordinates(ctx, texture.view_type, inst->Arg(1), coords);
     const Id image = LoadedSampledImage(ctx, handle & 0xFFFF);
@@ -828,6 +1117,9 @@ Id EmitImageGradient(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id
 }
 
 Id EmitImageRead(EmitContext& ctx, IR::Inst* inst, u32 handle, Id coords, Id lod, Id ms) {
+    if (DiagnosticForceFragmentImageConstant(ctx)) {
+        return DiagnosticFragmentImageConstant(ctx);
+    }
     const auto& texture = ctx.images[handle & 0xFFFF];
     const Id signed_coords =
         SignedTexelCoordinates(ctx, texture.view_type, inst->Arg(1), coords);

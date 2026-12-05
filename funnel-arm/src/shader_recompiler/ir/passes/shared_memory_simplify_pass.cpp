@@ -42,6 +42,38 @@ static bool IsNon32BitSharedLoadStore(const IR::Inst& inst) {
     }
 }
 
+static bool Requires32BitSharedView(const IR::Inst& inst) {
+    switch (inst.GetOpcode()) {
+    case IR::Opcode::LoadSharedU32:
+    case IR::Opcode::WriteSharedU32:
+    case IR::Opcode::SharedAtomicIAdd32:
+    case IR::Opcode::SharedAtomicISub32:
+    case IR::Opcode::SharedAtomicSMin32:
+    case IR::Opcode::SharedAtomicUMin32:
+    case IR::Opcode::SharedAtomicSMax32:
+    case IR::Opcode::SharedAtomicUMax32:
+    case IR::Opcode::SharedAtomicInc32:
+    case IR::Opcode::SharedAtomicDec32:
+    case IR::Opcode::SharedAtomicAnd32:
+    case IR::Opcode::SharedAtomicOr32:
+    case IR::Opcode::SharedAtomicXor32:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool ProgramRequires32BitSharedView(const IR::Program& program) {
+    for (const IR::Block* const block : program.blocks) {
+        for (const IR::Inst& inst : block->Instructions()) {
+            if (Requires32BitSharedView(inst)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 IR::Type CalculateSpecialSharedAtomicTypes(IR::Program& program) {
     IR::Type extra_atomic_types{IR::Type::Void};
     for (IR::Block* const block : program.blocks) {
@@ -58,7 +90,17 @@ IR::Type CalculateSpecialSharedAtomicTypes(IR::Program& program) {
 }
 
 void SharedMemorySimplifyPass(IR::Program& program, const Profile& profile) {
-    if (program.info.stage != Stage::Compute || profile.supports_workgroup_explicit_memory_layout) {
+    if (program.info.stage != Stage::Compute) {
+        return;
+    }
+
+    const bool lower_for_missing_explicit_layout =
+        !profile.supports_workgroup_explicit_memory_layout ||
+        profile.HasCodegenQuirk(CodegenQuirk::LowerNon32BitSharedToU32);
+    const bool lower_aliased_shared_u64 =
+        profile.HasCodegenQuirk(CodegenQuirk::LowerAliasedSharedU64ToU32) &&
+        ProgramRequires32BitSharedView(program);
+    if (!lower_for_missing_explicit_layout && !lower_aliased_shared_u64) {
         return;
     }
 
@@ -74,7 +116,7 @@ void SharedMemorySimplifyPass(IR::Program& program, const Profile& profile) {
             }
             IR::IREmitter ir{*block, IR::Block::InstructionList::s_iterator_to(inst)};
             const IR::U32 offset{inst.Arg(0)};
-            if (False(atomic_types & IR::Type::U16)) {
+            if (lower_for_missing_explicit_layout && False(atomic_types & IR::Type::U16)) {
                 switch (inst.GetOpcode()) {
                 case IR::Opcode::LoadSharedU16: {
                     const IR::U32 dword_offset{ir.BitwiseAnd(offset, ir.Imm32(~3U))};
@@ -102,7 +144,8 @@ void SharedMemorySimplifyPass(IR::Program& program, const Profile& profile) {
                     break;
                 }
             }
-            if (False(atomic_types & IR::Type::U64)) {
+            if ((lower_for_missing_explicit_layout || lower_aliased_shared_u64) &&
+                False(atomic_types & IR::Type::U64)) {
                 switch (inst.GetOpcode()) {
                 case IR::Opcode::LoadSharedU64: {
                     const IR::U32 value0{ir.LoadShared(32, false, offset)};

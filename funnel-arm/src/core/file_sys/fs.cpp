@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include "common/assert.h"
 #include "common/config.h"
 #include "common/string_util.h"
 #include "core/file_sys/devices/logger.h"
@@ -9,6 +10,24 @@
 #include "core/file_sys/fs.h"
 
 namespace Core::FileSys {
+
+struct AsyncFileLease::State {
+    explicit State(File* file_) : file{file_} {}
+
+    ~State() {
+        if (file == nullptr) return;
+        std::lock_guard lock{file->async_mutex};
+        ASSERT(file->async_users != 0);
+        --file->async_users;
+        if (file->async_users == 0) file->async_condition.notify_all();
+    }
+
+    File* file{};
+};
+
+File* AsyncFileLease::Get() const noexcept {
+    return state != nullptr ? state->file : nullptr;
+}
 
 bool MntPoints::ignore_game_patches = false;
 
@@ -201,9 +220,50 @@ int HandleTable::CreateHandle() {
 }
 
 void HandleTable::DeleteHandle(int d) {
-    std::scoped_lock lock{m_mutex};
-    delete m_files.at(d);
-    m_files[d] = nullptr;
+    (void)TakeHandle(d);
+}
+
+std::unique_ptr<File> HandleTable::TakeHandle(int d) {
+    File* file{};
+    {
+        std::unique_lock table_lock{m_mutex};
+        if (d < 0 || d >= static_cast<int>(m_files.size())) return {};
+        file = m_files[static_cast<std::size_t>(d)];
+        if (file == nullptr) return {};
+
+        std::unique_lock async_lock{file->async_mutex};
+        if (file->async_closing) return {};
+        file->async_closing = true;
+        table_lock.unlock();
+        file->async_condition.wait(async_lock,
+                                   [file] { return file->async_users == 0; });
+    }
+
+    {
+        std::lock_guard table_lock{m_mutex};
+        if (m_files[static_cast<std::size_t>(d)] != file) return {};
+        m_files[static_cast<std::size_t>(d)] = nullptr;
+    }
+    return std::unique_ptr<File>{file};
+}
+
+AsyncFileLease HandleTable::AcquireFileForAsync(int d) {
+    std::lock_guard table_lock{m_mutex};
+    if (d < 0 || d >= static_cast<int>(m_files.size())) return {};
+    auto* file = m_files[static_cast<std::size_t>(d)];
+    if (file == nullptr) return {};
+    std::lock_guard async_lock{file->async_mutex};
+    if (file->async_closing || !file->is_opened.load(std::memory_order_acquire)) {
+        return {};
+    }
+    ++file->async_users;
+    try {
+        return AsyncFileLease{std::make_shared<AsyncFileLease::State>(file)};
+    } catch (...) {
+        --file->async_users;
+        if (file->async_users == 0) file->async_condition.notify_all();
+        throw;
+    }
 }
 
 File* HandleTable::GetFile(int d) {

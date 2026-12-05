@@ -6,12 +6,32 @@
 #include <atomic>
 #include <string>
 
+#if defined(LSX4_APPLE_RUNTIME)
+#include <cstdlib>
+#include <cstring>
+#endif
+
 #ifdef __ANDROID__
 #include <unistd.h>
 #endif
 
 namespace VideoCore {
 namespace {
+
+#if defined(LSX4_APPLE_RUNTIME)
+enum class AppleDriverPolicy { Legacy, SubmitOnly, AndroidDefaults };
+
+AppleDriverPolicy AppleVulkanDriverPolicy() noexcept {
+    // Launch-only controls in this isolated candidate. No title or driver rule.
+    static const AppleDriverPolicy policy = [] {
+        const char* value = std::getenv("LSX4_APPLE_VULKAN_POLICY");
+        if (value && std::strcmp(value, "off") == 0) return AppleDriverPolicy::Legacy;
+        if (value && std::strcmp(value, "submit") == 0) return AppleDriverPolicy::SubmitOnly;
+        return AppleDriverPolicy::AndroidDefaults;
+    }();
+    return policy;
+}
+#endif
 
 std::atomic_bool enabled{false};
 // Even values are active collection epochs; odd values mean reset in progress.
@@ -49,6 +69,27 @@ bool BisectionMarkerAbsent(const char* name) noexcept {
     return ::access(path.c_str(), F_OK) != 0;
 }
 #endif
+
+bool VulkanDriverOptimizationStatsEnabled() noexcept {
+#ifdef __ANDROID__
+    // Optimization decisions do not depend on these counters. Keep their
+    // hot-path TLS/atomic bookkeeping off unless a diagnostic run explicitly
+    // requests it before process startup.
+    static const bool enabled =
+        !BisectionMarkerAbsent("run-diagnostic-vulkan-optimization-stats");
+    return enabled;
+#elif defined(LSX4_APPLE_RUNTIME)
+    if (AppleVulkanDriverPolicy() != AppleDriverPolicy::AndroidDefaults) return true;
+    // Match Android's marker-free default: counters do not govern optimization.
+    static const bool diagnostic = [] {
+        const char* value = std::getenv("LSX4_APPLE_VULKAN_STATS");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    return diagnostic;
+#else
+    return true;
+#endif
+}
 
 struct LocalStats {
     u64 generation{};
@@ -169,17 +210,72 @@ bool IsManagedVulkanPipelineBindDeduplication() noexcept {
 #endif
 }
 
-bool IsManagedVulkanDescriptorDeduplication() noexcept {
+bool IsManagedVulkanPushConstantDeduplication() noexcept {
 #ifdef __ANDROID__
-    // Re-emitting push descriptors is required on the Android path.  Some
-    // Qualcomm drivers internally rotate push-descriptor storage and a
-    // signature-only elision can leave a draw observing an older image
-    // binding for one frame.  It also costs more to fingerprint the complete
-    // descriptor stream than to record the command in descriptor-heavy
-    // scenes.  Keep pipeline, push-constant, vertex and dynamic-state
-    // deduplication enabled; only the unsafe descriptor elision is disabled.
-    return false;
+    // Push constants are command-buffer state, not descriptor storage.  Keep
+    // this exact-byte elision independently bisectable on Android so the
+    // Qualcomm push-descriptor workaround below remains fully intact.
+    static const bool allowed =
+        !BisectionMarkerAbsent("run-enable-exact-vk-push-constant-dedup");
+    return IsManagedVulkanStateDeduplication() && allowed;
+#elif defined(LSX4_APPLE_RUNTIME)
+    // Android requires an explicit experiment marker; do not inherit desktop ON.
+    return AppleVulkanDriverPolicy() != AppleDriverPolicy::AndroidDefaults &&
+           IsManagedVulkanStateDeduplication();
 #else
+    return IsManagedVulkanStateDeduplication();
+#endif
+}
+
+bool IsManagedVulkanExactReadOnlyBufferBindReuse() noexcept {
+#ifdef __ANDROID__
+    // Candidate-only: reuse an already resolved exact read-only buffer range
+    // inside one BindResources call. The rasterizer invalidates its tiny cache
+    // at every writable/formatted binding and keeps descriptor submission,
+    // barriers, command-buffer epochs, and resource lifetime unchanged.
+    static const bool allowed =
+        !BisectionMarkerAbsent("run-enable-exact-read-only-buffer-bind-reuse");
+    return IsManagedVulkanDriverOptimization() && allowed;
+#else
+    return false;
+#endif
+}
+
+bool IsManagedVulkanExactSurfaceBindBatch() noexcept {
+#ifdef __ANDROID__
+    // Candidate-only: one short TextureCache lock may cover consecutive
+    // exact-hot surface identities in a shader stage.  The caller abandons
+    // the batch before the first miss and whenever transfers, physical DRS,
+    // replay/capture, or diagnostics are active.  View refresh, dirty/alias
+    // handling and descriptor transitions keep using their original paths.
+    static const bool allowed =
+        !BisectionMarkerAbsent("run-enable-exact-surface-bind-batch");
+    return IsManagedVulkanDriverOptimization() && allowed;
+#else
+    return false;
+#endif
+}
+
+bool IsManagedVulkanDescriptorDeduplication(
+    const bool profile_allows_exact_write_dedup_ab) noexcept {
+#ifdef __ANDROID__
+    // Re-emitting push descriptors remains the Android default. Some Qualcomm
+    // drivers internally rotate push-descriptor storage and a signature-only
+    // elision can leave a draw observing an older image binding for one frame.
+    // Fingerprinting can also cost more than recording in descriptor-heavy
+    // scenes. Admit only an exact A750/known-Turnip-build, marker-gated A/B;
+    // every other route returns false before consulting managed state.
+    static const bool requested =
+        !BisectionMarkerAbsent("run-enable-exact-vk-descriptor-dedup-a750-turnip");
+    return profile_allows_exact_write_dedup_ab && requested &&
+           IsManagedVulkanStateDeduplication();
+#elif defined(LSX4_APPLE_RUNTIME)
+    (void)profile_allows_exact_write_dedup_ab;
+    // Android's exact capability+marker experiment is not a portable default.
+    return AppleVulkanDriverPolicy() != AppleDriverPolicy::AndroidDefaults &&
+           IsManagedVulkanStateDeduplication();
+#else
+    (void)profile_allows_exact_write_dedup_ab;
     return IsManagedVulkanStateDeduplication();
 #endif
 }
@@ -204,9 +300,31 @@ bool IsManagedVulkanTransferCoalescing() noexcept {
 #endif
 }
 
+bool IsManagedVulkanHleTransferDeferral() noexcept {
+#ifdef __ANDROID__
+    static const bool enabled =
+        !BisectionMarkerAbsent("run-bisect-enable-vk-hle-transfer-deferral");
+    return IsManagedVulkanTransferCoalescing() && enabled;
+#else
+    return false;
+#endif
+}
+
 bool IsManagedVulkanSubmitCoalescing() noexcept {
 #ifdef __ANDROID__
+    // Internal FlushPlain packets are allowed to stop before reaching the
+    // batch limit.  Publishing them from a timer thread races command-pool
+    // recording on mobile drivers, while leaving them queued can deadlock a
+    // guest that waits through an HLE path which does not call Scheduler::Wait.
+    // Keep the optimization quarantined until batching has an owner-thread
+    // progress contract.  State/bind/transfer deduplication remains enabled.
     return false;
+#elif defined(LSX4_APPLE_RUNTIME)
+    // Carry the Android quarantine across the bridge: a deferred FlushPlain can
+    // strand CPU-visible completion while the guest is waiting for its result.
+    // Other bind/state/transfer optimizations retain their original decisions.
+    return AppleVulkanDriverPolicy() == AppleDriverPolicy::Legacy &&
+           IsManagedVulkanDriverOptimization();
 #else
     return IsManagedVulkanDriverOptimization();
 #endif
@@ -223,6 +341,9 @@ bool IsManagedVulkanRenderScopeReuse() noexcept {
 }
 
 void RecordVulkanPipelineBind(const bool elided) noexcept {
+    if (!VulkanDriverOptimizationStatsEnabled()) {
+        return;
+    }
     auto& stats = ThreadStats();
     ++stats.pipeline_bind_attempts;
     if (elided) {
@@ -232,6 +353,9 @@ void RecordVulkanPipelineBind(const bool elided) noexcept {
 }
 
 void RecordVulkanDescriptorBind(const bool elided) noexcept {
+    if (!VulkanDriverOptimizationStatsEnabled()) {
+        return;
+    }
     auto& stats = ThreadStats();
     ++stats.descriptor_bind_attempts;
     if (elided) {
@@ -241,6 +365,9 @@ void RecordVulkanDescriptorBind(const bool elided) noexcept {
 }
 
 void RecordVulkanPushConstants(const bool elided) noexcept {
+    if (!VulkanDriverOptimizationStatsEnabled()) {
+        return;
+    }
     auto& stats = ThreadStats();
     ++stats.push_constant_attempts;
     if (elided) {
@@ -250,6 +377,9 @@ void RecordVulkanPushConstants(const bool elided) noexcept {
 }
 
 void RecordVulkanDynamicState(const bool full_replay) noexcept {
+    if (!VulkanDriverOptimizationStatsEnabled()) {
+        return;
+    }
     auto& stats = ThreadStats();
     ++stats.dynamic_state_commits;
     if (full_replay) {
@@ -259,18 +389,27 @@ void RecordVulkanDynamicState(const bool full_replay) noexcept {
 }
 
 void RecordVulkanBarrierElision() noexcept {
+    if (!VulkanDriverOptimizationStatsEnabled()) {
+        return;
+    }
     auto& stats = ThreadStats();
     ++stats.barriers_elided;
     MaybeFlushThreadStats(stats);
 }
 
 void RecordVulkanRenderScopeReuse() noexcept {
+    if (!VulkanDriverOptimizationStatsEnabled()) {
+        return;
+    }
     auto& stats = ThreadStats();
     ++stats.render_scope_reuses;
     MaybeFlushThreadStats(stats);
 }
 
 void RecordVulkanTransferRequest(const u64 regions) noexcept {
+    if (!VulkanDriverOptimizationStatsEnabled()) {
+        return;
+    }
     auto& stats = ThreadStats();
     ++stats.transfer_requests;
     stats.transfer_regions += regions;
@@ -278,6 +417,9 @@ void RecordVulkanTransferRequest(const u64 regions) noexcept {
 }
 
 void RecordVulkanTransferFlush(const u64 regions, const u64 copy_calls) noexcept {
+    if (!VulkanDriverOptimizationStatsEnabled()) {
+        return;
+    }
     auto& stats = ThreadStats();
     ++stats.transfer_flushes;
     stats.transfer_copy_calls += copy_calls;
@@ -286,6 +428,9 @@ void RecordVulkanTransferFlush(const u64 regions, const u64 copy_calls) noexcept
 }
 
 void RecordVulkanPm4Plan(const bool hit) noexcept {
+    if (!VulkanDriverOptimizationStatsEnabled()) {
+        return;
+    }
     auto& stats = ThreadStats();
     ++stats.pm4_plan_lookups;
     if (hit) {
@@ -296,6 +441,9 @@ void RecordVulkanPm4Plan(const bool hit) noexcept {
 
 void RecordVulkanBarrierBatch(const u64 requested_regions,
                               const u64 emitted_regions) noexcept {
+    if (!VulkanDriverOptimizationStatsEnabled()) {
+        return;
+    }
     auto& stats = ThreadStats();
     ++stats.barrier_requests;
     ++stats.barrier_batches;
@@ -308,6 +456,9 @@ void RecordVulkanBarrierBatch(const u64 requested_regions,
 void RecordVulkanQueueSubmit(const u64 logical_packets,
                              const u64 command_buffers,
                              const bool forced_boundary) noexcept {
+    if (!VulkanDriverOptimizationStatsEnabled()) {
+        return;
+    }
     auto& stats = ThreadStats();
     ++stats.queue_submits;
     stats.queue_submit_logical_packets += logical_packets;

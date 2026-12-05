@@ -97,6 +97,14 @@ struct AudioConvertResult {
                                                            std::span<float> output,
                                                            AudioConversionGuard& guard);
 
+/// Conversion for ports with independently controlled channel gains.
+/// Gains use canonical semantic order (FL/FR/FC/LFE/SL/SR/BL/BR) and are
+/// applied before any layout transform or stereo downmix.
+[[nodiscard]] AudioConvertResult ConvertAudioBufferToFloatPerChannel(
+    const void* source, u32 frames, AudioBufferFormat format, u32 output_channels,
+    std::span<const float> channel_gains, std::span<float> output,
+    AudioConversionGuard& guard);
+
 /// Mixes two identically formatted guest buffers without an intermediate copy.
 /// The destination is replaced atomically at buffer granularity by its caller.
 /// S16 uses saturation and float uses [-1, 1] clipping.

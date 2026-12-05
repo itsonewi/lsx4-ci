@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <cstddef>
+
 #include "common/types.h"
 
 namespace Core::Loader {
@@ -29,6 +31,8 @@ s32 PS4_SYSV_ABI sceKernelGetCompiledSdkVersion(s32* ver);
 
 s32 PS4_SYSV_ABI sceKernelGetModuleInfoForUnwind(VAddr addr, s32 flags,
                                                  OrbisModuleInfoForUnwind* info);
+
+bool PrewarmAndroidCurlDlsymHleTargets(std::size_t* materialized_count);
 
 void RegisterProcess(Core::Loader::SymbolsResolver* sym);
 

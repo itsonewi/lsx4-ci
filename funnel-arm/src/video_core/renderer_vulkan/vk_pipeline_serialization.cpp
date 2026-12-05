@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "common/config.h"
+#include "common/content_fingerprint.h"
 #include "common/elf_info.h"
 #include "common/io_file.h"
 #include "common/path_util.h"
@@ -24,19 +25,31 @@
 #include <string_view>
 #include <type_traits>
 
+#include <spirv/unified1/spirv.hpp>
+
 #ifdef __ANDROID__
 #include <android/log.h>
 #include <sys/resource.h>
 #endif
 
 namespace Serialization {
-// Version 24 invalidates optimized tier binaries produced by the former
-// Fast-IR mutation path. Optimized binaries are now independently translated
-// from guest code, matching the synchronous compiler contract.
-static constexpr u32 ShaderBinaryVersion = 28u;
-static constexpr u32 ShaderMetaVersion = 1u;
-static constexpr u32 PipelineKeyVersion = 3u;
+// Version 32 makes the compute MBCNT wave-lane contract part of the shader
+// identity.  Older binaries used a host subgroup lane even though MBCNT is a
+// lane-local GCN operation and are not valid for the local-invocation lowering.
+static constexpr u32 ShaderBinaryVersion = 32u;
+static constexpr u32 ShaderMetaVersion = 2u;
+static constexpr u32 PipelineKeyVersion = 4u;
 }
+
+
+#if defined(LSX4_APPLE_RUNTIME)
+#include "apple_compute_split213.h"
+#endif
+
+#if defined(LSX4_APPLE_RUNTIME)
+#include "apple_spirv_optimizer217.h"
+#include "claude_shader_storage.h"
+#endif
 
 namespace Vulkan {
 
@@ -44,6 +57,323 @@ namespace {
 
 constexpr u32 ShaderTierNegativeMagic = 0x53544e47u;
 constexpr u32 ShaderTierNegativeVersion = 1u;
+// Pipeline keys, negative decisions and warm-up products depend on renderer
+// construction semantics in addition to their binary layouts. Epoch 3 starts
+// a clean pipeline namespace after the host-cache poisoning incident while the
+// separately identified shader namespace remains reusable.
+constexpr u32 PipelineStorageNamespaceSchema = 14u;
+constexpr u32 ShaderStorageNamespaceSchema = 14u; // Includes buffer coherency in specialization.
+
+template <typename T>
+void AppendIdentityInteger(std::vector<u8>& identity, const T value) {
+    static_assert(std::is_integral_v<T>);
+    using Unsigned = std::make_unsigned_t<T>;
+    Unsigned encoded = static_cast<Unsigned>(value);
+    for (size_t byte = 0; byte < sizeof(encoded); ++byte) {
+        identity.push_back(static_cast<u8>(encoded >> (byte * 8u)));
+    }
+}
+
+bool EnvironmentIsOne(const char* const name) {
+    const char* const value = std::getenv(name);
+    return value != nullptr && value[0] == '1';
+}
+
+bool SpirvUsesSubgroupSemantics(const std::span<const u32> code) {
+    if (code.size() < 5 || code[0] != spv::MagicNumber) {
+        // A malformed module must never select the less-constrained pipeline path.
+        return true;
+    }
+
+    const auto is_subgroup_capability = [](const u32 capability) {
+        if (capability >= spv::CapabilityGroupNonUniform &&
+            capability <= spv::CapabilityGroupNonUniformQuad) {
+            return true;
+        }
+        switch (capability) {
+        case spv::CapabilitySubgroupDispatch:
+        case spv::CapabilitySubgroupBallotKHR:
+        case spv::CapabilitySubgroupVoteKHR:
+        case spv::CapabilityGroupNonUniformPartitionedNV:
+        case spv::CapabilitySubgroupShuffleINTEL:
+        case spv::CapabilitySubgroupBufferBlockIOINTEL:
+        case spv::CapabilitySubgroupImageBlockIOINTEL:
+        case spv::CapabilitySubgroupImageMediaBlockIOINTEL:
+        case spv::CapabilitySubgroupAvcMotionEstimationINTEL:
+        case spv::CapabilitySubgroupAvcMotionEstimationIntraINTEL:
+        case spv::CapabilitySubgroupAvcMotionEstimationChromaINTEL:
+        case spv::CapabilityGroupNonUniformRotateKHR:
+            return true;
+        default:
+            return false;
+        }
+    };
+    const auto is_subgroup_builtin = [](const u32 builtin) {
+        return (builtin >= spv::BuiltInSubgroupSize &&
+                builtin <= spv::BuiltInSubgroupLocalInvocationId) ||
+               (builtin >= spv::BuiltInSubgroupEqMask &&
+                builtin <= spv::BuiltInSubgroupLtMask);
+    };
+    const auto is_subgroup_opcode = [](const u32 opcode) {
+        if (opcode >= spv::OpGroupNonUniformElect &&
+            opcode <= spv::OpGroupNonUniformQuadSwap) {
+            return true;
+        }
+        switch (opcode) {
+        case spv::OpSubgroupBallotKHR:
+        case spv::OpSubgroupFirstInvocationKHR:
+        case spv::OpSubgroupAllKHR:
+        case spv::OpSubgroupAnyKHR:
+        case spv::OpSubgroupAllEqualKHR:
+        case spv::OpGroupNonUniformRotateKHR:
+        case spv::OpSubgroupReadInvocationKHR:
+        case spv::OpGroupNonUniformQuadAllKHR:
+        case spv::OpGroupNonUniformQuadAnyKHR:
+        case spv::OpGroupNonUniformPartitionNV:
+            return true;
+        default:
+            return false;
+        }
+    };
+
+    for (size_t offset = 5; offset < code.size();) {
+        const u32 instruction = code[offset];
+        const u32 word_count = instruction >> 16;
+        const u32 opcode = instruction & 0xffffu;
+        if (word_count == 0 || word_count > code.size() - offset) {
+            return true;
+        }
+        if (is_subgroup_opcode(opcode)) {
+            return true;
+        }
+        if (opcode == spv::OpCapability && word_count >= 2 &&
+            is_subgroup_capability(code[offset + 1])) {
+            return true;
+        }
+        if (opcode == spv::OpDecorate && word_count >= 4 &&
+            code[offset + 2] == spv::DecorationBuiltIn &&
+            is_subgroup_builtin(code[offset + 3])) {
+            return true;
+        }
+        offset += word_count;
+    }
+    return false;
+}
+
+void RestoreSerializedSubgroupUsageForPipelineQuirk(const Instance& instance,
+                                                     Shader::Info& info,
+                                                     const std::span<const u32> spv) {
+    if (instance.GetCapabilityProfile().HasQuirk(
+            CapabilityQuirk::AvoidRequiredSubgroupSizeForSubgroupIndependentCompute)) {
+        info.uses_subgroup_ops = SpirvUsesSubgroupSemantics(spv);
+    }
+}
+
+std::vector<u8> ShaderStorageIdentity(const Shader::Profile& profile) {
+    std::vector<u8> identity;
+    identity.reserve(96);
+    AppendIdentityInteger(identity, ShaderStorageNamespaceSchema);
+    AppendIdentityInteger(identity, Serialization::ShaderMetaVersion);
+    AppendIdentityInteger(identity, Serialization::ShaderBinaryVersion);
+    AppendIdentityInteger(identity, static_cast<u64>(sizeof(Shader::Profile)));
+    AppendIdentityInteger(identity, static_cast<u64>(sizeof(size_t)));
+    AppendIdentityInteger(identity,
+                          static_cast<u64>(sizeof(Shader::InfoPersistent)));
+    AppendIdentityInteger(identity,
+                          static_cast<u64>(sizeof(Shader::RuntimeInfo)));
+    AppendIdentityInteger(
+        identity, static_cast<u64>(sizeof(Shader::Backend::Bindings)));
+#if defined(__aarch64__) || defined(_M_ARM64)
+    AppendIdentityInteger(identity, u32{0x41363400}); // A64\0
+#elif defined(__x86_64__) || defined(_M_X64)
+    AppendIdentityInteger(identity, u32{0x58363400}); // X64\0
+#else
+    AppendIdentityInteger(identity, u32{0});
+#endif
+
+    AppendIdentityInteger(identity, profile.max_ubo_size);
+    AppendIdentityInteger(identity, profile.max_viewport_width);
+    AppendIdentityInteger(identity, profile.max_viewport_height);
+    AppendIdentityInteger(identity, profile.max_shared_memory_size);
+    AppendIdentityInteger(identity, profile.supported_spirv);
+    AppendIdentityInteger(identity, profile.subgroup_size);
+    const std::array<u8, 31> profile_flags{
+        profile.support_int8,
+        profile.support_int16,
+        profile.support_int64,
+        profile.support_float16,
+        profile.support_float64,
+        profile.support_fp32_denorm_preserve,
+        profile.support_fp32_denorm_flush,
+        profile.support_fp32_round_to_zero,
+        profile.support_legacy_vertex_attributes,
+        profile.supports_image_load_store_lod,
+        profile.supports_native_cube_calc,
+        profile.supports_trinary_minmax,
+        profile.supports_robust_buffer_access,
+        profile.supports_buffer_fp32_atomic_min_max,
+        profile.supports_image_fp32_atomic_min_max,
+        profile.supports_buffer_int64_atomics,
+        profile.supports_shared_int64_atomics,
+        profile.supports_workgroup_explicit_memory_layout,
+        profile.supports_amd_shader_explicit_vertex_parameter,
+        profile.supports_fragment_shader_barycentric,
+        profile.has_incomplete_fragment_shader_barycentric,
+        profile.has_broken_spirv_float_controls,
+        profile.codegen_quirks,
+        profile.lower_left_origin_mode,
+        profile.needs_manual_interpolation,
+        profile.needs_lds_barriers,
+        profile.needs_buffer_offsets,
+        profile.needs_unorm_fixup,
+        profile.needs_clip_distance_emulation,
+        profile.supports_shader_stencil_export,
+        profile.supports_buffer_device_address,
+    };
+    for (const u8 flag : profile_flags) {
+        AppendIdentityInteger(identity, flag);
+    }
+#if defined(LSX4_APPLE_RUNTIME)
+    if (ClaudeShaderStorage::Persist() && AppleSpirvOptimizer217::Mode() != 0) {
+        // Separate namespace: optimizer output never mixes with mode-0 binaries.
+        AppendIdentityInteger(identity, u32{0x5350324Fu});
+        AppendIdentityInteger(identity, static_cast<u32>(AppleSpirvOptimizer217::Mode()));
+        AppendIdentityInteger(identity, u32{217});
+    }
+#endif
+
+    // These switches alter Info/SPIR-V without necessarily changing Profile.
+    // Normalize them exactly as their code-generation call sites do.
+    const std::array codegen_flags{
+        Config::directMemoryAccess(),
+        EnvironmentIsOne("EXECUTOR_FORCE_FS_IMAGE_CONST"),
+        EnvironmentIsOne("EXECUTOR_BISECT_SCALAR_IMAGE_COORDS"),
+        EnvironmentIsOne("EXECUTOR_DIAGNOSTIC_FS_IMAGE_COORDS"),
+        EnvironmentIsOne("EXECUTOR_DIAGNOSTIC_FS_QUERY_SIZE"),
+        EnvironmentIsOne("EXECUTOR_DIAGNOSTIC_FS_TEXEL_FETCH"),
+        EnvironmentIsOne("EXECUTOR_BISECT_FS_EXPLICIT_LOD0"),
+        EnvironmentIsOne("EXECUTOR_DIAGNOSTIC_FS_RAW_INPUT0"),
+        EnvironmentIsOne("EXECUTOR_DIAGNOSTIC_FS_FRAGCOORD"),
+        EnvironmentIsOne("EXECUTOR_DIAGNOSTIC_FS_FRAGCOORD_MONO_X"),
+        EnvironmentIsOne("EXECUTOR_DIAGNOSTIC_FS_FRAGCOORD_MONO_Y"),
+        EnvironmentIsOne("EXECUTOR_DIAGNOSTIC_VS_ATTR0_FROM_POSITION"),
+        std::getenv("EXECUTOR_BISECT_NO_FLOATCTRL") != nullptr,
+    };
+    for (const bool flag : codegen_flags) {
+        AppendIdentityInteger(identity, static_cast<u8>(flag));
+    }
+    return identity;
+}
+
+std::string ShaderStorageNamespace(const std::span<const u8> identity) {
+    const u64 fingerprint = Common::FingerprintBytes(
+        identity, Common::FingerprintDomain::CacheIdentityBase ^
+                      0x5348414445525350ULL);
+    return fmt::format("vk-shader-v{}-{:016x}",
+                       ShaderStorageNamespaceSchema, fingerprint);
+}
+
+std::string PipelineStorageNamespace(const Instance& instance,
+                                     const Shader::Profile& profile,
+                                     const std::span<const u8> shader_identity) {
+    Common::ContentFingerprint64 fingerprint{
+        Common::FingerprintDomain::CacheIdentityBase ^ 0x504950454c494e45ULL};
+    fingerprint.UpdateLittleEndian(PipelineStorageNamespaceSchema);
+    fingerprint.UpdateLittleEndian(Serialization::PipelineKeyVersion);
+    fingerprint.UpdateLittleEndian(Serialization::ShaderMetaVersion);
+    fingerprint.UpdateLittleEndian(Serialization::ShaderBinaryVersion);
+    fingerprint.UpdateLittleEndian(static_cast<u64>(sizeof(GraphicsPipelineKey)));
+    fingerprint.UpdateLittleEndian(static_cast<u64>(sizeof(ComputePipelineKey)));
+    fingerprint.UpdateLittleEndian(static_cast<u64>(shader_identity.size()));
+    fingerprint.Update(shader_identity);
+
+    fingerprint.UpdateLittleEndian(instance.GetVendorID());
+    fingerprint.UpdateLittleEndian(instance.GetDeviceID());
+    fingerprint.UpdateLittleEndian(instance.GetDriverID());
+    fingerprint.UpdateLittleEndian(instance.GetDriverVersion());
+    fingerprint.UpdateLittleEndian(instance.ApiVersion());
+    const auto pipeline_cache_uuid = instance.GetPipelineCacheUUID();
+    fingerprint.Update(pipeline_cache_uuid.data(), pipeline_cache_uuid.size());
+
+    fingerprint.UpdateLittleEndian(profile.max_ubo_size);
+    fingerprint.UpdateLittleEndian(profile.max_viewport_width);
+    fingerprint.UpdateLittleEndian(profile.max_viewport_height);
+    fingerprint.UpdateLittleEndian(profile.max_shared_memory_size);
+    fingerprint.UpdateLittleEndian(profile.supported_spirv);
+    fingerprint.UpdateLittleEndian(profile.subgroup_size);
+    const std::array<u8, 31> profile_flags{
+        profile.support_int8,
+        profile.support_int16,
+        profile.support_int64,
+        profile.support_float16,
+        profile.support_float64,
+        profile.support_fp32_denorm_preserve,
+        profile.support_fp32_denorm_flush,
+        profile.support_fp32_round_to_zero,
+        profile.support_legacy_vertex_attributes,
+        profile.supports_image_load_store_lod,
+        profile.supports_native_cube_calc,
+        profile.supports_trinary_minmax,
+        profile.supports_robust_buffer_access,
+        profile.supports_buffer_fp32_atomic_min_max,
+        profile.supports_image_fp32_atomic_min_max,
+        profile.supports_buffer_int64_atomics,
+        profile.supports_shared_int64_atomics,
+        profile.supports_workgroup_explicit_memory_layout,
+        profile.supports_amd_shader_explicit_vertex_parameter,
+        profile.supports_fragment_shader_barycentric,
+        profile.has_incomplete_fragment_shader_barycentric,
+        profile.has_broken_spirv_float_controls,
+        profile.codegen_quirks,
+        profile.lower_left_origin_mode,
+        profile.needs_manual_interpolation,
+        profile.needs_lds_barriers,
+        profile.needs_buffer_offsets,
+        profile.needs_unorm_fixup,
+        profile.needs_clip_distance_emulation,
+        profile.supports_shader_stencil_export,
+        profile.supports_buffer_device_address,
+    };
+    for (const u8 flag : profile_flags) {
+        fingerprint.UpdateLittleEndian(flag);
+    }
+
+    const auto& capability = instance.GetCapabilityProfile();
+    fingerprint.UpdateLittleEndian(capability.api_version);
+    fingerprint.UpdateLittleEndian(capability.spirv_version);
+    const std::array capability_routes{
+        capability.timeline_semaphore,
+        capability.buffer_device_address,
+        capability.dynamic_rendering,
+        capability.synchronization2,
+        capability.maintenance4,
+        capability.push_descriptors,
+        capability.physical_device_features2,
+        capability.dispatch_base,
+    };
+    for (const auto route : capability_routes) {
+        fingerprint.UpdateLittleEndian(route);
+    }
+    const std::array capability_flags{
+        capability.vertex_attribute_divisor,
+        capability.dynamic_rendering_local_read,
+        capability.fragment_shading_rate,
+        capability.extended_dynamic_state3,
+        capability.robustness2,
+        capability.memory_budget,
+    };
+    for (const bool flag : capability_flags) {
+        fingerprint.UpdateLittleEndian(static_cast<u8>(flag));
+    }
+    // Barrier/access workarounds do not alter shaders, pipeline layouts, or
+    // VkPipeline creation.  Keeping them out of this identity lets an A/B reuse
+    // the same warm pipeline storage instead of measuring cold-cache startup.
+    fingerprint.UpdateLittleEndian(
+        PipelineStorageDriverQuirks(capability.driver_quirks));
+
+    return fmt::format("vk-pipeline-v{}-{:016x}",
+                       PipelineStorageNamespaceSchema, fingerprint.Finish());
+}
 
 std::string ShaderBinaryName(const u64 pgm_hash, const size_t perm_idx,
                              const ShaderBinaryTier tier) {
@@ -166,10 +496,10 @@ void AppendObject(std::vector<u8>& bytes, const T& object) {
 } // Anonymous namespace
 
 std::string PipelineCache::PipelineNegativeCacheName() const {
-    return fmt::format("vk-negative-{:08x}-{:08x}-{:08x}-p{}-s{}.bin",
-                       instance.GetVendorID(), instance.GetDeviceID(),
-                       instance.GetDriverVersion(), Serialization::PipelineKeyVersion,
-                       Serialization::ShaderBinaryVersion);
+    const std::vector<u8> shader_identity = ShaderStorageIdentity(profile);
+    return fmt::format("vk-negative-{}.bin",
+                       PipelineStorageNamespace(instance, profile,
+                                                shader_identity));
 }
 
 bool PipelineCache::IsKnownInvalid(const ComputePipelineKey& key) const {
@@ -367,6 +697,9 @@ void PipelineCache::LoadPipelineNegativeCache() {
 }
 
 void PipelineCache::SavePipelineNegativeCache() {
+#if defined(LSX4_APPLE_RUNTIME)
+    if((AppleComputeSplit::Selected() || (AppleSpirvOptimizer217::Selected() && !ClaudeShaderStorage::Persist()))) return;
+#endif
     if (!pipeline_negative_cache_dirty || !Config::isPipelineCacheEnabled()) {
         return;
     }
@@ -473,7 +806,11 @@ void PipelineCache::SavePipelineNegativeCache() {
 
 void RegisterPipelineData(const ComputePipelineKey& key,
                           ComputePipeline::SerializationSupport& sdata) {
-    if (!Storage::DataBase::Instance().IsOpened()) {
+    if (!Storage::DataBase::Instance().IsOpened()
+#if defined(LSX4_APPLE_RUNTIME)
+        || (AppleComputeSplit::Selected() || (AppleSpirvOptimizer217::Selected() && !ClaudeShaderStorage::Persist()))
+#endif
+    ) {
         return;
     }
 
@@ -492,7 +829,11 @@ void RegisterPipelineData(const ComputePipelineKey& key,
 
 void RegisterPipelineData(const GraphicsPipelineKey& key, u64 hash,
                           GraphicsPipeline::SerializationSupport& sdata) {
-    if (!Storage::DataBase::Instance().IsOpened()) {
+    if (!Storage::DataBase::Instance().IsOpened()
+#if defined(LSX4_APPLE_RUNTIME)
+        || (AppleComputeSplit::Selected() || (AppleSpirvOptimizer217::Selected() && !ClaudeShaderStorage::Persist()))
+#endif
+    ) {
         return;
     }
 
@@ -513,7 +854,11 @@ void RegisterShaderMeta(const Shader::Info& info,
                         const std::optional<Shader::Gcn::FetchShaderData>& fetch_shader_data,
                         const Shader::StageSpecialization& spec, size_t perm_hash,
                         size_t perm_idx) {
-    if (!Storage::DataBase::Instance().IsOpened()) {
+    if (!Storage::DataBase::Instance().IsOpened()
+#if defined(LSX4_APPLE_RUNTIME)
+        || (AppleComputeSplit::Selected() || (AppleSpirvOptimizer217::Selected() && !ClaudeShaderStorage::Persist()))
+#endif
+    ) {
         return;
     }
 
@@ -535,7 +880,11 @@ void RegisterShaderMeta(const Shader::Info& info,
 
 void RegisterShaderBinary(std::vector<u32>&& spv, const u64 pgm_hash,
                           const size_t perm_idx, const ShaderBinaryTier tier) {
-    if (!Storage::DataBase::Instance().IsOpened()) {
+    if (!Storage::DataBase::Instance().IsOpened()
+#if defined(LSX4_APPLE_RUNTIME)
+        || (AppleComputeSplit::Selected() || (AppleSpirvOptimizer217::Selected() && !ClaudeShaderStorage::Persist()))
+#endif
+    ) {
         return;
     }
 
@@ -546,14 +895,23 @@ void RegisterShaderBinary(std::vector<u32>&& spv, const u64 pgm_hash,
 }
 
 bool LoadShaderBinary(std::vector<u32>& spv, const u64 pgm_hash,
-                      const size_t perm_idx, ShaderBinaryTier* loaded_tier) {
+                      const size_t perm_idx, const u32 max_spirv_version,
+                      ShaderBinaryTier* loaded_tier) {
     spv.clear();
     auto& database = Storage::DataBase::Instance();
+    const auto valid_binary = [&] {
+        if (spv.size() >= 5 && spv[0] == 0x07230203u &&
+            spv[1] <= max_spirv_version) {
+            return true;
+        }
+        spv.clear();
+        return false;
+    };
     database.Load(Storage::BlobType::ShaderBinary,
                   ShaderBinaryName(pgm_hash, perm_idx,
                                    ShaderBinaryTier::Optimized),
                   spv);
-    if (!spv.empty()) {
+    if (valid_binary()) {
         if (loaded_tier) {
             *loaded_tier = ShaderBinaryTier::Optimized;
         }
@@ -563,7 +921,7 @@ bool LoadShaderBinary(std::vector<u32>& spv, const u64 pgm_hash,
     // unsuffixed key.  Keep them valid and classify them as optimized.
     database.Load(Storage::BlobType::ShaderBinary,
                   fmt::format("{:#018x}_{}", pgm_hash, perm_idx), spv);
-    if (!spv.empty()) {
+    if (valid_binary()) {
         if (loaded_tier) {
             *loaded_tier = ShaderBinaryTier::Optimized;
         }
@@ -572,7 +930,7 @@ bool LoadShaderBinary(std::vector<u32>& spv, const u64 pgm_hash,
     database.Load(Storage::BlobType::ShaderBinary,
                   ShaderBinaryName(pgm_hash, perm_idx, ShaderBinaryTier::Fast),
                   spv);
-    if (!spv.empty()) {
+    if (valid_binary()) {
         if (loaded_tier) {
             *loaded_tier = ShaderBinaryTier::Fast;
         }
@@ -583,12 +941,16 @@ bool LoadShaderBinary(std::vector<u32>& spv, const u64 pgm_hash,
 
 bool IsShaderBinaryTierKnownInvalid(const u64 pgm_hash, const size_t perm_idx,
                                     const ShaderBinaryTier tier) {
-    if (!Storage::DataBase::Instance().IsOpened()) {
+    if (!Storage::DataBase::Instance().IsOpened()
+#if defined(LSX4_APPLE_RUNTIME)
+        || (AppleComputeSplit::Selected() || (AppleSpirvOptimizer217::Selected() && !ClaudeShaderStorage::Persist()))
+#endif
+    ) {
         return false;
     }
     std::vector<u32> marker;
     Storage::DataBase::Instance().Load(
-        Storage::BlobType::ShaderBinary,
+        Storage::BlobType::ShaderBinaryStatus,
         ShaderTierNegativeName(pgm_hash, perm_idx, tier), marker);
     return marker.size() >= 4 && marker[0] == ShaderTierNegativeMagic &&
            marker[1] == ShaderTierNegativeVersion &&
@@ -597,11 +959,15 @@ bool IsShaderBinaryTierKnownInvalid(const u64 pgm_hash, const size_t perm_idx,
 
 void RecordShaderBinaryTierFailure(const u64 pgm_hash, const size_t perm_idx,
                                    const ShaderBinaryTier tier) {
-    if (!Storage::DataBase::Instance().IsOpened()) {
+    if (!Storage::DataBase::Instance().IsOpened()
+#if defined(LSX4_APPLE_RUNTIME)
+        || (AppleComputeSplit::Selected() || (AppleSpirvOptimizer217::Selected() && !ClaudeShaderStorage::Persist()))
+#endif
+    ) {
         return;
     }
     Storage::DataBase::Instance().Save(
-        Storage::BlobType::ShaderBinary,
+        Storage::BlobType::ShaderBinaryStatus,
         ShaderTierNegativeName(pgm_hash, perm_idx, tier),
         std::vector<u32>{ShaderTierNegativeMagic, ShaderTierNegativeVersion,
                          Serialization::ShaderBinaryVersion, 1u});
@@ -609,11 +975,15 @@ void RecordShaderBinaryTierFailure(const u64 pgm_hash, const size_t perm_idx,
 
 void RecordShaderBinaryTierValid(const u64 pgm_hash, const size_t perm_idx,
                                  const ShaderBinaryTier tier) {
-    if (!Storage::DataBase::Instance().IsOpened()) {
+    if (!Storage::DataBase::Instance().IsOpened()
+#if defined(LSX4_APPLE_RUNTIME)
+        || (AppleComputeSplit::Selected() || (AppleSpirvOptimizer217::Selected() && !ClaudeShaderStorage::Persist()))
+#endif
+    ) {
         return;
     }
     Storage::DataBase::Instance().Save(
-        Storage::BlobType::ShaderBinary,
+        Storage::BlobType::ShaderBinaryStatus,
         ShaderTierNegativeName(pgm_hash, perm_idx, tier),
         std::vector<u32>{ShaderTierNegativeMagic, ShaderTierNegativeVersion,
                          Serialization::ShaderBinaryVersion, 0u});
@@ -710,7 +1080,9 @@ bool PipelineCache::LoadComputePipeline(Serialization::Archive& ar) {
 
     it.value() =
         std::make_unique<ComputePipeline>(instance, scheduler, desc_heap, profile, *pipeline_cache,
-                                          compute_key, *infos[0], modules[0], sdata, true);
+                                          compute_key, *infos[0],
+                                          runtime_infos[0].cs_info.workgroup_size,
+                                          modules[0], sdata, true);
 
     const bool valid = it.value()->IsValid();
     if (valid) {
@@ -826,51 +1198,70 @@ bool PipelineCache::LoadGraphicsPipeline(Serialization::Archive& ar) {
 }
 
 bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) {
-    auto program = std::make_unique<Program>();
+    auto loaded_info = std::make_unique<Shader::Info>();
     Shader::StageSpecialization spec{};
-    spec.info = &program->info;
+    spec.info = loaded_info.get();
     size_t perm_idx{};
-    if (!LoadShaderMeta(ar, program->info, fetch_shader, spec, perm_idx)) {
+    if (!LoadShaderMeta(ar, *loaded_info, fetch_shader, spec, perm_idx)) {
         return false;
+    }
+    if (loaded_info->stage == Shader::Stage::Compute) {
+        runtime_infos[stage] = spec.runtime_info;
     }
 
     std::vector<u32> spv{};
     ShaderBinaryTier loaded_tier{};
-    if (!LoadShaderBinary(spv, program->info.pgm_hash, perm_idx,
+    if (!LoadShaderBinary(spv, loaded_info->pgm_hash, perm_idx,
+                          profile.supported_spirv,
                           &loaded_tier)) {
         return false;
     }
+    RestoreSerializedSubgroupUsageForPipelineQuirk(instance, *loaded_info, spv);
 
 
     vk::ShaderModule module{};
     bool reused_permutation = false;
+    size_t selected_perm_idx = perm_idx;
 
-    auto [it_pgm, new_program] = program_cache.try_emplace(program->info.pgm_hash);
+    auto [it_pgm, new_program] =
+        program_cache.try_emplace(loaded_info->pgm_hash);
     if (new_program) {
         module = CompileSPV(spv, instance.GetDevice());
+        auto program = std::make_unique<Program>();
+        program->info = *loaded_info;
         it_pgm.value() = std::move(program);
     } else {
-        const auto& it = std::ranges::find(it_pgm.value()->modules, spec, &Program::Module::spec);
+        // The serialized permutation number is local to the archive that
+        // produced this pipeline. Another pipeline can have populated the
+        // same exact specialization at a different module index first. Empty
+        // resize holes are never candidates, and an exact existing
+        // specialization is authoritative regardless of archive order.
+        const auto& it = std::ranges::find_if(
+            it_pgm.value()->modules, [&spec](const Program::Module& candidate) {
+                return candidate.info && candidate.spec == spec;
+            });
         if (it != it_pgm.value()->modules.end()) {
             const auto idx = std::distance(it_pgm.value()->modules.begin(), it);
-            ASSERT_MSG(perm_idx == idx, "Permutation {} is already inserted at {}! ({}_{:x})",
-                       perm_idx, idx, program->info.stage, program->info.pgm_hash);
+            selected_perm_idx = static_cast<size_t>(idx);
             module = it->module;
             reused_permutation = true;
         } else {
             module = CompileSPV(spv, instance.GetDevice());
         }
     }
-    // When the program already existed, the temporary `program` is destroyed
-    // on return. Never publish its Info pointer through the specialization.
     if (!reused_permutation) {
-        spec.info = &it_pgm.value()->info;
-        it_pgm.value()->InsertPermut(module, std::move(spec), perm_idx,
+        if (perm_idx == 0) {
+            it_pgm.value()->info = *loaded_info;
+        }
+        it_pgm.value()->InsertPermut(module, std::move(spec),
+                                     std::move(loaded_info), perm_idx,
                                      loaded_tier);
     }
 
-    infos[stage] = &it_pgm.value()->info;
-    modules[stage] = module;
+    const auto& selected_module = it_pgm.value()->modules[selected_perm_idx];
+    ASSERT(selected_module.info);
+    infos[stage] = selected_module.info.get();
+    modules[stage] = selected_module.module;
 
     return true;
 }
@@ -905,11 +1296,16 @@ bool PipelineCache::LoadIsolatedWarmUpPipeline(Serialization::Archive& ar,
         if (!LoadShaderMeta(meta_ar, *info, stage_fetch_shader, spec, perm_idx)) {
             return false;
         }
+        if (info->stage == Shader::Stage::Compute) {
+            warm_runtime_infos[stage] = spec.runtime_info;
+        }
 
         std::vector<u32> spv;
-        if (!LoadShaderBinary(spv, info->pgm_hash, perm_idx)) {
+        if (!LoadShaderBinary(spv, info->pgm_hash, perm_idx,
+                              profile.supported_spirv)) {
             return false;
         }
+        RestoreSerializedSubgroupUsageForPipelineQuirk(instance, *info, spv);
 
         const vk::ShaderModule module = CompileSPV(spv, device);
         shader_modules.Add(module);
@@ -952,7 +1348,8 @@ bool PipelineCache::LoadIsolatedWarmUpPipeline(Serialization::Archive& ar,
         auto local_cache = std::move(local_cache_result.value);
         auto warmed_pipeline = std::make_unique<ComputePipeline>(
             instance, scheduler, desc_heap, profile, *local_cache, key,
-            *warm_infos[0], warm_modules[0], sdata, true);
+            *warm_infos[0], warm_runtime_infos[0].cs_info.workgroup_size,
+            warm_modules[0], sdata, true);
         const bool valid = warmed_pipeline->IsValid();
 
         std::scoped_lock lock{background_warmup_mutex};
@@ -1068,11 +1465,33 @@ bool PipelineCache::LoadIsolatedWarmUpPipeline(Serialization::Archive& ar,
 }
 
 void PipelineCache::WarmUp() {
+#if defined(LSX4_APPLE_RUNTIME)
+    if((AppleComputeSplit::Selected() || (AppleSpirvOptimizer217::Selected() && !ClaudeShaderStorage::Persist()))) return;
+#endif
     if (!Config::isPipelineCacheEnabled() || Config::patchShaders()) {
         return;
     }
 
-    Storage::DataBase::Instance().Open();
+    const std::vector<u8> shader_storage_identity =
+        ShaderStorageIdentity(profile);
+    const std::string storage_namespace = PipelineStorageNamespace(
+        instance, profile, shader_storage_identity);
+    const std::string shader_storage_namespace =
+        ShaderStorageNamespace(shader_storage_identity);
+    Storage::DataBase::Instance().Open(storage_namespace,
+                                       shader_storage_namespace,
+                                       shader_storage_identity);
+#ifdef __ANDROID__
+    __android_log_print(
+        ANDROID_LOG_INFO, "LSX4Native",
+        "[EXECUTOR_PIPELINE_STORAGE] namespace=%s shaderNamespace=%s "
+        "vendor=0x%x device=0x%x driverId=0x%x driverVersion=0x%x "
+        "profileBytes=%zu",
+        storage_namespace.c_str(), shader_storage_namespace.c_str(),
+        instance.GetVendorID(), instance.GetDeviceID(),
+        static_cast<u32>(instance.GetDriverID()), instance.GetDriverVersion(),
+        sizeof(profile));
+#endif
 
     std::vector<u8> profile_data{};
     Storage::DataBase::Instance().Load(Storage::BlobType::ShaderProfile, "profile", profile_data);
@@ -1101,14 +1520,21 @@ void PipelineCache::WarmUp() {
         Storage::DataBase::Instance().FinishPreload();
         return;
     }
+    Storage::DataBase::Instance().EnablePipelineShaderFallback();
     LoadPipelineNegativeCache();
 
     u32 num_pipelines{};
     u32 num_total_pipelines{};
     u32 num_failed_pipelines{};
+#if defined(LSX4_APPLE_RUNTIME)
+    const auto claude_warm_start = std::chrono::steady_clock::now();
+#endif
 #ifdef __ANDROID__
-    constexpr u32 kWarmPipelineLimit = 8;
-    constexpr auto kWarmTimeBudget = std::chrono::milliseconds{250};
+    const PipelineWarmupPolicy warmup_policy =
+        instance.GetCapabilityProfile().pipeline_warmup;
+    const u32 warm_pipeline_limit = warmup_policy.maximum_pipelines;
+    const auto warm_time_budget =
+        std::chrono::milliseconds{warmup_policy.time_budget_ms};
     const auto warm_start = std::chrono::steady_clock::now();
     bool budget_reached = false;
     std::vector<std::vector<u8>> deferred_pipeline_blobs;
@@ -1123,8 +1549,8 @@ void PipelineCache::WarmUp() {
                 return true;
             }
 #ifdef __ANDROID__
-            if (num_pipelines >= kWarmPipelineLimit ||
-                std::chrono::steady_clock::now() - warm_start >= kWarmTimeBudget) {
+            if (num_pipelines >= warm_pipeline_limit ||
+                std::chrono::steady_clock::now() - warm_start >= warm_time_budget) {
                 budget_reached = true;
                 deferred_pipeline_blobs.push_back(std::move(data));
                 return true;
@@ -1159,6 +1585,12 @@ void PipelineCache::WarmUp() {
         });
 
     LOG_INFO(Render, "Preloaded {} pipelines", num_pipelines);
+#if defined(LSX4_APPLE_RUNTIME)
+    std::fprintf(stderr, "[CLAUDE_PIPELINE_WARMUP] loaded=%u visited=%u failed=%u elapsedMs=%lld\n",
+                 num_pipelines, num_total_pipelines, num_failed_pipelines,
+                 static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                     std::chrono::steady_clock::now() - claude_warm_start).count()));
+#endif
 #ifdef __ANDROID__
     const auto warm_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                              std::chrono::steady_clock::now() - warm_start)
@@ -1166,7 +1598,7 @@ void PipelineCache::WarmUp() {
     __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
                         "[EXECUTOR_PIPELINE_WARMUP_BOUNDED] loaded=%u visited=%u limit=%u "
                         "elapsedMs=%lld budgetReached=%d deferred=%zu",
-                        num_pipelines, num_total_pipelines, kWarmPipelineLimit,
+                        num_pipelines, num_total_pipelines, warm_pipeline_limit,
                         static_cast<long long>(warm_ms), budget_reached ? 1 : 0,
                         deferred_pipeline_blobs.size());
 #endif
@@ -1183,6 +1615,7 @@ void PipelineCache::WarmUp() {
         const bool background_warmup_enabled =
             Config::managedAsyncPipelineCompilation() &&
             !Config::isPipelineCacheArchived() &&
+            warmup_policy.allow_background_warmup &&
             (background_warmup_flag == nullptr ||
              (background_warmup_flag[0] != '\0' &&
               background_warmup_flag[0] != '0'));
@@ -1192,8 +1625,11 @@ void PipelineCache::WarmUp() {
                 "[EXECUTOR_PIPELINE_WARMUP_DEFERRED] disabled=1 queued=%zu "
                 "reason=%s flag=EXECUTOR_BACKGROUND_PIPELINE_WARMUP",
                 deferred_pipeline_blobs.size(),
-                Config::isPipelineCacheArchived() ? "archivedCacheRequiresSerialIO"
-                                                  : "explicitOptOut");
+                Config::isPipelineCacheArchived()
+                    ? "archivedCacheRequiresSerialIO"
+                    : (!warmup_policy.allow_background_warmup
+                           ? "profileRequiresSerialWarmup"
+                           : "explicitOptOut"));
             return;
         }
         __android_log_print(
@@ -1371,7 +1807,7 @@ void Info::Serialize(Serialization::Archive& ar) const {
     Serialization::Writer info{ar};
 
     info.Write(this, sizeof(InfoPersistent));
-    info.Write(flattened_ud_buf);
+    info.Write(FlattenedUserData());
     srt_info.Serialize(ar);
 }
 
@@ -1380,6 +1816,7 @@ bool Info::Deserialize(Serialization::Archive& ar) {
 
     info.Read(this, sizeof(Shader::InfoPersistent));
     info.Read(flattened_ud_buf);
+    flattened_ud_lease.reset();
 
     return srt_info.Deserialize(ar);
 }
@@ -1430,6 +1867,7 @@ bool PersistentSrtInfo::Deserialize(Serialization::Archive& ar) {
     portable_copies.clear();
     srt.Read(portable_nodes);
     srt.Read(portable_copies);
+    PreparePortableLayout();
 
     return true;
 }

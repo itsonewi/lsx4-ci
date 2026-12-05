@@ -28,6 +28,9 @@ public:
 #ifdef __ANDROID__
         nullDevice = true;
         LOG_INFO(Lib_AudioIn, "Using silent audio input backend on Android");
+#elif defined(LSX4_APPLE_RUNTIME)
+        nullDevice = true;
+        LOG_INFO(Lib_AudioIn, "Microphone input is unavailable in the Apple bridge");
 #else
         std::string micDevStr = Config::getMicDevice();
         if (micDevStr == "None") {

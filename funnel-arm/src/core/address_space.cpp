@@ -1,3 +1,7 @@
+#if defined(LSX4_APPLE_RUNTIME)
+#include "AppleGuestMemory.h"
+#include "core/aerolib/stubs.h"
+#endif
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -45,7 +49,7 @@ namespace {
 [[nodiscard]] int CreateMemoryFile(const char* name, unsigned int flags) noexcept {
     return static_cast<int>(syscall(__NR_memfd_create, name, flags));
 }
-#else
+#elif !defined(__APPLE__)
 [[nodiscard]] int CreateMemoryFile(const char* name, unsigned int flags) noexcept {
     return memfd_create(name, flags);
 }
@@ -98,7 +102,17 @@ static constexpr VAddr AndroidProbeSystemManagedMin = DEFAULT_MAPPING_BASE;
 static constexpr u64 AndroidProbeSystemManagedSize =
     SYSTEM_RESERVED_MIN - AndroidProbeSystemManagedMin;
 static constexpr u64 AndroidProbeSystemReservedSize = SystemReservedSize;
-static constexpr u64 AndroidProbeUserSize = 6_GB;
+static constexpr u64 AndroidProbeUserSize = 8_GB;
+// Commercial PS4 runtimes split large engine heaps across several canonical
+// user arenas. The constrained Android backend cannot reserve the complete
+// PS4 USER_MIN..USER_MAX span, so retain sparse canonical windows for those
+// arenas instead of rejecting otherwise-valid virtual/direct-memory mappings.
+static constexpr VAddr AndroidProbeSecondaryUserMin = 0x2000000000ULL;
+static constexpr u64 AndroidProbeSecondaryUserSize = 8_GB;
+static constexpr VAddr AndroidProbeTertiaryUserMin = 0x3000000000ULL;
+static constexpr u64 AndroidProbeTertiaryUserSize = 4_GB;
+static constexpr VAddr AndroidProbeMidUserMin = 0x4000000000ULL;
+static constexpr u64 AndroidProbeMidUserSize = 16_GB;
 static constexpr VAddr AndroidProbeHighUserMin = 0xC000000000ULL;
 static constexpr u64 AndroidProbeHighUserSize = 16_GB;
 #endif
@@ -583,7 +597,11 @@ enum PosixPageProtection {
         True(prot & Core::MemoryProt::CpuRead) || True(prot & Core::MemoryProt::GpuRead);
     const bool write =
         True(prot & Core::MemoryProt::CpuWrite) || True(prot & Core::MemoryProt::GpuWrite);
+#if defined(LSX4_APPLE_RUNTIME)
+    const bool execute = false;
+#else
     const bool execute = True(prot & Core::MemoryProt::CpuExec);
+#endif
 
     if (write && !read) {
         LOG_WARNING(Core, "Converting write-only mapping to read-write");
@@ -629,6 +647,26 @@ static u8* ReserveAndroidCanonicalRegion(VAddr base, u64 size) {
 
 struct AddressSpace::Impl {
     Impl() {
+#if defined(LSX4_APPLE_RUNTIME)
+        // The free iOS provisioning profile has a limited virtual address
+        // range. Keep direct host pointers and the common physical aliasing
+        // model, but reserve compact host-selected guest arenas.
+        BackingSize = (Config::isDevKitConsole() ? ORBIS_KERNEL_TOTAL_MEM_DEV_PRO
+                                               : ORBIS_KERNEL_TOTAL_MEM_PRO) +
+                      Config::getExtraDmemInMbytes() * 1_MB;
+        apple_layout = std::make_unique<Lsx4::Apple::GuestMemoryLayout>(
+            BackingSize, !Core::AeroLib::ExecutorUseRealLibcAlloc());
+        backing_fd = apple_layout->backingFd;
+        system_managed_base = apple_layout->guest;
+        system_managed_size = apple_layout->managedBytes;
+        system_reserved_base = system_managed_base + system_managed_size;
+        system_reserved_size = apple_layout->reservedBytes;
+        user_base = system_reserved_base + system_reserved_size;
+        user_size = apple_layout->userBytes;
+        const auto first = reinterpret_cast<VAddr>(system_managed_base);
+        m_free_regions.insert({first, first + apple_layout->GuestBytes()});
+        m_owned_regions = m_free_regions;
+#else
         BackingSize += Config::getExtraDmemInMbytes() * 1_MB;
 #if defined(__ANDROID__) && defined(EXECUTOR_ANDROID_NATIVE_CORE_PROBE_NO_DESKTOP_MEDIA_USB)
         system_managed_size = AndroidProbeSystemManagedSize;
@@ -668,6 +706,18 @@ struct AddressSpace::Impl {
         system_reserved_base =
             ReserveAndroidCanonicalRegion(SYSTEM_RESERVED_MIN, system_reserved_size);
         user_base = ReserveAndroidCanonicalRegion(USER_MIN, user_size);
+        android_secondary_user_size = AndroidProbeSecondaryUserSize;
+        android_secondary_user_base = ReserveAndroidCanonicalRegion(
+            AndroidProbeSecondaryUserMin, android_secondary_user_size);
+        const int android_secondary_user_errno = android_secondary_user_base ? 0 : errno;
+        android_tertiary_user_size = AndroidProbeTertiaryUserSize;
+        android_tertiary_user_base = ReserveAndroidCanonicalRegion(
+            AndroidProbeTertiaryUserMin, android_tertiary_user_size);
+        const int android_tertiary_user_errno = android_tertiary_user_base ? 0 : errno;
+        android_mid_user_size = AndroidProbeMidUserSize;
+        android_mid_user_base =
+            ReserveAndroidCanonicalRegion(AndroidProbeMidUserMin, android_mid_user_size);
+        const int android_mid_user_errno = android_mid_user_base ? 0 : errno;
         android_high_user_size = AndroidProbeHighUserSize;
         android_high_user_base =
             ReserveAndroidCanonicalRegion(AndroidProbeHighUserMin, android_high_user_size);
@@ -681,6 +731,21 @@ struct AddressSpace::Impl {
             }
             if (user_base) {
                 munmap(user_base, user_size);
+            }
+            if (android_secondary_user_base) {
+                munmap(android_secondary_user_base, android_secondary_user_size);
+                android_secondary_user_base = nullptr;
+                android_secondary_user_size = 0;
+            }
+            if (android_tertiary_user_base) {
+                munmap(android_tertiary_user_base, android_tertiary_user_size);
+                android_tertiary_user_base = nullptr;
+                android_tertiary_user_size = 0;
+            }
+            if (android_mid_user_base) {
+                munmap(android_mid_user_base, android_mid_user_size);
+                android_mid_user_base = nullptr;
+                android_mid_user_size = 0;
             }
             if (android_high_user_base) {
                 munmap(android_high_user_base, android_high_user_size);
@@ -701,6 +766,61 @@ struct AddressSpace::Impl {
             virtual_base = system_managed_base;
             LOG_INFO(Kernel_Vmm,
                      "Android canonical PS4 VA reservation enabled for live direct memory.");
+            if (android_secondary_user_base) {
+                __android_log_print(
+                    ANDROID_LOG_INFO, "LSX4Native",
+                    "[EXECUTOR_ANDROID_VA] secondary_user reserved base=0x%llx "
+                    "end=0x%llx size=0x%llx",
+                    reinterpret_cast<unsigned long long>(android_secondary_user_base),
+                    reinterpret_cast<unsigned long long>(android_secondary_user_base +
+                                                          android_secondary_user_size),
+                    static_cast<unsigned long long>(android_secondary_user_size));
+            } else {
+                android_secondary_user_size = 0;
+                __android_log_print(
+                    ANDROID_LOG_WARN, "LSX4Native",
+                    "[EXECUTOR_ANDROID_VA] secondary_user reservation failed base=0x%llx "
+                    "size=0x%llx errno=%d",
+                    static_cast<unsigned long long>(AndroidProbeSecondaryUserMin),
+                    static_cast<unsigned long long>(AndroidProbeSecondaryUserSize),
+                    android_secondary_user_errno);
+            }
+            if (android_tertiary_user_base) {
+                __android_log_print(
+                    ANDROID_LOG_INFO, "LSX4Native",
+                    "[EXECUTOR_ANDROID_VA] tertiary_user reserved base=0x%llx "
+                    "end=0x%llx size=0x%llx",
+                    reinterpret_cast<unsigned long long>(android_tertiary_user_base),
+                    reinterpret_cast<unsigned long long>(android_tertiary_user_base +
+                                                          android_tertiary_user_size),
+                    static_cast<unsigned long long>(android_tertiary_user_size));
+            } else {
+                android_tertiary_user_size = 0;
+                __android_log_print(
+                    ANDROID_LOG_WARN, "LSX4Native",
+                    "[EXECUTOR_ANDROID_VA] tertiary_user reservation failed base=0x%llx "
+                    "size=0x%llx errno=%d",
+                    static_cast<unsigned long long>(AndroidProbeTertiaryUserMin),
+                    static_cast<unsigned long long>(AndroidProbeTertiaryUserSize),
+                    android_tertiary_user_errno);
+            }
+            if (android_mid_user_base) {
+                __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
+                                    "[EXECUTOR_ANDROID_VA] mid_user reserved base=0x%llx "
+                                    "end=0x%llx size=0x%llx",
+                                    reinterpret_cast<unsigned long long>(android_mid_user_base),
+                                    reinterpret_cast<unsigned long long>(android_mid_user_base +
+                                                                        android_mid_user_size),
+                                    static_cast<unsigned long long>(android_mid_user_size));
+            } else {
+                android_mid_user_size = 0;
+                __android_log_print(ANDROID_LOG_WARN, "LSX4Native",
+                                    "[EXECUTOR_ANDROID_VA] mid_user reservation failed base=0x%llx "
+                                    "size=0x%llx errno=%d",
+                                    static_cast<unsigned long long>(AndroidProbeMidUserMin),
+                                    static_cast<unsigned long long>(AndroidProbeMidUserSize),
+                                    android_mid_user_errno);
+            }
             if (android_high_user_base) {
                 __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
                                     "[EXECUTOR_ANDROID_VA] high_user reserved base=0x%llx "
@@ -762,6 +882,22 @@ struct AddressSpace::Impl {
         m_free_regions.insert({system_reserved_addr, system_reserved_addr + system_reserved_size});
         m_free_regions.insert({user_addr, user_addr + user_size});
 #if defined(__ANDROID__) && defined(EXECUTOR_ANDROID_NATIVE_CORE_PROBE_NO_DESKTOP_MEDIA_USB)
+        if (android_secondary_user_base && android_secondary_user_size != 0) {
+            const VAddr secondary_user_addr =
+                reinterpret_cast<VAddr>(android_secondary_user_base);
+            m_free_regions.insert(
+                {secondary_user_addr, secondary_user_addr + android_secondary_user_size});
+        }
+        if (android_tertiary_user_base && android_tertiary_user_size != 0) {
+            const VAddr tertiary_user_addr =
+                reinterpret_cast<VAddr>(android_tertiary_user_base);
+            m_free_regions.insert(
+                {tertiary_user_addr, tertiary_user_addr + android_tertiary_user_size});
+        }
+        if (android_mid_user_base && android_mid_user_size != 0) {
+            const VAddr mid_user_addr = reinterpret_cast<VAddr>(android_mid_user_base);
+            m_free_regions.insert({mid_user_addr, mid_user_addr + android_mid_user_size});
+        }
         if (android_high_user_base && android_high_user_size != 0) {
             const VAddr high_user_addr = reinterpret_cast<VAddr>(android_high_user_base);
             m_free_regions.insert({high_user_addr, high_user_addr + android_high_user_size});
@@ -813,6 +949,7 @@ struct AddressSpace::Impl {
             LOG_CRITICAL(Kernel_Vmm, "mmap failed: {}", strerror(errno));
             throw std::bad_alloc{};
         }
+#endif
     }
 
     void* Map(VAddr virtual_addr, PAddr phys_addr, u64 size, PosixPageProtection prot,
@@ -821,6 +958,8 @@ struct AddressSpace::Impl {
                    "Refusing to MAP_FIXED non-owned range addr={:#x}, size={:#x}", virtual_addr,
                    size);
         m_free_regions.subtract({virtual_addr, virtual_addr + size});
+        // Apple backing read views are created only for actual readback spans,
+        // not for the full size of a sparse guest GPU reservation.
         const int handle = phys_addr != -1 ? (fd == -1 ? backing_fd : fd) : -1;
         const off_t host_offset = phys_addr != -1 ? phys_addr : 0;
         const int flag = phys_addr != -1 ? MAP_SHARED : (MAP_ANONYMOUS | MAP_PRIVATE);
@@ -834,6 +973,15 @@ struct AddressSpace::Impl {
         ASSERT_MSG(ContainsOwnedRange(virtual_addr, size),
                    "Refusing to reserve non-owned range addr={:#x}, size={:#x}", virtual_addr,
                    size);
+#if defined(LSX4_APPLE_RUNTIME)
+        // Android's initial arena is RW. Apple initially reserves PROT_NONE;
+        // the shared Executor heap reservation needs the same usable RW pages.
+        // Protection changes only our owned reservation and commits no RSS
+        // until a page is actually touched.
+        ASSERT_MSG(mprotect(reinterpret_cast<void*>(virtual_addr), size,
+                            PROT_READ | PROT_WRITE) == 0,
+                   "Apple reserved heap protection failed: {}", strerror(errno));
+#endif
         m_free_regions.subtract({virtual_addr, virtual_addr + size});
     }
 
@@ -884,6 +1032,9 @@ struct AddressSpace::Impl {
         ASSERT_MSG(ret == 0, "mprotect failed: {}", strerror(errno));
     }
 
+#if defined(LSX4_APPLE_RUNTIME)
+    std::unique_ptr<Lsx4::Apple::GuestMemoryLayout> apple_layout;
+#endif
     int backing_fd;
     u8* backing_base{};
     u8* system_managed_base{};
@@ -893,6 +1044,12 @@ struct AddressSpace::Impl {
     u8* user_base{};
     u64 user_size{};
 #if defined(__ANDROID__) && defined(EXECUTOR_ANDROID_NATIVE_CORE_PROBE_NO_DESKTOP_MEDIA_USB)
+    u8* android_secondary_user_base{};
+    u64 android_secondary_user_size{};
+    u8* android_tertiary_user_base{};
+    u64 android_tertiary_user_size{};
+    u8* android_mid_user_base{};
+    u64 android_mid_user_size{};
     u8* android_high_user_base{};
     u64 android_high_user_size{};
 #endif
@@ -906,10 +1063,14 @@ struct AddressSpace::Impl {
                 return true;
             }
             if (virtual_addr < region.lower()) {
-                return false;
+                break;
             }
         }
+#if defined(LSX4_APPLE_RUNTIME)
+        return apple_layout->ContainsAdditionalRange(virtual_addr, size);
+#else
         return false;
+#endif
     }
 
     boost::icl::interval_set<VAddr> GetUsableRegions() const {
@@ -930,8 +1091,45 @@ AddressSpace::AddressSpace() : impl{std::make_unique<Impl>()} {
 
 AddressSpace::~AddressSpace() = default;
 
+#if defined(LSX4_APPLE_RUNTIME)
+VAddr AddressSpace::ReserveAdditionalRange(u64 size, u64 alignment, VAddr expected_address) {
+    const auto range = impl->apple_layout->ReserveAdditionalRange(size, alignment, expected_address);
+    if (!range.address) return 0;
+    impl->m_free_regions.insert({range.address, range.address + range.bytes});
+    return range.address;
+}
+BackingSpanLease AddressSpace::AcquireBackingSpan(PAddr offset, u64 size) {
+    auto lease = impl->apple_layout->AcquireBackingSpan(offset, size);
+    return {lease.data, std::move(lease.owner)};
+}
+u64 AddressSpace::CachedBackingBytes() const {
+    return impl->apple_layout->CachedBackingBytes();
+}
+#endif
+
 bool AddressSpace::ContainsOwnedRange(VAddr virtual_addr, u64 size) const noexcept {
     return impl->ContainsOwnedRange(virtual_addr, size);
+}
+
+bool AddressSpace::DiscardBackingRange(PAddr phys_addr, u64 size) noexcept {
+#if defined(__ANDROID__) && defined(MADV_REMOVE)
+    if (size == 0 || phys_addr >= BackingSize || size > BackingSize - phys_addr) {
+        return false;
+    }
+    const long host_page_size = sysconf(_SC_PAGESIZE);
+    if (host_page_size <= 0) {
+        return false;
+    }
+    const u64 alignment = static_cast<u64>(host_page_size);
+    if ((phys_addr % alignment) != 0 || (size % alignment) != 0) {
+        return false;
+    }
+    return madvise(backing_base + phys_addr, static_cast<size_t>(size), MADV_REMOVE) == 0;
+#else
+    (void)phys_addr;
+    (void)size;
+    return false;
+#endif
 }
 
 void* AddressSpace::Map(VAddr virtual_addr, u64 size, PAddr phys_addr, bool is_exec) {

@@ -1,9 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#if defined(__ANDROID__)
-#include <android/log.h>
-#endif
 #include "shader_recompiler/frontend/control_flow_graph.h"
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/ir/basic_block.h"
@@ -129,7 +126,8 @@ bool IsDataRingInstruction(const IR::Inst& inst) {
     }
 }
 
-IR::Type BufferDataType(const IR::Inst& inst, AmdGpu::NumberFormat num_format) {
+IR::Type BufferDataType(const IR::Inst& inst, AmdGpu::NumberFormat num_format,
+                        const bool defer_formatted_type) {
     switch (inst.GetOpcode()) {
     case IR::Opcode::LoadBufferU8:
     case IR::Opcode::StoreBufferU8:
@@ -150,7 +148,13 @@ IR::Type BufferDataType(const IR::Inst& inst, AmdGpu::NumberFormat num_format) {
         return IR::Type::F32;
     case IR::Opcode::LoadBufferFormatF32:
     case IR::Opcode::StoreBufferFormatF32:
-        return IR::Type::U32 | IR::Type::F32 | IR::Type::U16 | IR::Type::U8;
+        // A formatted access is lowered to exactly one raw storage-buffer
+        // element type later. Some proprietary compilers mishandle the stale
+        // four-type alias set, so a narrowly selected profile may defer this
+        // contribution until that raw opcode is known.
+        return defer_formatted_type
+                   ? IR::Type::Void
+                   : IR::Type::U32 | IR::Type::F32 | IR::Type::U16 | IR::Type::U8;
     default:
         return IR::Type::U32;
     }
@@ -272,7 +276,8 @@ public:
         const u32 index{Add(sampler_resources, desc, [this, &desc](const auto& existing) {
             return desc.sharp_idx == existing.sharp_idx &&
                    desc.is_inline_sampler == existing.is_inline_sampler &&
-                   desc.inline_sampler == existing.inline_sampler;
+                   desc.inline_sampler == existing.inline_sampler &&
+                   desc.is_depth == existing.is_depth;
         })};
         return index;
     }
@@ -476,7 +481,8 @@ SharpLocation TrackSharp(const IR::Inst* inst, const IR::Block& current_parent, 
     return SharpLocationFromSource(sources[0]);
 }
 
-void PatchBufferSharp(IR::Block& block, IR::Inst& inst, Info& info, Descriptors& descriptors) {
+void PatchBufferSharp(IR::Block& block, IR::Inst& inst, Info& info, Descriptors& descriptors,
+                      const bool defer_formatted_types) {
     IR::Inst* handle = inst.Arg(0).InstRecursive();
     u32 buffer_binding = 0;
     if (handle->AreAllArgsImmediates()) {
@@ -486,7 +492,7 @@ void PatchBufferSharp(IR::Block& block, IR::Inst& inst, Info& info, Descriptors&
         const auto buffer = std::bit_cast<AmdGpu::Buffer>(raw);
         buffer_binding = descriptors.Add(BufferResource{
             .sharp_idx = std::numeric_limits<u32>::max(),
-            .used_types = BufferDataType(inst, buffer.GetNumberFmt()),
+            .used_types = BufferDataType(inst, buffer.GetNumberFmt(), defer_formatted_types),
             .inline_cbuf = buffer,
             .buffer_type = BufferType::Guest,
         });
@@ -496,7 +502,7 @@ void PatchBufferSharp(IR::Block& block, IR::Inst& inst, Info& info, Descriptors&
         const auto buffer = info.ReadUdSharp<AmdGpu::Buffer>(sharp_idx);
         buffer_binding = descriptors.Add(BufferResource{
             .sharp_idx = sharp_idx,
-            .used_types = BufferDataType(inst, buffer.GetNumberFmt()),
+            .used_types = BufferDataType(inst, buffer.GetNumberFmt(), defer_formatted_types),
             .buffer_type = BufferType::Guest,
             .is_written = IsBufferStore(inst),
             .is_formatted = inst.GetOpcode() == IR::Opcode::LoadBufferFormatF32 ||
@@ -604,6 +610,7 @@ void PatchImageSharp(IR::Block& block, IR::Inst& inst, Info& info, Descriptors& 
                 .sharp_idx = std::numeric_limits<u32>::max(),
                 .inline_sampler = inline_sampler,
                 .is_inline_sampler = true,
+                .is_depth = bool(inst_info.is_depth),
             });
         } else {
             const auto& [sampler_handle, disable_aniso] =
@@ -614,16 +621,10 @@ void PatchImageSharp(IR::Block& block, IR::Inst& inst, Info& info, Descriptors& 
                 .is_inline_sampler = false,
                 .associated_image = image_binding,
                 .disable_aniso = disable_aniso,
+                .is_depth = bool(inst_info.is_depth),
             });
         }
         inst.SetArg(0, ir.Imm32(image_binding | sampler_binding << 16));
-#if defined(__ANDROID__)
-        __android_log_print(ANDROID_LOG_INFO, "EXECUTOR",
-                            "[EXECUTOR_PATCH_SAMPLE] pc=0x%x tsharpIdx=%u imgBind=%u sampBind=%u "
-                            "isArray=%d isDepth=%d",
-                            (unsigned)inst_info.pc, (unsigned)tsharp, (unsigned)image_binding,
-                            (unsigned)sampler_binding, (int)image_res.is_array, (int)image_res.is_depth);
-#endif
     } else {
         inst.SetArg(0, ir.Imm32(image_binding));
     }
@@ -1108,12 +1109,15 @@ void PatchImageArgs(IR::Block& block, IR::Inst& inst, Info& info) {
 
 void ResourceTrackingPass(IR::Program& program, const Profile& profile) {
     auto& info = program.info;
+    const bool defer_formatted_types =
+        info.stage == Stage::Compute &&
+        profile.HasCodegenQuirk(CodegenQuirk::DeferFormattedBufferTypesUntilLowering);
 
     Descriptors descriptors{info};
     for (IR::Block* const block : program.blocks) {
         for (IR::Inst& inst : block->Instructions()) {
             if (IsBufferInstruction(inst)) {
-                PatchBufferSharp(*block, inst, info, descriptors);
+                PatchBufferSharp(*block, inst, info, descriptors, defer_formatted_types);
             } else if (IsImageInstruction(inst)) {
                 PatchImageSharp(*block, inst, info, descriptors, profile);
             }

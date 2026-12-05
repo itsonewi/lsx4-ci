@@ -8,9 +8,14 @@
 #include "executor/dynamic_translation/host_isa_profile.h"
 
 #include <dlfcn.h>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#include <limits.h>
+#include <fcntl.h>
+#include <sys/file.h>
+#endif
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <cerrno>
 #include <cstring>
@@ -68,6 +73,28 @@ State& GlobalState() {
 }
 
 bool ReserveProcessFexOwner(State& state) {
+#if defined(LSX4_APPLE_FEX)
+    if (state.process_owner_socket >= 0) return true;
+    const char* temporary = std::getenv("TMPDIR");
+    if (!temporary || temporary[0] != '/') return false;
+    const std::string path = std::string(temporary) + "/lsx4-fex-owner-" + std::to_string(getpid());
+    const int descriptor = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (descriptor < 0) return false;
+    struct stat metadata{};
+    if (fstat(descriptor, &metadata) != 0 || !S_ISREG(metadata.st_mode) ||
+        metadata.st_uid != getuid() || metadata.st_nlink != 1 ||
+        flock(descriptor, LOCK_EX | LOCK_NB) != 0) {
+        close(descriptor); return false;
+    }
+    // BSD flock is tied to this open-file description, so independently loaded
+    // runtimes in this process cannot both own FEX. The kernel releases it on
+    // process exit; an old temporary file cannot retain a stale lock.
+    state.process_owner_socket = descriptor;
+    return true;
+#elif defined(__APPLE__)
+    (void)state;
+    return false;
+#else
     if (state.process_owner_socket >= 0) {
         return true;
     }
@@ -91,6 +118,7 @@ bool ReserveProcessFexOwner(State& state) {
     }
     state.process_owner_socket = descriptor;
     return true;
+#endif
 }
 
 void ReleaseProcessFexOwner(State& state) {
@@ -113,13 +141,20 @@ bool PinHostDsoForProcessLifetime(State& state) {
     if (state.host_dso_pin != nullptr) {
         return true;
     }
-
-
-
+    // A lifecycle smoke may link the loader into the main executable. The
+    // executable cannot be unloaded, so a failed self-dlopen is harmless in
+    // that one case.
     struct stat owner_stat{};
     struct stat executable_stat{};
+#if defined(__APPLE__)
+    char executable_path[PATH_MAX]; uint32_t path_size=sizeof(executable_path);
+    if (_NSGetExecutablePath(executable_path, &path_size) != 0) return false;
+    const char* executable = executable_path;
+#else
+    const char* executable = "/proc/self/exe";
+#endif
     return stat(owner.dli_fname, &owner_stat) == 0 &&
-           stat("/proc/self/exe", &executable_stat) == 0 &&
+           stat(executable, &executable_stat) == 0 &&
            owner_stat.st_dev == executable_stat.st_dev &&
            owner_stat.st_ino == executable_stat.st_ino;
 }
@@ -148,10 +183,10 @@ std::string CopyString(const char* value) {
 }
 
 void Fail(State& state, const std::int32_t code, const char* error) {
-
-
-
-
+    // Once an adapter may have acquired process-global state there is no
+    // deactivate contract.  Never downgrade the quarantine to an ordinary
+    // failure, because callers are allowed to fall back to Current from the
+    // latter state.
     if (state.status.state == LoaderState::ActivationStranded) {
         return;
     }
@@ -230,21 +265,21 @@ const Lsx4FexGuestCpuProfileV6& FrozenPs4FexProfile() {
 
 Lsx4FexCpuidResultV6 QueryFrozenPs5Cpuid(const void*, const std::uint32_t leaf,
                                          const std::uint32_t subleaf) {
-
-
-
-
+    // Stable Prospero/Zen 2 userspace profile. Keep cache leaves conservative:
+    // games depend on the ISA leaves, while invented host cache geometry would
+    // make persistent translations device-dependent. The legacy topology is a
+    // coherent eight-core/eight-logical-processor package.
     switch (leaf) {
     case 0:
         return {
             .eax = 0x0000000d,
-            .ebx = 0x68747541,
-            .ecx = 0x444d4163,
-            .edx = 0x69746e65,
+            .ebx = 0x68747541, // Auth
+            .ecx = 0x444d4163, // cAMD
+            .edx = 0x69746e65, // enti
         };
     case 1:
         return {
-            .eax = 0x00870f10,
+            .eax = 0x00870f10, // AMD family 17h, model 71h, stepping 0.
             .ebx = 0x00080800,
             .ecx = 0x7ed8320b,
             .edx = 0x178bfbff,
@@ -285,7 +320,7 @@ Lsx4FexCpuidResultV6 QueryFrozenPs5Cpuid(const void*, const std::uint32_t leaf,
         return {
             .eax = 0x00003030,
             .ebx = 0x00000209,
-            .ecx = 7,
+            .ecx = 7, // NC: eight physical cores minus one.
             .edx = 0,
         };
     default:
@@ -337,7 +372,7 @@ const Lsx4FexGuestCpuProfileV6* ResolveGuestCpuProfile(const PreflightRequest& r
     return nullptr;
 }
 
-}
+} // namespace
 
 std::string BuildPlatformCacheNamespace(const std::string_view adapter_family,
                                         const std::uint32_t platform_mask,
@@ -378,9 +413,9 @@ bool Preflight(const PreflightRequest& request) noexcept {
             SamePreflightRequest(state.configured_request, request)) {
             return true;
         }
-
-
-
+        // The adapter contract is process-immutable after configure(). Keep
+        // an already active runtime operational, but never let a caller
+        // relabel it with different markers, masks, or cache provenance.
         state.status.code = LSX4_FEX_STATUS_INVALID_STATE;
         state.status.error = "preflight-request-mismatch";
         return false;
@@ -423,9 +458,9 @@ bool Preflight(const PreflightRequest& request) noexcept {
         return false;
     }
 
-
-
-
+    // Caller requirements are additive. They may strengthen the platform
+    // contract, but a partial mask must never drop signal, SMC, TLS,
+    // lifetime, or exact guest-CPU-profile requirements.
     const bool explicit_strong = (request.required_capabilities & LSX4_FEX_CAP_STRONG_MEMORY) != 0;
     if (relaxed_memory_ab && explicit_strong) {
         Fail(state, LSX4_FEX_STATUS_INVALID_ARGUMENT,
@@ -444,7 +479,11 @@ bool Preflight(const PreflightRequest& request) noexcept {
         return false;
     }
 
+#if defined(LSX4_APPLE_FEX)
+    state.handle = dlopen(request.adapter_path == "@apple-embedded-fex-v3" ? nullptr : request.adapter_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+#else
     state.handle = dlopen(request.adapter_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+#endif
     if (state.handle == nullptr) {
         Fail(state, LSX4_FEX_STATUS_NOT_FOUND, dlerror());
         return false;
@@ -510,16 +549,16 @@ bool Preflight(const PreflightRequest& request) noexcept {
     const auto& host = Jit::GetHostIsaProfile();
     constexpr std::uint64_t kHardwareTso = LSX4_FEX_HOST_OS_HARDWARE_TSO_ENABLED;
     std::uint64_t effective_host_os_features = host.os_features & request.host_os_feature_mask;
-
-
+    // The cached ISA profile may have been sampled on a different thread.
+    // Never advertise hardware TSO from that cached observation alone.
     effective_host_os_features &= ~kHardwareTso;
     if ((request.host_os_feature_mask & kHardwareTso) != 0) {
         const Jit::HardwareTsoAttempt tso_attempt = Jit::TryEnableHardwareTsoForCurrentThread();
         if (tso_attempt.enabled) {
             effective_host_os_features |= kHardwareTso;
         }
-
-
+        // Preflight establishes capability, but this host thread doesn't run
+        // guest code.  Avoid making unrelated children inherit TSO.
         Jit::RestoreHardwareTsoAfterProbe(tso_attempt);
     }
     const bool hardware_tso = (effective_host_os_features & kHardwareTso) != 0;
@@ -527,10 +566,10 @@ bool Preflight(const PreflightRequest& request) noexcept {
         Fail(state, LSX4_FEX_STATUS_INVALID_ARGUMENT, "relaxed-memory-ab-requires-software-tso");
         return false;
     }
-    static constexpr std::array memory_model_suffixes{
-        "", "-ab-mtso0", "-ab-vtso0", "-ab-vm-tso0"};
-    const auto memory_model_index = (unsigned(relax_vector) << 1u) | unsigned(relax_memcpy);
-    const char* const memory_model_suffix = memory_model_suffixes[memory_model_index];
+    const char* const memory_model_suffix =
+        relax_vector && relax_memcpy
+            ? "-ab-vm-tso0"
+            : (relax_vector ? "-ab-vtso0" : (relax_memcpy ? "-ab-mtso0" : ""));
     const char* const multiblock_suffix =
         (request.configure_flags & LSX4_FEX_CONFIG_EXACT_MULTIBLOCK_AB) != 0
             ? "-ab-mb1"
@@ -600,9 +639,9 @@ bool Preflight(const PreflightRequest& request) noexcept {
                                                        : LSX4_FEX_STATUS_ABI_MISMATCH);
         const char* const failure_message =
             result.error_message != nullptr ? result.error_message : "configure-contract-failed";
-
-
-
+        // configure() may not acquire process-global state. If a malformed
+        // adapter nevertheless claims ACTIVE, quarantining the process is the
+        // only safe alternative to starting Current beside it.
         if (result.lifecycle_state == LSX4_FEX_LIFECYCLE_ACTIVE) {
             StrandActivation(state, failure_code, failure_message);
         } else {
@@ -684,10 +723,10 @@ bool StageActivation(const Lsx4FexHostCallbacksV3& callbacks,
                                                        : LSX4_FEX_STATUS_ABI_MISMATCH);
         const char* const failure_message =
             result.error_message != nullptr ? result.error_message : "activate-contract-failed";
-
-
-
-
+        // An adapter that returned success, or claimed ACTIVE in its result,
+        // may already own process-global state and has no deactivate contract.
+        // Keep that process quarantined instead of silently falling back to
+        // Current with two runtimes potentially observing the same signals.
         if (activate_status == LSX4_FEX_STATUS_OK ||
             result.lifecycle_state == LSX4_FEX_LIFECYCLE_ACTIVE) {
             StrandActivation(state, failure_code, failure_message);
@@ -720,9 +759,9 @@ bool CommitActivation() noexcept {
         return false;
     }
 
-
-
-
+    // Publish the process-resident table before the host commits FEX as the
+    // immutable fault-signal owner. Signal dispatch requires both records, so
+    // this intermediate state is deliberately unreachable by signal handlers.
     g_signal_safe_active_api.store(&state.api, std::memory_order_release);
     state.status.state = LoaderState::Active;
     return true;
@@ -827,4 +866,4 @@ int KickDeferredWriteEpochOwner(const std::int64_t host_tid) noexcept {
     return kick != nullptr ? kick(host_tid) : LSX4_FEX_STATUS_NOT_FOUND;
 }
 
-}
+} // namespace Executor::Fex

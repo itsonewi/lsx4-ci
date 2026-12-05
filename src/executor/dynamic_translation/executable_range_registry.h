@@ -45,11 +45,11 @@ static_assert(alignof(ExecutableRange) == 8);
 static_assert(std::is_standard_layout_v<ExecutableRange>);
 static_assert(std::is_trivially_copyable_v<ExecutableRange>);
 
-
-
-
-
-
+/*
+ * The published object and its range array are immutable POD.  Once a registry
+ * becomes signal-reachable, the registry itself must remain process-resident.
+ * Every published storage generation is retained until registry destruction.
+ */
 struct ExecutableRangeSnapshot {
     std::uint64_t generation{};
     const ExecutableRange* ranges{};
@@ -81,12 +81,12 @@ enum class ExecutableRangeStatus : std::int32_t {
     BackendFailure = -8,
 };
 
-
-
-
-
-
-
+/*
+ * Called after the mapping epoch becomes unavailable to new readers and before
+ * a successful new snapshot is published.  The callback must retire/deopt all
+ * translations intersecting every span exactly once, must not throw, and must
+ * not re-enter a registry update operation.  It may query LeaseIsCurrent.
+ */
 struct TranslationInvalidationSink {
     using Function = bool (*)(void* context, const ExecutableRange* spans,
                               std::size_t span_count,
@@ -105,28 +105,28 @@ public:
     ExecutableRangeRegistry(const ExecutableRangeRegistry&) = delete;
     ExecutableRangeRegistry& operator=(const ExecutableRangeRegistry&) = delete;
 
-
+    /* Activation-only initial publication.  It succeeds exactly once. */
     [[nodiscard]] ExecutableRangeStatus StageInitial(
         std::span<const ExecutableRange> ranges,
         std::uint64_t initial_generation) noexcept;
 
-
+    /* Atomic, idempotent bulk add. Existing cookies must describe equal ranges. */
     [[nodiscard]] ExecutableRangeStatus BulkRegister(
         std::span<const ExecutableRange> ranges,
         std::uint64_t expected_generation,
         std::uint64_t& new_generation) noexcept;
 
-
-
-
-
-
+    /*
+     * Translation retirement is unconditional for every nonempty call.
+     * REMOVE_REGISTRATIONS additionally requires an exact cookie/address/size
+     * match and publishes the remaining registrations only after retirement.
+     */
     [[nodiscard]] ExecutableRangeStatus Invalidate(
         std::span<const ExecutableRange> spans, std::uint32_t invalidate_flags,
         std::uint64_t expected_generation,
         std::uint64_t& new_generation) noexcept;
 
-
+    /* Lock-free/acquire-only operations suitable for a signal reader. */
     [[nodiscard]] const ExecutableRangeSnapshot* SnapshotSignalSafe() const noexcept;
     [[nodiscard]] ExecutableRangeLease AcquireLeaseSignalSafe(
         std::uint64_t address, std::size_t byte_count,
@@ -134,7 +134,7 @@ public:
     [[nodiscard]] bool LeaseIsCurrent(
         const ExecutableRangeLease& lease) const noexcept;
 
-
+    /* A two-call-copy helper for the v5 ABI bridge. */
     [[nodiscard]] ExecutableRangeStatus CopySnapshot(
         std::span<ExecutableRange> output, std::size_t& required_count,
         std::uint64_t& generation) const noexcept;

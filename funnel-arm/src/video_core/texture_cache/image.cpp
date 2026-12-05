@@ -2,14 +2,22 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <ranges>
+#include <atomic>
+#include <cstdlib>
 #include "common/assert.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_pipeline_common.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/texture_cache/blit_helper.h"
+#include "video_core/texture_cache/host_compatibility.h"
 #include "video_core/texture_cache/image.h"
 
+#include <boost/container/small_vector.hpp>
 #include <vk_mem_alloc.h>
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
 
 namespace VideoCore {
 
@@ -17,8 +25,8 @@ using namespace Vulkan;
 
 Common::IncrementalIdProvider<u64> Image::global_image_uid{};
 
-static vk::ImageUsageFlags ImageUsageFlags(const Vulkan::Instance* instance,
-                                           const ImageInfo& info) {
+static vk::ImageUsageFlags UniversalImageUsageFlags(
+    const Vulkan::Instance* instance, const ImageInfo& info) {
     vk::ImageUsageFlags usage = vk::ImageUsageFlagBits::eTransferSrc |
                                 vk::ImageUsageFlagBits::eTransferDst |
                                 vk::ImageUsageFlagBits::eSampled;
@@ -37,6 +45,50 @@ static vk::ImageUsageFlags ImageUsageFlags(const Vulkan::Instance* instance,
     }
 
     return usage;
+}
+
+static vk::ImageUsageFlags RoleScopedImageUsageFlags(
+    const Vulkan::Instance* instance, const ImageInfo& info,
+    const ImageBackingRole role) {
+    if (role == ImageBackingRole::Universal) {
+        return UniversalImageUsageFlags(instance, info);
+    }
+
+    vk::ImageUsageFlags usage = vk::ImageUsageFlagBits::eTransferSrc |
+                                vk::ImageUsageFlagBits::eTransferDst;
+    switch (role) {
+    case ImageBackingRole::Texture:
+    case ImageBackingRole::VideoOut:
+        usage |= vk::ImageUsageFlagBits::eSampled;
+        break;
+    case ImageBackingRole::Storage:
+        usage |= vk::ImageUsageFlagBits::eSampled |
+                 vk::ImageUsageFlagBits::eStorage;
+        break;
+    case ImageBackingRole::RenderTarget:
+        usage |= vk::ImageUsageFlagBits::eSampled |
+                 vk::ImageUsageFlagBits::eColorAttachment;
+        if (instance->IsAttachmentFeedbackLoopLayoutSupported()) {
+            usage |= vk::ImageUsageFlagBits::eAttachmentFeedbackLoopEXT;
+        }
+        break;
+    case ImageBackingRole::DepthTarget:
+        usage |= vk::ImageUsageFlagBits::eSampled |
+                 vk::ImageUsageFlagBits::eDepthStencilAttachment;
+        break;
+    case ImageBackingRole::Universal:
+        UNREACHABLE();
+    }
+    return usage;
+}
+
+static vk::ImageUsageFlags ImageUsageFlags(const Vulkan::Instance* instance,
+                                           const ImageInfo& info,
+                                           const ImageBackingRole role) {
+    if (!instance->GetCapabilityProfile().optimization_a750_role_image_usage) {
+        return UniversalImageUsageFlags(instance, info);
+    }
+    return RoleScopedImageUsageFlags(instance, info, role);
 }
 
 static vk::ImageType ConvertImageType(AmdGpu::ImageType type) noexcept {
@@ -75,6 +127,15 @@ static vk::FormatFeatureFlags2 FormatFeatureFlags(const vk::ImageUsageFlags usag
     return feature_flags;
 }
 
+static vk::FormatFeatureFlags2 FullImageUsageFormatFeatures(
+    const vk::ImageUsageFlags usage_flags) {
+    vk::FormatFeatureFlags2 feature_flags = FormatFeatureFlags(usage_flags);
+    if (usage_flags & vk::ImageUsageFlagBits::eStorage) {
+        feature_flags |= vk::FormatFeatureFlagBits2::eStorageImage;
+    }
+    return feature_flags;
+}
+
 UniqueImage::~UniqueImage() {
     if (image) {
         vmaDestroyImage(allocator, image, allocation);
@@ -85,6 +146,63 @@ void UniqueImage::Create(const vk::ImageCreateInfo& image_ci) {
     const vk::Result result = TryCreate(image_ci);
     ASSERT_MSG(result == vk::Result::eSuccess, "Failed allocating image with error {}",
                vk::to_string(result));
+}
+
+using BoundedImageFormatList = boost::container::small_vector<vk::Format, 32>;
+
+static BoundedImageFormatList BoundedImageViewFormats(
+    const Vulkan::Instance* instance, const vk::Format guest_base_format,
+    const vk::Format host_base_format, const vk::ImageCreateFlags flags,
+    const vk::FormatFeatureFlags2 format_features) {
+    if (!instance->GetCapabilityProfile().optimization_a750_bounded_image_format_list ||
+        !(flags & vk::ImageCreateFlagBits::eMutableFormat)) {
+        return {};
+    }
+
+    BoundedImageFormatList formats;
+    const auto append_guest_format = [&](const vk::Format guest_view_format) {
+        if (guest_view_format == vk::Format::eUndefined ||
+            !IsVulkanFormatCompatible(guest_base_format, guest_view_format)) {
+            return;
+        }
+        // ImageView resolves through this exact device mapping. Keeping only
+        // mapped guest formats is exhaustive for LSX4 while avoiding Vulkan
+        // formats the Liverpool frontend can never request.
+        const vk::Format host_view_format =
+            instance->GetSupportedFormat(guest_view_format, format_features);
+        if (!IsVulkanFormatCompatible(host_base_format, host_view_format) ||
+            std::ranges::find(formats, host_view_format) != formats.end()) {
+            return;
+        }
+        formats.push_back(host_view_format);
+    };
+
+    append_guest_format(guest_base_format);
+    for (const auto& format : LiverpoolToVK::SurfaceFormats()) {
+        append_guest_format(format.vk_format);
+    }
+    for (const auto& format : LiverpoolToVK::DepthFormats()) {
+        append_guest_format(format.vk_format);
+    }
+    std::ranges::sort(formats, {}, [](const vk::Format format) {
+        return static_cast<u32>(format);
+    });
+    return formats;
+}
+
+static void CreateTextureCacheImage(UniqueImage& image, vk::ImageCreateInfo image_ci,
+                                    const std::span<const vk::Format> view_formats) {
+    const vk::ImageFormatListCreateInfo format_list{
+        .viewFormatCount = static_cast<u32>(view_formats.size()),
+        .pViewFormats = view_formats.data(),
+    };
+    if (!view_formats.empty()) {
+        image_ci.pNext = &format_list;
+    }
+    image.Create(image_ci);
+    // pNext above is synchronous create-call storage. Backing recreation must
+    // rebuild it from the immutable compatibility table, never retain it.
+    image.image_ci.pNext = nullptr;
 }
 
 vk::Result UniqueImage::TryCreate(const vk::ImageCreateInfo& image_ci) noexcept {
@@ -104,20 +222,22 @@ vk::Result UniqueImage::TryCreate(const vk::ImageCreateInfo& image_ci) noexcept 
     const VkImageCreateInfo image_ci_unsafe = static_cast<VkImageCreateInfo>(image_ci);
     VkImage unsafe_image{};
     VmaAllocation unsafe_allocation{};
+    VmaAllocationInfo allocation_info{};
     const VkResult result =
         vmaCreateImage(allocator, &image_ci_unsafe, &alloc_info, &unsafe_image,
-                       &unsafe_allocation, nullptr);
+                       &unsafe_allocation, &allocation_info);
     if (result != VK_SUCCESS) {
         return vk::Result{result};
     }
     image = vk::Image{unsafe_image};
     allocation = unsafe_allocation;
+    allocation_size = allocation_info.size;
     return vk::Result::eSuccess;
 }
 
 Image::Image(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler_,
              BlitHelper& blit_helper_, Common::SlotVector<ImageView>& slot_image_views_,
-             const ImageInfo& info_)
+             const ImageInfo& info_, const ImageBackingRole initial_role)
     : instance{&instance_}, scheduler{&scheduler_}, blit_helper{&blit_helper_},
       slot_image_views{&slot_image_views_}, info{info_} {
     if (info.pixel_format == vk::Format::eUndefined) {
@@ -137,8 +257,69 @@ Image::Image(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler_,
         flags |= vk::ImageCreateFlagBits::eBlockTexelViewCompatible;
     }
 
-    usage_flags = ImageUsageFlags(instance, info);
-    format_features = FormatFeatureFlags(usage_flags);
+    role_scoped_usage =
+        instance->GetCapabilityProfile().optimization_a750_role_image_usage;
+    // Universal color usage includes Storage.  Some mobile formats consequently advertise only
+    // one sample even though the exact render-target usage supports the guest MSAA count.  Probe
+    // both final usage domains and narrow only when that difference is proven for this image.
+    // Limit the generic promotion to the single-subresource topology already supported by the
+    // existing sample-copy path; profile-routed role usage retains its established behavior.
+    if (!role_scoped_usage && initial_role == ImageBackingRole::RenderTarget &&
+        info.num_samples > 1 && info.resources.levels == 1 && info.resources.layers == 1) {
+        constexpr auto probe_tiling = vk::ImageTiling::eOptimal;
+        const auto probe_samples = [&](const vk::ImageUsageFlags probe_usage,
+                                       const vk::FormatFeatureFlags2 probe_features) {
+            vk::ImageCreateFlags probe_flags = flags;
+            const auto probe_format =
+                instance->GetSupportedFormat(info.pixel_format, probe_features);
+            if (instance->GetCapabilityProfile().optimization_a750_narrow_image_flags &&
+                instance->IsOptimalImageFormatSupported(
+                    probe_format, FullImageUsageFormatFeatures(probe_usage))) {
+                probe_flags &= ~vk::ImageCreateFlagBits::eExtendedUsage;
+            }
+            const auto probe_view_formats =
+                BoundedImageViewFormats(instance, info.pixel_format, probe_format,
+                                        probe_flags, probe_features);
+            const vk::ImageFormatListCreateInfo probe_format_list{
+                .viewFormatCount = static_cast<u32>(probe_view_formats.size()),
+                .pViewFormats = probe_view_formats.data(),
+            };
+            const vk::PhysicalDeviceImageFormatInfo2 probe_info{
+                .pNext = probe_view_formats.empty() ? nullptr : &probe_format_list,
+                .format = probe_format,
+                .type = ConvertImageType(info.type),
+                .tiling = probe_tiling,
+                .usage = probe_usage,
+                .flags = probe_flags,
+            };
+            const auto properties =
+                instance->GetPhysicalDevice().getImageFormatProperties2(probe_info);
+            return properties.result == vk::Result::eSuccess
+                       ? properties.value.imageFormatProperties.sampleCounts
+                       : vk::SampleCountFlags{vk::SampleCountFlagBits::e1};
+        };
+        const vk::ImageUsageFlags universal_usage =
+            UniversalImageUsageFlags(instance, info);
+        const vk::FormatFeatureFlags2 universal_features =
+            FormatFeatureFlags(universal_usage);
+        const vk::ImageUsageFlags render_target_usage =
+            RoleScopedImageUsageFlags(instance, info, initial_role);
+        const vk::FormatFeatureFlags2 render_target_features =
+            FullImageUsageFormatFeatures(render_target_usage);
+        const auto requested_samples =
+            static_cast<vk::SampleCountFlagBits>(info.num_samples);
+        const auto universal_samples =
+            probe_samples(universal_usage, universal_features);
+        const auto render_target_samples =
+            probe_samples(render_target_usage, render_target_features);
+        role_scoped_usage = !(universal_samples & requested_samples) &&
+                            static_cast<bool>(render_target_samples & requested_samples);
+    }
+    usage_flags = role_scoped_usage
+                      ? RoleScopedImageUsageFlags(instance, info, initial_role)
+                      : ImageUsageFlags(instance, info, initial_role);
+    format_features = role_scoped_usage ? FullImageUsageFormatFeatures(usage_flags)
+                                        : FormatFeatureFlags(usage_flags);
     if (info.props.is_depth) {
         aspect_mask = vk::ImageAspectFlagBits::eDepth;
         if (info.props.has_stencil) {
@@ -148,7 +329,25 @@ Image::Image(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler_,
 
     constexpr auto tiling = vk::ImageTiling::eOptimal;
     const auto supported_format = instance->GetSupportedFormat(info.pixel_format, format_features);
+    if (instance->GetCapabilityProfile().optimization_a750_narrow_image_flags &&
+        instance->IsOptimalImageFormatSupported(
+            supported_format, FullImageUsageFormatFeatures(usage_flags))) {
+        // Per Vulkan's image-creation rules EXTENDED_USAGE only relaxes the
+        // requirement that the base format itself support every usage bit.
+        // Keep MUTABLE_FORMAT for guest aliases, but avoid forcing Turnip to
+        // retain the broader per-view usage domain when the base format has
+        // already proven the complete optimal-tiling feature set.
+        flags &= ~vk::ImageCreateFlagBits::eExtendedUsage;
+    }
+    const auto bounded_view_formats =
+        BoundedImageViewFormats(instance, info.pixel_format, supported_format,
+                                flags, format_features);
+    const vk::ImageFormatListCreateInfo format_list{
+        .viewFormatCount = static_cast<u32>(bounded_view_formats.size()),
+        .pViewFormats = bounded_view_formats.data(),
+    };
     const vk::PhysicalDeviceImageFormatInfo2 format_info{
+        .pNext = bounded_view_formats.empty() ? nullptr : &format_list,
         .format = supported_format,
         .type = ConvertImageType(info.type),
         .tiling = tiling,
@@ -166,7 +365,28 @@ Image::Image(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler_,
                             ? image_format_properties.value.imageFormatProperties.sampleCounts
                             : vk::SampleCountFlagBits::e1;
 
+    const vk::SampleCountFlagBits host_samples =
+        LiverpoolToVK::NumSamples(info.num_samples, supported_samples);
+#ifdef __ANDROID__
+    if (std::getenv("EXECUTOR_TRACE_VIDEOOUT_SOURCE") != nullptr && info.num_samples > 1) {
+        static std::atomic<u32> multisample_create_logs{};
+        const u32 ordinal = multisample_create_logs.fetch_add(1, std::memory_order_relaxed);
+        if (ordinal < 24) {
+            __android_log_print(
+                ANDROID_LOG_INFO, "LSX4Native",
+                "[EXECUTOR_MULTISAMPLE_BACKING] phase=create ordinal=%u role=%u "
+                "requested=%u supported=0x%x host=%u usage=0x%x roleScoped=%u format=%s "
+                "extent=%ux%u address=0x%llx",
+                ordinal + 1, static_cast<u32>(initial_role), info.num_samples,
+                static_cast<u32>(supported_samples), static_cast<u32>(host_samples),
+                static_cast<u32>(usage_flags), role_scoped_usage ? 1u : 0u,
+                vk::to_string(supported_format).c_str(), info.size.width, info.size.height,
+                static_cast<unsigned long long>(info.guest_address));
+        }
+    }
+#endif
     const vk::ImageCreateInfo image_ci = {
+        .pNext = bounded_view_formats.empty() ? nullptr : &format_list,
         .flags = flags,
         .imageType = ConvertImageType(info.type),
         .format = supported_format,
@@ -177,16 +397,29 @@ Image::Image(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler_,
         },
         .mipLevels = static_cast<u32>(info.resources.levels),
         .arrayLayers = static_cast<u32>(info.resources.layers),
-        .samples = LiverpoolToVK::NumSamples(info.num_samples, supported_samples),
+        .samples = host_samples,
         .tiling = tiling,
         .usage = usage_flags,
         .initialLayout = vk::ImageLayout::eUndefined,
     };
 
     backing = &backing_images.emplace_back();
-    backing->num_samples = info.num_samples;
+    backing->num_samples = static_cast<u32>(image_ci.samples);
     backing->image = UniqueImage{instance->GetDevice(), instance->GetAllocator()};
-    backing->image.Create(image_ci);
+    CreateTextureCacheImage(backing->image, image_ci, bounded_view_formats);
+#ifdef __ANDROID__
+    if (instance->GetCapabilityProfile().diagnostic_a750_image_topology) {
+        const bool color_storage =
+            static_cast<bool>(image_ci.usage & vk::ImageUsageFlagBits::eColorAttachment) &&
+            static_cast<bool>(image_ci.usage & vk::ImageUsageFlagBits::eStorage);
+        RecordRendererImageCreationTopology(
+            static_cast<bool>(image_ci.flags & vk::ImageCreateFlagBits::eMutableFormat),
+            static_cast<bool>(image_ci.flags & vk::ImageCreateFlagBits::eExtendedUsage),
+            color_storage, info.props.is_depth, info.props.is_block,
+            backing->image.allocation_size,
+            static_cast<u32>(bounded_view_formats.size()));
+    }
+#endif
 
     Vulkan::SetObjectName(instance->GetDevice(), GetImage(),
                           "Image {}x{}x{} {} {} {:#x}:{:#x} L:{} M:{} S:{}", info.size.width,
@@ -225,6 +458,55 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout dst_layout, vk::AccessFlags2 
     const bool partially_transited = !subresource_states.empty();
 
     Barriers barriers;
+    const bool split_depth_stencil_barriers =
+        instance->IsSeparateDepthStencilLayoutsSupported() &&
+        instance->GetCapabilityProfile().HasQuirk(
+            CapabilityQuirk::SplitDepthStencilImageBarriers);
+    const auto aspect_layout = [](vk::ImageLayout layout,
+                                  vk::ImageAspectFlagBits aspect) {
+        const bool depth = aspect == vk::ImageAspectFlagBits::eDepth;
+        switch (layout) {
+        case vk::ImageLayout::eDepthStencilAttachmentOptimal:
+            return depth ? vk::ImageLayout::eDepthAttachmentOptimal
+                         : vk::ImageLayout::eStencilAttachmentOptimal;
+        case vk::ImageLayout::eDepthStencilReadOnlyOptimal:
+            return depth ? vk::ImageLayout::eDepthReadOnlyOptimal
+                         : vk::ImageLayout::eStencilReadOnlyOptimal;
+        case vk::ImageLayout::eDepthReadOnlyStencilAttachmentOptimal:
+            return depth ? vk::ImageLayout::eDepthReadOnlyOptimal
+                         : vk::ImageLayout::eStencilAttachmentOptimal;
+        case vk::ImageLayout::eDepthAttachmentStencilReadOnlyOptimal:
+            return depth ? vk::ImageLayout::eDepthAttachmentOptimal
+                         : vk::ImageLayout::eStencilReadOnlyOptimal;
+        default:
+            return layout;
+        }
+    };
+    const auto append_image_barrier = [&](vk::ImageMemoryBarrier2 barrier) {
+        constexpr vk::ImageAspectFlags depth_stencil =
+            vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil;
+        if (!split_depth_stencil_barriers ||
+            (barrier.subresourceRange.aspectMask & depth_stencil) != depth_stencil) {
+            barriers.emplace_back(barrier);
+            return;
+        }
+
+        auto depth_barrier = barrier;
+        depth_barrier.oldLayout =
+            aspect_layout(barrier.oldLayout, vk::ImageAspectFlagBits::eDepth);
+        depth_barrier.newLayout =
+            aspect_layout(barrier.newLayout, vk::ImageAspectFlagBits::eDepth);
+        depth_barrier.subresourceRange.aspectMask = vk::ImageAspectFlagBits::eDepth;
+        barriers.emplace_back(depth_barrier);
+
+        auto stencil_barrier = barrier;
+        stencil_barrier.oldLayout =
+            aspect_layout(barrier.oldLayout, vk::ImageAspectFlagBits::eStencil);
+        stencil_barrier.newLayout =
+            aspect_layout(barrier.newLayout, vk::ImageAspectFlagBits::eStencil);
+        stencil_barrier.subresourceRange.aspectMask = vk::ImageAspectFlagBits::eStencil;
+        barriers.emplace_back(stencil_barrier);
+    };
     if (needs_partial_transition || partially_transited) {
         if (!partially_transited) {
             subresource_states.resize(info.resources.levels * info.resources.layers);
@@ -253,7 +535,7 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout dst_layout, vk::AccessFlags2 
                                              vk::AccessFlagBits2::eMemoryWrite;
                 const bool is_write = static_cast<bool>(state.access_mask & write_flags);
                 if (state.layout != dst_layout || state.access_mask != dst_mask || is_write) {
-                    barriers.emplace_back(vk::ImageMemoryBarrier2{
+                    append_image_barrier(vk::ImageMemoryBarrier2{
                         .srcStageMask = state.pl_stage,
                         .srcAccessMask = state.access_mask,
                         .dstStageMask = dst_stage,
@@ -290,7 +572,9 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout dst_layout, vk::AccessFlags2 
             return {};
         }
 
-        barriers.emplace_back(vk::ImageMemoryBarrier2{
+        const bool explicit_full_counts = instance->GetCapabilityProfile().HasQuirk(
+            CapabilityQuirk::ExplicitFullImageSubresourceCounts);
+        append_image_barrier(vk::ImageMemoryBarrier2{
             .srcStageMask = last_state.pl_stage,
             .srcAccessMask = last_state.access_mask,
             .dstStageMask = dst_stage,
@@ -303,9 +587,11 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout dst_layout, vk::AccessFlags2 
             .subresourceRange{
                 .aspectMask = aspect_mask,
                 .baseMipLevel = 0,
-                .levelCount = VK_REMAINING_MIP_LEVELS,
+                .levelCount = explicit_full_counts ? info.resources.levels
+                                                   : VK_REMAINING_MIP_LEVELS,
                 .baseArrayLayer = 0,
-                .layerCount = VK_REMAINING_ARRAY_LAYERS,
+                .layerCount = explicit_full_counts ? info.resources.layers
+                                                   : VK_REMAINING_ARRAY_LAYERS,
             },
         });
     }
@@ -319,13 +605,67 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout dst_layout, vk::AccessFlags2 
 
 void Image::Transit(vk::ImageLayout dst_layout, vk::AccessFlags2 dst_mask,
                     std::optional<SubresourceRange> range, vk::CommandBuffer cmdbuf) {
+    const bool guard_terminal_a750 =
+        instance->GetCapabilityProfile().exact_proprietary_adreno750;
+    if (guard_terminal_a750 && scheduler->IsDeviceLost()) [[unlikely]] {
+        return;
+    }
     scheduler->FlushPendingBufferTransfersForRange(info.guest_address,
                                                    info.guest_size);
-    const vk::PipelineStageFlags2 dst_pl_stage =
-        (dst_mask == vk::AccessFlagBits2::eTransferRead ||
-         dst_mask == vk::AccessFlagBits2::eTransferWrite)
-            ? vk::PipelineStageFlagBits2::eTransfer
-            : vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader;
+    // Queue submission can report device loss while the graphics thread is
+    // already inside a draw.  The proprietary A750 ICD faults if that thread
+    // subsequently records another image barrier into the terminal command
+    // buffer.  Keep the established A840, Turnip, Mali and desktop paths
+    // byte-for-byte unchanged while making the A750 failure report retain the
+    // original queue-submit fault instead of a secondary driver SIGSEGV.
+    if (guard_terminal_a750 && scheduler->IsDeviceLost()) [[unlikely]] {
+        return;
+    }
+    vk::PipelineStageFlags2 dst_pl_stage{};
+    if (instance->GetCapabilityProfile().HasQuirk(
+            CapabilityQuirk::ConservativeImageTransitionStages)) {
+        // The older, conservative route is intentionally retained only for an
+        // exact proprietary A750 A/B.  Its ICD has repeatedly faulted in
+        // vkCmdPipelineBarrier2 while consuming attachment transitions.  A840,
+        // Turnip, Mali, and desktop drivers keep the precise stage masks below.
+        constexpr vk::AccessFlags2 transfer_access_mask =
+            vk::AccessFlagBits2::eTransferRead |
+            vk::AccessFlagBits2::eTransferWrite;
+        if (static_cast<bool>(dst_mask & transfer_access_mask)) {
+            dst_pl_stage |= vk::PipelineStageFlagBits2::eTransfer;
+        }
+        // Mixed shader/transfer transitions are used after uploads and image
+        // copies.  Preserve both execution domains instead of treating them
+        // as graphics-only just because the access mask is not exactly one
+        // transfer bit.
+        if (!dst_mask || static_cast<bool>(dst_mask & ~transfer_access_mask)) {
+            dst_pl_stage |= vk::PipelineStageFlagBits2::eAllGraphics |
+                            vk::PipelineStageFlagBits2::eComputeShader;
+        }
+    } else {
+        if (static_cast<bool>(dst_mask & (vk::AccessFlagBits2::eTransferRead |
+                                         vk::AccessFlagBits2::eTransferWrite))) {
+            dst_pl_stage |= vk::PipelineStageFlagBits2::eTransfer;
+        }
+        if (static_cast<bool>(dst_mask & (vk::AccessFlagBits2::eShaderRead |
+                                         vk::AccessFlagBits2::eShaderWrite))) {
+            dst_pl_stage |= vk::PipelineStageFlagBits2::eAllGraphics |
+                            vk::PipelineStageFlagBits2::eComputeShader;
+        }
+        if (static_cast<bool>(dst_mask & (vk::AccessFlagBits2::eColorAttachmentRead |
+                                         vk::AccessFlagBits2::eColorAttachmentWrite))) {
+            dst_pl_stage |= vk::PipelineStageFlagBits2::eColorAttachmentOutput;
+        }
+        if (static_cast<bool>(
+                dst_mask & (vk::AccessFlagBits2::eDepthStencilAttachmentRead |
+                            vk::AccessFlagBits2::eDepthStencilAttachmentWrite))) {
+            dst_pl_stage |= vk::PipelineStageFlagBits2::eEarlyFragmentTests |
+                            vk::PipelineStageFlagBits2::eLateFragmentTests;
+        }
+        if (!dst_pl_stage) {
+            dst_pl_stage = vk::PipelineStageFlagBits2::eAllCommands;
+        }
+    }
 
     const auto barriers = GetBarriers(dst_layout, dst_mask, dst_pl_stage, range);
     if (barriers.empty()) {
@@ -334,7 +674,13 @@ void Image::Transit(vk::ImageLayout dst_layout, vk::AccessFlags2 dst_mask,
 
     if (!cmdbuf) {
         scheduler->EndRendering(Scheduler::EndRenderingReason::ImageTransit);
+        if (guard_terminal_a750 && !scheduler->HasRecordingCommandBuffer()) [[unlikely]] {
+            return;
+        }
         cmdbuf = scheduler->CommandBuffer();
+    }
+    if (guard_terminal_a750 && scheduler->IsDeviceLost()) [[unlikely]] {
+        return;
     }
     cmdbuf.pipelineBarrier2(vk::DependencyInfo{
         .imageMemoryBarrierCount = static_cast<u32>(barriers.size()),
@@ -764,28 +1110,258 @@ void Image::Clear(const vk::ClearValue& clear_value, const VideoCore::Subresourc
                            vk_range);
 }
 
+void Image::EnsureBackingRole(const ImageBackingRole role) {
+    if (!role_scoped_usage || role == ImageBackingRole::Universal || !backing) {
+        return;
+    }
+    const vk::ImageUsageFlags required_usage =
+        RoleScopedImageUsageFlags(instance, info, role);
+    const vk::ImageUsageFlags expanded_usage = usage_flags | required_usage;
+    if ((usage_flags & required_usage) == required_usage) {
+        return;
+    }
+    // Role changes are rare (the Bloodborne census found 11 mixed-role images
+    // out of 1296), but their contents can already be GPU-authored. Replace
+    // the current backing with an expanded image and copy every subresource;
+    // defer old views/image ownership until the recording epoch retires.
+    scheduler->EndRendering(Scheduler::EndRenderingReason::RasterizerCopy);
+
+    auto expanded_ci = backing->image.image_ci;
+    expanded_ci.usage = expanded_usage;
+    const vk::FormatFeatureFlags2 expanded_features =
+        FullImageUsageFormatFeatures(expanded_usage);
+    if (instance->IsOptimalImageFormatSupported(expanded_ci.format,
+                                                expanded_features)) {
+        expanded_ci.flags &= ~vk::ImageCreateFlagBits::eExtendedUsage;
+    } else {
+        expanded_ci.flags |= vk::ImageCreateFlagBits::eExtendedUsage;
+    }
+    const auto bounded_view_formats =
+        BoundedImageViewFormats(instance, info.pixel_format, expanded_ci.format,
+                                expanded_ci.flags, expanded_features);
+    const vk::ImageFormatListCreateInfo expanded_format_list{
+        .viewFormatCount = static_cast<u32>(bounded_view_formats.size()),
+        .pViewFormats = bounded_view_formats.data(),
+    };
+    const vk::PhysicalDeviceImageFormatInfo2 expanded_format_info{
+        .pNext = bounded_view_formats.empty() ? nullptr : &expanded_format_list,
+        .format = expanded_ci.format,
+        .type = expanded_ci.imageType,
+        .tiling = expanded_ci.tiling,
+        .usage = expanded_ci.usage,
+        .flags = expanded_ci.flags,
+    };
+    const auto expanded_properties =
+        instance->GetPhysicalDevice().getImageFormatProperties2(expanded_format_info);
+    ASSERT_MSG(expanded_properties.result == vk::Result::eSuccess,
+               "Expanded image role is unsupported for format {} usage {} flags {}",
+               vk::to_string(expanded_ci.format), vk::to_string(expanded_ci.usage),
+               vk::to_string(expanded_ci.flags));
+    const vk::SampleCountFlags expanded_supported_samples =
+        expanded_properties.value.imageFormatProperties.sampleCounts;
+    const auto current_samples =
+        static_cast<vk::SampleCountFlagBits>(backing->num_samples);
+    if (!(expanded_supported_samples & current_samples)) {
+        // A common mobile case is RT 2x being valid only without Storage.  Resolve the existing
+        // single-subresource color image to a 1x role-scoped backing before expanding usage;
+        // this is the same conservative sample count the former universal image selected.
+        ASSERT_MSG(backing->num_samples > 1 && !info.props.is_depth &&
+                       info.resources.levels == 1 && info.resources.layers == 1 &&
+                       (expanded_supported_samples & vk::SampleCountFlagBits::e1),
+                   "Cannot conservatively expand a {}x multisampled image role",
+                   backing->num_samples);
+        SetBackingSamples(1, true);
+        expanded_ci = backing->image.image_ci;
+        expanded_ci.usage = expanded_usage;
+    }
+    supported_samples = expanded_supported_samples;
+
+    BackingImage expanded_backing{UniqueImage{}};
+    expanded_backing.num_samples = backing->num_samples;
+    expanded_backing.image =
+        UniqueImage{instance->GetDevice(), instance->GetAllocator()};
+    CreateTextureCacheImage(expanded_backing.image, expanded_ci,
+                            bounded_view_formats);
+
+    auto barriers = GetBarriers(vk::ImageLayout::eTransferSrcOptimal,
+                                vk::AccessFlagBits2::eTransferRead,
+                                vk::PipelineStageFlagBits2::eTransfer,
+                                std::nullopt);
+    barriers.push_back(vk::ImageMemoryBarrier2{
+        .srcStageMask = vk::PipelineStageFlagBits2::eNone,
+        .srcAccessMask = vk::AccessFlagBits2::eNone,
+        .dstStageMask = vk::PipelineStageFlagBits2::eTransfer,
+        .dstAccessMask = vk::AccessFlagBits2::eTransferWrite,
+        .oldLayout = vk::ImageLayout::eUndefined,
+        .newLayout = vk::ImageLayout::eTransferDstOptimal,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = expanded_backing.image,
+        .subresourceRange{
+            .aspectMask = aspect_mask,
+            .baseMipLevel = 0,
+            .levelCount = info.resources.levels,
+            .baseArrayLayer = 0,
+            .layerCount = info.resources.layers,
+        },
+    });
+    const auto cmdbuf = scheduler->CommandBuffer();
+    cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+        .imageMemoryBarrierCount = static_cast<u32>(barriers.size()),
+        .pImageMemoryBarriers = barriers.data(),
+    });
+
+    boost::container::small_vector<vk::ImageCopy, 32> copies;
+    const vk::ImageType host_type = ConvertImageType(info.type);
+    const u32 copy_layers =
+        host_type == vk::ImageType::e3D ? 1u : info.resources.layers;
+    const std::array<vk::ImageAspectFlagBits, 3> aspects{
+        vk::ImageAspectFlagBits::eColor, vk::ImageAspectFlagBits::eDepth,
+        vk::ImageAspectFlagBits::eStencil};
+    for (u32 mip = 0; mip < info.resources.levels; ++mip) {
+        for (const vk::ImageAspectFlagBits aspect : aspects) {
+            if (!(aspect_mask & aspect)) {
+                continue;
+            }
+            copies.emplace_back(vk::ImageCopy{
+                .srcSubresource{
+                    .aspectMask = aspect,
+                    .mipLevel = mip,
+                    .baseArrayLayer = 0,
+                    .layerCount = copy_layers,
+                },
+                .dstSubresource{
+                    .aspectMask = aspect,
+                    .mipLevel = mip,
+                    .baseArrayLayer = 0,
+                    .layerCount = copy_layers,
+                },
+                .extent{
+                    .width = std::max(info.size.width >> mip, 1u),
+                    .height = std::max(info.size.height >> mip, 1u),
+                    .depth = std::max(info.size.depth >> mip, 1u),
+                },
+            });
+        }
+    }
+    cmdbuf.copyImage(backing->image, vk::ImageLayout::eTransferSrcOptimal,
+                     expanded_backing.image,
+                     vk::ImageLayout::eTransferDstOptimal, copies);
+    const vk::ImageMemoryBarrier2 finish_barrier{
+        .srcStageMask = vk::PipelineStageFlagBits2::eTransfer,
+        .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+        .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+        .dstAccessMask = vk::AccessFlagBits2::eMemoryRead |
+                         vk::AccessFlagBits2::eMemoryWrite,
+        .oldLayout = vk::ImageLayout::eTransferDstOptimal,
+        .newLayout = vk::ImageLayout::eGeneral,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = expanded_backing.image,
+        .subresourceRange{
+            .aspectMask = aspect_mask,
+            .baseMipLevel = 0,
+            .levelCount = info.resources.levels,
+            .baseArrayLayer = 0,
+            .layerCount = info.resources.layers,
+        },
+    };
+    cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+        .imageMemoryBarrierCount = 1,
+        .pImageMemoryBarriers = &finish_barrier,
+    });
+    expanded_backing.state = State{
+        .pl_stage = vk::PipelineStageFlagBits2::eAllCommands,
+        .access_mask = vk::AccessFlagBits2::eMemoryRead |
+                       vk::AccessFlagBits2::eMemoryWrite,
+        .layout = vk::ImageLayout::eGeneral,
+    };
+
+    BackingImage retired_backing = std::move(*backing);
+    *backing = std::move(expanded_backing);
+    usage_flags = expanded_usage;
+    format_features = expanded_features;
+    binding.needs_rebind = binding.is_bound || binding.is_target;
+    auto* views = slot_image_views;
+    scheduler->DeferOperation(
+        [retired = std::move(retired_backing), views]() mutable {
+            for (const ImageViewId view_id : retired.image_view_ids) {
+                views->erase(view_id);
+            }
+        });
+
+    Vulkan::SetObjectName(instance->GetDevice(), GetImage(),
+                          "Role-expanded image {}x{} {} {:#x}:{:#x}",
+                          info.size.width, info.size.height,
+                          vk::to_string(info.pixel_format), info.guest_address,
+                          info.guest_size);
+#ifdef __ANDROID__
+    static std::atomic<u32> role_expansion_logs{};
+    const u32 ordinal =
+        role_expansion_logs.fetch_add(1, std::memory_order_relaxed);
+    if (ordinal < 32) {
+        __android_log_print(
+            ANDROID_LOG_INFO, "LSX4Native",
+            "[EXECUTOR_A750_IMAGE_ROLE_EXPANSION] ordinal=%u uid=%llu "
+            "address=0x%llx role=%u usage=0x%x allocation=%llu",
+            ordinal + 1, static_cast<unsigned long long>(image_uid),
+            static_cast<unsigned long long>(info.guest_address),
+            static_cast<u32>(role), static_cast<u32>(usage_flags),
+            static_cast<unsigned long long>(backing->image.allocation_size));
+    }
+#endif
+}
+
 void Image::SetBackingSamples(u32 num_samples, bool copy_backing) {
-    if (!backing || backing->num_samples == num_samples) {
+    const vk::SampleCountFlagBits host_samples =
+        LiverpoolToVK::NumSamples(num_samples, supported_samples);
+    const u32 host_num_samples = static_cast<u32>(host_samples);
+#ifdef __ANDROID__
+    if (std::getenv("EXECUTOR_TRACE_VIDEOOUT_SOURCE") != nullptr &&
+        (num_samples > 1 || (backing && backing->num_samples > 1))) {
+        static std::atomic<u32> multisample_swap_logs{};
+        const u32 ordinal = multisample_swap_logs.fetch_add(1, std::memory_order_relaxed);
+        if (ordinal < 48) {
+            __android_log_print(
+                ANDROID_LOG_INFO, "LSX4Native",
+                "[EXECUTOR_MULTISAMPLE_BACKING] phase=set ordinal=%u requested=%u "
+                "supported=0x%x host=%u current=%u copy=%u usage=0x%x roleScoped=%u "
+                "address=0x%llx",
+                ordinal + 1, num_samples, static_cast<u32>(supported_samples),
+                host_num_samples, backing ? backing->num_samples : 0u,
+                copy_backing ? 1u : 0u, static_cast<u32>(usage_flags),
+                role_scoped_usage ? 1u : 0u,
+                static_cast<unsigned long long>(info.guest_address));
+        }
+    }
+#endif
+    if (!backing || backing->num_samples == host_num_samples) {
         return;
     }
     ASSERT_MSG(!info.props.is_depth, "Swapping samples is only valid for color images");
     BackingImage* new_backing;
-    auto it = std::ranges::find(backing_images, num_samples, &BackingImage::num_samples);
+    auto it = std::ranges::find_if(backing_images, [&](const BackingImage& candidate) {
+        return candidate.num_samples == host_num_samples &&
+               candidate.image.image_ci.usage == usage_flags;
+    });
     if (it == backing_images.end()) {
         auto new_image_ci = backing->image.image_ci;
-        new_image_ci.samples = LiverpoolToVK::NumSamples(num_samples, supported_samples);
-
+        new_image_ci.samples = host_samples;
         new_backing = &backing_images.emplace_back();
-        new_backing->num_samples = num_samples;
+        new_backing->num_samples = host_num_samples;
         new_backing->image = UniqueImage{instance->GetDevice(), instance->GetAllocator()};
-        new_backing->image.Create(new_image_ci);
+        const auto bounded_view_formats =
+            BoundedImageViewFormats(instance, info.pixel_format,
+                                    new_image_ci.format, new_image_ci.flags,
+                                    format_features);
+        CreateTextureCacheImage(new_backing->image, new_image_ci, bounded_view_formats);
 
         Vulkan::SetObjectName(instance->GetDevice(), new_backing->image.image,
                               "Image {}x{}x{} {} {} {:#x}:{:#x} L:{} M:{} S:{} (backing)",
                               info.size.width, info.size.height, info.size.depth,
                               AmdGpu::NameOf(info.tile_mode), vk::to_string(info.pixel_format),
                               info.guest_address, info.guest_size, info.resources.layers,
-                              info.resources.levels, num_samples);
+                              info.resources.levels, host_num_samples);
     } else {
         new_backing = std::addressof(*it);
     }

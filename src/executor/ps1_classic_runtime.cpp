@@ -1,4 +1,5 @@
 #include "ps1_classic_runtime.h"
+#include "ps1_classic_package.h"
 
 #include <aaudio/AAudio.h>
 #include <android/log.h>
@@ -327,15 +328,15 @@ std::uint16_t ReadButtons() {
             output = static_cast<std::uint16_t>(output | (1u << id));
         }
     };
-    set(0x4000, RETRO_DEVICE_ID_JOYPAD_B);
-    set(0x8000, RETRO_DEVICE_ID_JOYPAD_Y);
-    set(0x0008, RETRO_DEVICE_ID_JOYPAD_START);
+    set(0x4000, RETRO_DEVICE_ID_JOYPAD_B);      // Cross
+    set(0x8000, RETRO_DEVICE_ID_JOYPAD_Y);      // Square
+    set(0x0008, RETRO_DEVICE_ID_JOYPAD_START);  // Options
     set(0x0010, RETRO_DEVICE_ID_JOYPAD_UP);
     set(0x0040, RETRO_DEVICE_ID_JOYPAD_DOWN);
     set(0x0080, RETRO_DEVICE_ID_JOYPAD_LEFT);
     set(0x0020, RETRO_DEVICE_ID_JOYPAD_RIGHT);
-    set(0x2000, RETRO_DEVICE_ID_JOYPAD_A);
-    set(0x1000, RETRO_DEVICE_ID_JOYPAD_X);
+    set(0x2000, RETRO_DEVICE_ID_JOYPAD_A);      // Circle
+    set(0x1000, RETRO_DEVICE_ID_JOYPAD_X);      // Triangle
     set(0x0400, RETRO_DEVICE_ID_JOYPAD_L);
     set(0x0800, RETRO_DEVICE_ID_JOYPAD_R);
     set(0x0100, RETRO_DEVICE_ID_JOYPAD_L2);
@@ -619,9 +620,9 @@ void Run() {
         g_runtime.active.store(false, std::memory_order_release);
         return;
     }
-
-
-
+    // Expose a DualShock rather than a digital-only pad.  The core keeps it
+    // protocol-compatible with digital-only games, while the option above
+    // maps both sticks to the D-pad until a game enables analog mode.
     api.set_controller_port_device(
         0, RETRO_DEVICE_SUBCLASS(RETRO_DEVICE_ANALOG, 0));
     retro_system_av_info av{};
@@ -654,8 +655,8 @@ void Run() {
             break;
         }
         if (resumed) {
-
-
+            // A stale pre-background deadline would cause a burst of catch-up
+            // frames. Resume from a fresh pacing epoch instead.
             deadline = Clock::now();
             metric_start = deadline;
             metric_frames = 0;
@@ -698,14 +699,10 @@ void Run() {
     Log(ANDROID_LOG_INFO, "[PS1_DIRECT] stopped");
 }
 
-}
+} // namespace
 
 bool IsPackage(const std::filesystem::path& executable) {
-    const auto app0 = executable.parent_path();
-    return executable.filename() == "eboot.bin" &&
-           std::filesystem::is_regular_file(app0 / "conf/PS1HD/package-ps4.conf") &&
-           std::filesystem::is_directory(app0 / "assets/PS1HD/bios") &&
-           std::filesystem::is_directory(app0 / "data");
+    return Detail::IsPackageLayout(executable);
 }
 
 int Launch(const std::filesystem::path& executable,
@@ -835,4 +832,4 @@ std::uint64_t PresentCount() {
     return g_runtime.presents.load(std::memory_order_acquire);
 }
 
-}
+} // namespace Executor::Ps1Classic

@@ -12,12 +12,14 @@
 #include <mutex>
 #include <string>
 #include <unordered_set>
+#include <unordered_map>
 
 #include "common/config.h"
 #include "common/path_util.h"
 #include "core/debug_state.h"
 #include "core/devtools/layer.h"
 #include "imgui/imgui_layer.h"
+#include "imgui/host_text_session.h"
 #include "imgui_core.h"
 #include "imgui_impl_sdl3.h"
 #include "imgui_impl_vulkan.h"
@@ -25,6 +27,7 @@
 #include "sdl_window.h"
 #include "texture_manager.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
+#include "video_core/renderer_vulkan/vk_scheduler.h"
 
 #include "imgui_fonts/notosansjp_regular.ttf.g.cpp"
 #include "imgui_fonts/proggyvector_regular.ttf.g.cpp"
@@ -79,6 +82,14 @@ struct HostTextInputEvent {
 static std::deque<HostTextInputEvent> host_text_input_events{};
 static std::mutex host_text_input_mutex{};
 static std::atomic_bool host_text_input_active{};
+static ImGui::Core::HostTextSessionQueue host_text_sessions;
+static std::uint64_t pending_text_submit_session{};
+static ImGuiID pending_text_submit_field{};
+// ImGui may trickle queued key/text events into later frames. Preserve their
+// session provenance until consumed, so a closed dialog cannot feed its successor.
+static std::unordered_map<ImU32,std::uint64_t> session_input_event_owners;
+static std::array<std::uint64_t,3> session_text_key_owners{};
+static constexpr std::array session_text_keys{ImGuiKey_Backspace,ImGuiKey_Enter,ImGuiKey_Escape};
 
 static constexpr std::size_t MaxHostTextInputBytes = 16 * 1024;
 
@@ -87,6 +98,41 @@ static ImGuiID dock_id;
 namespace ImGui {
 
 namespace Core {
+
+static vk::Device renderer_device;
+static vk::UniqueRenderPass legacy_render_pass;
+static bool use_dynamic_rendering = true;
+
+static vk::UniqueRenderPass CreateLegacyRenderPass(vk::Device device, vk::Format format) {
+    const vk::AttachmentDescription color_attachment{
+        .format = format,
+        .samples = vk::SampleCountFlagBits::e1,
+        .loadOp = vk::AttachmentLoadOp::eClear,
+        .storeOp = vk::AttachmentStoreOp::eStore,
+        .stencilLoadOp = vk::AttachmentLoadOp::eDontCare,
+        .stencilStoreOp = vk::AttachmentStoreOp::eDontCare,
+        .initialLayout = vk::ImageLayout::eColorAttachmentOptimal,
+        .finalLayout = vk::ImageLayout::eColorAttachmentOptimal,
+    };
+    const vk::AttachmentReference color_reference{
+        .attachment = 0,
+        .layout = vk::ImageLayout::eColorAttachmentOptimal,
+    };
+    const vk::SubpassDescription subpass{
+        .pipelineBindPoint = vk::PipelineBindPoint::eGraphics,
+        .colorAttachmentCount = 1,
+        .pColorAttachments = &color_reference,
+    };
+    const vk::RenderPassCreateInfo create_info{
+        .attachmentCount = 1,
+        .pAttachments = &color_attachment,
+        .subpassCount = 1,
+        .pSubpasses = &subpass,
+    };
+    auto [result, render_pass] = device.createRenderPassUnique(create_info);
+    CheckVkResult(result);
+    return std::move(render_pass);
+}
 
 static bool HasModalLayer() {
     std::scoped_lock lock{change_layers_mutex};
@@ -122,6 +168,73 @@ static void DrainHostTextInputEvents() {
             io.AddKeyEvent(event.key, false);
         }
     }
+}
+
+static void PruneSessionTextEvents() {
+    if(pending_text_submit_session!=host_text_sessions.Current()) {
+        pending_text_submit_session=0;pending_text_submit_field=0;
+    }
+    if(session_input_event_owners.empty() && std::ranges::all_of(session_text_key_owners,[](auto owner){return owner==0;}))return;
+    auto& context=*GetCurrentContext();
+    const auto session=host_text_sessions.Current();
+    std::unordered_set<ImU32> pending;
+    for(int i=0;i<context.InputEventsQueue.Size;) {
+        const auto id=context.InputEventsQueue[i].EventId;
+        const auto found=session_input_event_owners.find(id);
+        if(found!=session_input_event_owners.end() && found->second!=session) {
+            context.InputEventsQueue.erase(context.InputEventsQueue.Data+i);
+            session_input_event_owners.erase(found);
+        } else {pending.insert(id);++i;}
+    }
+    std::erase_if(session_input_event_owners,[&](const auto& entry){return !pending.contains(entry.first);});
+    for(std::size_t i=0;i<session_text_keys.size();++i) {
+        if(session_text_key_owners[i] && session_text_key_owners[i]!=session) {
+            // Release only keys owned by this additive text route; do not clear
+            // gamepad or legacy Android input state.
+            GetIO().AddKeyEvent(session_text_keys[i],false);
+            session_text_key_owners[i]=0;
+        }
+    }
+}
+
+static void DrainSessionTextEvents() {
+    if(!host_text_sessions.Current())return;
+    auto& context=*GetCurrentContext();
+    host_text_sessions.DrainReady([&](const HostTextSessionQueue::Event& event) {
+        if(pending_text_submit_session)return false;
+        if(event.action==HostTextSessionQueue::Action::Submit) {
+            // Wait only for preceding events owned by this text session.
+            // Pointer/gamepad events may arrive every frame, even while the
+            // keyboard is open; waiting for the entire queue can starve Done.
+            for(const auto& queued:context.InputEventsQueue) {
+                const auto owner=session_input_event_owners.find(queued.EventId);
+                if(owner!=session_input_event_owners.end() && owner->second==event.session)return false;
+            }
+            pending_text_submit_session=event.session;
+            pending_text_submit_field=context.InputTextState.ID;
+            return true;
+        }
+        auto& io=GetIO();
+        const int before=context.InputEventsQueue.Size;
+        if(event.action==HostTextSessionQueue::Action::Text) {
+            io.AddInputCharactersUTF8(event.text.c_str());
+        } else {
+            const std::size_t index=event.action==HostTextSessionQueue::Action::Backspace?0:
+                event.action==HostTextSessionQueue::Action::Cancel?2:1;
+            const auto key=session_text_keys[index];session_text_key_owners[index]=event.session;
+            for(std::uint32_t i=0;i<event.count;++i) {io.AddKeyEvent(key,true);io.AddKeyEvent(key,false);}
+        }
+        for(int i=before;i<context.InputEventsQueue.Size;++i)
+            session_input_event_owners[context.InputEventsQueue[i].EventId]=event.session;
+        return true;
+    });
+}
+
+bool ConsumeHostTextSubmit(ImGuiID field) {
+    if(!pending_text_submit_session || pending_text_submit_session!=host_text_sessions.Current() ||
+       field!=pending_text_submit_field)return false;
+    pending_text_submit_session=0;pending_text_submit_field=0;
+    return true;
 }
 
 static bool QueueHostTextKey(ImGuiKey key, std::uint32_t repeat_count = 1) {
@@ -238,13 +351,19 @@ void Initialize(const ::Vulkan::Instance& instance, const Frontend::WindowSDL& w
     StyleColorsDark();
 
     ::Core::Devtools::Layer::SetupSettings();
-#if !defined(ANDROID)
+#if !defined(ANDROID) && !defined(LSX4_APPLE_RUNTIME)
     Sdl::Init(window.GetSDLWindow());
 #endif
 
-#if defined(ANDROID)
+#if defined(ANDROID) || defined(LSX4_APPLE_RUNTIME)
     io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
 #endif
+
+    renderer_device = instance.GetDevice();
+    use_dynamic_rendering = !instance.UseLegacyRenderPass();
+    if (!use_dynamic_rendering) {
+        legacy_render_pass = CreateLegacyRenderPass(renderer_device, surface_format);
+    }
 
     const Vulkan::InitInfo vk_info{
         .instance = instance.GetInstance(),
@@ -254,10 +373,14 @@ void Initialize(const ::Vulkan::Instance& instance, const Frontend::WindowSDL& w
         .queue = instance.GetPresentQueue(),
         .image_count = image_count,
         .min_allocation_size = 1024 * 1024,
-        .pipeline_rendering_create_info{
-            .colorAttachmentCount = 1,
-            .pColorAttachmentFormats = &surface_format,
-        },
+        .color_attachment_format = surface_format,
+        .use_dynamic_rendering = use_dynamic_rendering,
+        .render_pass = use_dynamic_rendering ? vk::RenderPass{} : *legacy_render_pass,
+        .allow_persistent_mapping_ab =
+            instance.GetCapabilityProfile().imgui_upload.allow_persistent_mapping_ab,
+        .release_font_cpu_pixels =
+            instance.GetCapabilityProfile().imgui_upload.release_font_cpu_pixels ||
+            instance.GetCapabilityProfile().optimization_a750_host_metadata_compaction,
         .allocator = allocator,
         .check_vk_result_fn = &CheckVkResult,
     };
@@ -269,7 +392,7 @@ void Initialize(const ::Vulkan::Instance& instance, const Frontend::WindowSDL& w
     ImFormatString(label, IM_ARRAYSIZE(label), "WindowOverViewport_%08X", GetMainViewport()->ID);
     dock_id = ImHashStr(label);
 
-#if !defined(ANDROID)
+#if !defined(ANDROID) && !defined(LSX4_APPLE_RUNTIME)
     if (const auto dpi = SDL_GetWindowDisplayScale(window.GetSDLWindow()); dpi > 0.0f) {
         GetIO().FontGlobalScale *= dpi;
     }
@@ -279,17 +402,26 @@ void Initialize(const ::Vulkan::Instance& instance, const Frontend::WindowSDL& w
 }
 
 void OnResize() {
-#if !defined(ANDROID)
+#if !defined(ANDROID) && !defined(LSX4_APPLE_RUNTIME)
     Sdl::OnResize();
 #endif
 }
 
 void OnSurfaceFormatChange(vk::Format surface_format) {
-    Vulkan::OnSurfaceFormatChange(surface_format);
+    if (!use_dynamic_rendering) {
+        auto new_render_pass = CreateLegacyRenderPass(renderer_device, surface_format);
+        Vulkan::OnSurfaceFormatChange(surface_format, *new_render_pass);
+        legacy_render_pass = std::move(new_render_pass);
+        return;
+    }
+    Vulkan::OnSurfaceFormatChange(surface_format, {});
 }
 
 void Shutdown(const vk::Device& device) {
     host_text_input_active.store(false, std::memory_order_release);
+    host_text_sessions.Invalidate();
+    session_input_event_owners.clear();
+    session_text_key_owners.fill(0);
     auto result = device.waitIdle();
     if (result != vk::Result::eSuccess) {
         LOG_WARNING(ImGui, "Failed to wait for Vulkan device idle on shutdown: {}",
@@ -303,7 +435,9 @@ void Shutdown(const vk::Device& device) {
     const auto log_filename = (void*)io.LogFilename;
 
     Vulkan::Shutdown();
-#if !defined(ANDROID)
+    legacy_render_pass.reset();
+    renderer_device = nullptr;
+#if !defined(ANDROID) && !defined(LSX4_APPLE_RUNTIME)
     Sdl::Shutdown();
 #endif
     DestroyContext();
@@ -313,7 +447,7 @@ void Shutdown(const vk::Device& device) {
 }
 
 bool ProcessEvent(SDL_Event* event) {
-#if !defined(ANDROID)
+#if !defined(ANDROID) && !defined(LSX4_APPLE_RUNTIME)
     Sdl::ProcessEvent(event);
 #endif
     switch (event->type) {
@@ -357,7 +491,7 @@ ImGuiID NewFrame(bool is_reusing_frame) {
         }
     }
 
-#if defined(ANDROID)
+#if defined(ANDROID) || defined(LSX4_APPLE_RUNTIME)
     {
         ImGuiIO& io = GetIO();
         if (io.DisplaySize.x <= 0.0f || io.DisplaySize.y <= 0.0f) {
@@ -370,6 +504,8 @@ ImGuiID NewFrame(bool is_reusing_frame) {
 #endif
     DrainHostGamepadEvents();
     DrainHostTextInputEvents();
+    PruneSessionTextEvents();
+    DrainSessionTextEvents();
     ImGui::NewFrame();
 
     ImGuiWindowFlags flags =
@@ -387,12 +523,18 @@ ImGuiID NewFrame(bool is_reusing_frame) {
     const bool input_text_active = context != nullptr && context->ActiveId != 0 &&
                                    context->InputTextState.ID == context->ActiveId && HasModalLayer();
     host_text_input_active.store(input_text_active, std::memory_order_release);
+    {
+        std::scoped_lock lock{change_layers_mutex};
+        // Do not publish a previous field while a replacement layer is pending.
+        host_text_sessions.Focus(input_text_active && !capturing_layers.empty() && change_layers.empty()
+            ? context->ActiveId : 0);
+    }
 
     return dockId;
 }
 
 void Render(const vk::CommandBuffer& cmdbuf, const vk::ImageView& image_view,
-            const vk::Extent2D& extent) {
+            const vk::Extent2D& extent, ::Vulkan::Scheduler& scheduler) {
     ImGui::Render();
     ImDrawData* draw_data = GetDrawData();
     if (draw_data->CmdListsCount == 0) {
@@ -405,25 +547,52 @@ void Render(const vk::CommandBuffer& cmdbuf, const vk::ImageView& image_view,
         });
     }
 
-    vk::RenderingAttachmentInfo color_attachments[1]{
-        {
+    if (use_dynamic_rendering) {
+        const vk::RenderingAttachmentInfo color_attachment{
             .imageView = image_view,
             .imageLayout = vk::ImageLayout::eColorAttachmentOptimal,
             .loadOp = vk::AttachmentLoadOp::eClear,
             .storeOp = vk::AttachmentStoreOp::eStore,
-        },
-    };
-    vk::RenderingInfo render_info{};
-    render_info.renderArea = vk::Rect2D{
-        .offset = {0, 0},
-        .extent = extent,
-    };
-    render_info.layerCount = 1;
-    render_info.colorAttachmentCount = 1;
-    render_info.pColorAttachments = color_attachments;
-    cmdbuf.beginRendering(render_info);
-    Vulkan::RenderDrawData(*draw_data, cmdbuf);
-    cmdbuf.endRendering();
+        };
+        const vk::RenderingInfo render_info{
+            .renderArea = {.extent = extent},
+            .layerCount = 1,
+            .colorAttachmentCount = 1,
+            .pColorAttachments = &color_attachment,
+        };
+        cmdbuf.beginRendering(render_info);
+        Vulkan::RenderDrawData(*draw_data, cmdbuf);
+        cmdbuf.endRendering();
+    } else {
+        const vk::FramebufferCreateInfo framebuffer_info{
+            .renderPass = *legacy_render_pass,
+            .attachmentCount = 1,
+            .pAttachments = &image_view,
+            .width = extent.width,
+            .height = extent.height,
+            .layers = 1,
+        };
+        auto [result, framebuffer] = renderer_device.createFramebuffer(framebuffer_info);
+        CheckVkResult(result);
+        if (result != vk::Result::eSuccess) {
+            return;
+        }
+        const vk::ClearValue clear_value{
+            .color = vk::ClearColorValue{std::array<float, 4>{0.0f, 0.0f, 0.0f, 0.0f}},
+        };
+        const vk::RenderPassBeginInfo render_info{
+            .renderPass = *legacy_render_pass,
+            .framebuffer = framebuffer,
+            .renderArea = {.extent = extent},
+            .clearValueCount = 1,
+            .pClearValues = &clear_value,
+        };
+        cmdbuf.beginRenderPass(render_info, vk::SubpassContents::eInline);
+        Vulkan::RenderDrawData(*draw_data, cmdbuf);
+        cmdbuf.endRenderPass();
+        scheduler.DeferOperation(
+            [device = renderer_device, framebuffer] { device.destroyFramebuffer(framebuffer); });
+    }
     if (Config::getVkHostMarkersEnabled()) {
         cmdbuf.endDebugUtilsLabelEXT();
     }
@@ -444,13 +613,14 @@ void Layer::AddLayer(Layer* layer) {
     std::scoped_lock lock{change_layers_mutex};
     if (layer != nullptr && layer->CapturesGamepadInput()) {
         capturing_layers.insert(layer);
+        host_text_sessions.Invalidate();
     }
     change_layers.emplace_back(true, layer);
 }
 
 void Layer::RemoveLayer(Layer* layer) {
     std::scoped_lock lock{change_layers_mutex};
-    capturing_layers.erase(layer);
+    if(capturing_layers.erase(layer))host_text_sessions.Invalidate();
     if (capturing_layers.empty()) {
         host_text_input_active.store(false, std::memory_order_release);
     }
@@ -478,4 +648,17 @@ extern "C" int executor_lsx4_runtime_system_ui_text_submit() {
 
 extern "C" int executor_lsx4_runtime_system_ui_text_backspace(std::uint32_t count) {
     return ImGui::Core::QueueHostTextKey(ImGuiKey_Backspace, count) ? 1 : 0;
+}
+
+// Session-bearing route used by Apple keyboard and deterministic text traces.
+// Existing Android entry points above retain their original behavior.
+extern "C" std::uint64_t executor_lsx4_runtime_system_ui_text_session() {
+    return host_text_sessions.Current();
+}
+extern "C" int executor_lsx4_runtime_system_ui_text_session_event(
+    std::uint64_t session,unsigned action,const char* text,std::size_t bytes,unsigned count) {
+    using Queue=ImGui::Core::HostTextSessionQueue;
+    if(action>static_cast<unsigned>(Queue::Action::Cancel) || (!text && bytes))return 0;
+    return host_text_sessions.Queue(session,static_cast<Queue::Action>(action),
+        text?std::string_view(text,bytes):std::string_view{},count)?1:0;
 }

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <sirit/sirit.h>
 #include "shader_recompiler/backend/spirv/emit_spirv_quad_rect.h"
 #include "shader_recompiler/runtime_info.h"
@@ -9,11 +10,13 @@ namespace Shader::Backend::SPIRV {
 
 using Sirit::Id;
 
+constexpr u32 SPIRV_VERSION_1_0 = 0x00010000;
 constexpr u32 SPIRV_VERSION_1_5 = 0x00010500;
 
 struct QuadRectListEmitter : public Sirit::Module {
-    explicit QuadRectListEmitter(const FragmentRuntimeInfo& fs_info_)
-        : Sirit::Module{SPIRV_VERSION_1_5}, fs_info{fs_info_} {
+    explicit QuadRectListEmitter(const FragmentRuntimeInfo& fs_info_, u32 supported_spirv)
+        : Sirit::Module{std::clamp(supported_spirv, SPIRV_VERSION_1_0, SPIRV_VERSION_1_5)},
+          fs_info{fs_info_} {
         void_id = TypeVoid();
         bool_id = TypeBool();
         float_id = TypeFloat(32);
@@ -299,8 +302,9 @@ private:
     std::vector<Id> interfaces;
 };
 
-std::vector<u32> EmitAuxilaryTessShader(AuxShaderType type, const FragmentRuntimeInfo& fs_info) {
-    QuadRectListEmitter ctx{fs_info};
+std::vector<u32> EmitAuxilaryTessShader(AuxShaderType type, const FragmentRuntimeInfo& fs_info,
+                                       u32 supported_spirv) {
+    QuadRectListEmitter ctx{fs_info, supported_spirv};
     switch (type) {
     case AuxShaderType::RectListTCS:
         ctx.EmitRectListTCS();

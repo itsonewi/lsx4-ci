@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2025-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <array>
 #include <atomic>
 #include <string_view>
 #include <system_error>
@@ -8,7 +9,7 @@
 #include "common/config.h"
 #include "common/elf_info.h"
 #include "common/logging/log.h"
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 #include "core/aerolib/stubs.h"
 #endif
 #include "core/file_sys/fs.h"
@@ -18,7 +19,7 @@
 #include "core/libraries/piglet/piglet_android.h"
 #include "core/linker.h"
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 #include <cstdlib>
 #include <cstdint>
 #include <cstdio>
@@ -43,7 +44,7 @@ extern "C" int executor_lsx4_android_register_box64_module_segments(void* module
 
 namespace Libraries::Kernel {
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
 namespace {
 
 constexpr s32 AndroidSyntheticModuleHandleBase = 0x5ad40000;
@@ -167,50 +168,38 @@ u64 AndroidCurlSlistFreeAll(u64 list, u64, u64, u64, u64, u64, u64, u64) {
     return 0;
 }
 
+using AndroidCurlHleFunction = u64 (*)(u64, u64, u64, u64, u64, u64, u64, u64);
+
+struct AndroidCurlHleTarget {
+    const char* name;
+    AndroidCurlHleFunction function;
+};
+
+constexpr std::array<AndroidCurlHleTarget, 11> AndroidCurlHleTargets{{
+    {"curl_global_init", &AndroidCurlGlobalInit},
+    {"curl_global_cleanup", &AndroidCurlGlobalCleanup},
+    {"curl_version", &AndroidCurlVersionStub},
+    {"curl_easy_init", &AndroidCurlEasyInit},
+    {"curl_easy_setopt", &AndroidCurlEasySetopt},
+    {"curl_easy_perform", &AndroidCurlEasyPerform},
+    {"curl_easy_cleanup", &AndroidCurlEasyCleanup},
+    {"curl_easy_getinfo", &AndroidCurlEasyGetinfo},
+    {"curl_easy_strerror", &AndroidCurlEasyStrerror},
+    {"curl_slist_append", &AndroidCurlSlistAppend},
+    {"curl_slist_free_all", &AndroidCurlSlistFreeAll},
+}};
+
 void* ResolveAndroidCurlSymbol(const char* symbol) {
     if (symbol == nullptr) {
         return nullptr;
     }
-
-    const auto stub = [&](const char* name, auto* function) -> void* {
-        const auto address =
-            Core::AeroLib::GetAndroidX64HleStubForNative(name, reinterpret_cast<u64>(function));
-        return reinterpret_cast<void*>(address);
-    };
-
     const std::string_view name(symbol);
-    if (Equals(name, "curl_global_init")) {
-        return stub(symbol, &AndroidCurlGlobalInit);
-    }
-    if (Equals(name, "curl_global_cleanup")) {
-        return stub(symbol, &AndroidCurlGlobalCleanup);
-    }
-    if (Equals(name, "curl_version")) {
-        return stub(symbol, &AndroidCurlVersionStub);
-    }
-    if (Equals(name, "curl_easy_init")) {
-        return stub(symbol, &AndroidCurlEasyInit);
-    }
-    if (Equals(name, "curl_easy_setopt")) {
-        return stub(symbol, &AndroidCurlEasySetopt);
-    }
-    if (Equals(name, "curl_easy_perform")) {
-        return stub(symbol, &AndroidCurlEasyPerform);
-    }
-    if (Equals(name, "curl_easy_cleanup")) {
-        return stub(symbol, &AndroidCurlEasyCleanup);
-    }
-    if (Equals(name, "curl_easy_getinfo")) {
-        return stub(symbol, &AndroidCurlEasyGetinfo);
-    }
-    if (Equals(name, "curl_easy_strerror")) {
-        return stub(symbol, &AndroidCurlEasyStrerror);
-    }
-    if (Equals(name, "curl_slist_append")) {
-        return stub(symbol, &AndroidCurlSlistAppend);
-    }
-    if (Equals(name, "curl_slist_free_all")) {
-        return stub(symbol, &AndroidCurlSlistFreeAll);
+    for (const auto& target : AndroidCurlHleTargets) {
+        if (Equals(name, target.name)) {
+            const auto address = Core::AeroLib::GetAndroidX64HleStubForNative(
+                target.name, target.function);
+            return reinterpret_cast<void*>(address);
+        }
     }
     return nullptr;
 }
@@ -262,6 +251,26 @@ s32 TryLoadAndroidSyntheticModule(std::string_view guest_path, s32* pRes) {
 
 }
 #endif
+
+bool PrewarmAndroidCurlDlsymHleTargets(std::size_t* const materialized_count) {
+    if (materialized_count != nullptr) {
+        *materialized_count = 0;
+    }
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    std::size_t count = 0;
+    for (const auto& target : AndroidCurlHleTargets) {
+        if (Core::AeroLib::GetAndroidX64HleStubForNative(
+                target.name, target.function) == 0) {
+            return false;
+        }
+        ++count;
+    }
+    if (materialized_count != nullptr) {
+        *materialized_count = count;
+    }
+#endif
+    return true;
+}
 
 s32 PS4_SYSV_ABI sceKernelIsInSandbox() {
     return 1;
@@ -319,7 +328,7 @@ void* PS4_SYSV_ABI sceKernelGetProcParam() {
 s32 PS4_SYSV_ABI sceKernelLoadStartModule(const char* moduleFileName, u64 args, const void* argp,
                                           u32 flags, const void* pOpt, s32* pRes) {
     LOG_INFO(Lib_Kernel, "called filename = {}, args = {}", moduleFileName, args);
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     static std::atomic_int module_trace_budget{32};
     const bool trace_module =
         module_trace_budget.fetch_sub(1, std::memory_order_relaxed) > 0;
@@ -348,7 +357,7 @@ s32 PS4_SYSV_ABI sceKernelLoadStartModule(const char* moduleFileName, u64 args, 
     s32 handle = -1;
 
     auto load_and_start = [&](const std::filesystem::path& host_path) -> s32 {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
         const u32 existing = linker->FindByName(host_path);
         if (existing != static_cast<u32>(-1)) {
             handle = static_cast<s32>(existing);
@@ -412,11 +421,31 @@ s32 PS4_SYSV_ABI sceKernelLoadStartModule(const char* moduleFileName, u64 args, 
             return -1;
         }
         if (executor_lsx4_android_register_box64_module_segments != nullptr) {
-            executor_lsx4_android_register_box64_module_segments(module);
+            const int register_status =
+                executor_lsx4_android_register_box64_module_segments(module);
+            if (register_status != 0) {
+                __android_log_print(
+                    ANDROID_LOG_ERROR, "LSX4Native",
+                    "[EXECUTOR_LIVE_MODULE_LOAD_RESULT] path=%s host=%s "
+                    "handle=0x%x stage=publish_exec_ranges status=%d",
+                    guest_path.c_str(), host_path.string().c_str(), handle,
+                    register_status);
+                return -1;
+            }
         }
         linker->RelocateAnyImports(module);
         if (executor_lsx4_android_patch_box64_hle_imports != nullptr) {
-            executor_lsx4_android_patch_box64_hle_imports(module);
+            const int patch_status =
+                executor_lsx4_android_patch_box64_hle_imports(module);
+            if (patch_status != 0) {
+                __android_log_print(
+                    ANDROID_LOG_ERROR, "LSX4Native",
+                    "[EXECUTOR_LIVE_MODULE_LOAD_RESULT] path=%s host=%s "
+                    "handle=0x%x stage=patch_hle_imports status=%d",
+                    guest_path.c_str(), host_path.string().c_str(), handle,
+                    patch_status);
+                return -1;
+            }
         }
         if (module->tls.image_size != 0) {
             linker->AdvanceGenerationCounter();
@@ -458,7 +487,7 @@ s32 PS4_SYSV_ABI sceKernelLoadStartModule(const char* moduleFileName, u64 args, 
 #endif
     };
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (const s32 synthetic_handle = TryLoadAndroidSyntheticModule(guest_path, pRes);
         synthetic_handle >= 0) {
         return synthetic_handle;
@@ -469,7 +498,7 @@ s32 PS4_SYSV_ABI sceKernelLoadStartModule(const char* moduleFileName, u64 args, 
         path = mnt->GetHostPath(guest_path);
         handle = load_and_start(path);
         if (handle != -1) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
             if (trace_module) {
                 __android_log_print(
                     ANDROID_LOG_INFO, "LSX4Native",
@@ -484,7 +513,7 @@ s32 PS4_SYSV_ABI sceKernelLoadStartModule(const char* moduleFileName, u64 args, 
             path = mnt->GetHostPath("/app0/" + guest_path);
             handle = load_and_start(path);
             if (handle != -1) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                 if (trace_module) {
                     __android_log_print(
                         ANDROID_LOG_INFO, "LSX4Native",
@@ -498,7 +527,7 @@ s32 PS4_SYSV_ABI sceKernelLoadStartModule(const char* moduleFileName, u64 args, 
             path = mnt->GetHostPath(guest_path);
             handle = load_and_start(path);
             if (handle != -1) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
                 if (trace_module) {
                     __android_log_print(
                         ANDROID_LOG_INFO, "LSX4Native",
@@ -511,7 +540,7 @@ s32 PS4_SYSV_ABI sceKernelLoadStartModule(const char* moduleFileName, u64 args, 
         }
     }
 
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
                         "[EXECUTOR_LIVE_MODULE_LOAD_RESULT] path=%s handle=ENOENT",
                         guest_path.c_str());
@@ -520,9 +549,13 @@ s32 PS4_SYSV_ABI sceKernelLoadStartModule(const char* moduleFileName, u64 args, 
 }
 
 s32 PS4_SYSV_ABI sceKernelDlsym(s32 handle, const char* symbol, void** addrp) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     static std::atomic_int dlsym_trace_budget{64};
-    if (dlsym_trace_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
+    static std::atomic_int late_dlsym_trace_budget{256};
+    const bool trace_late_module =
+        handle >= 9 && late_dlsym_trace_budget.fetch_sub(1, std::memory_order_relaxed) > 0;
+    if (trace_late_module ||
+        dlsym_trace_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
         __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
                             "[EXECUTOR_LIVE_DLSYM] handle=0x%x symbol=%s", handle,
                             symbol ? symbol : "<null>");
@@ -579,6 +612,18 @@ s32 PS4_SYSV_ABI sceKernelDlsym(s32 handle, const char* symbol, void** addrp) {
         return ORBIS_KERNEL_ERROR_ESRCH;
     }
     *addrp = module->FindByName(symbol);
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    if (std::getenv("EXECUTOR_LIGHT_ORACLE") != nullptr || trace_late_module) {
+        static std::atomic_int result_trace_budget{512};
+        if (result_trace_budget.fetch_sub(1, std::memory_order_relaxed) > 0) {
+            __android_log_print(
+                ANDROID_LOG_INFO, "LSX4Native",
+                "[EXECUTOR_LIVE_DLSYM_RESULT] handle=0x%x module=%s symbol=%s addr=%p status=%s",
+                handle, module->file.string().c_str(), symbol ? symbol : "<null>", *addrp,
+                *addrp != nullptr ? "resolved" : "missing");
+        }
+    }
+#endif
     if (*addrp == nullptr) {
         return ORBIS_KERNEL_ERROR_ESRCH;
     }
@@ -743,7 +788,7 @@ u32 PS4_SYSV_ABI posix_getuid() {
 }
 
 s32 PS4_SYSV_ABI exit(s32 status) {
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     __android_log_print(ANDROID_LOG_WARN, "LSX4Native",
                         "[EXECUTOR_GUEST_EXIT_HLE] status=%d pthreadExit=%d",
                         status, std::getenv("EXECUTOR_ANDROID_GUEST_EXIT_PTHREAD") ? 1 : 0);

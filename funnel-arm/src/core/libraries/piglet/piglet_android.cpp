@@ -5125,7 +5125,7 @@ void* ResolveSymbolByName(const char* name) {
 #define PIGLET_NAME(symbol, function)                                                             \
     if (std::strcmp(name, symbol) == 0) {                                                          \
         return reinterpret_cast<void*>(Core::AeroLib::GetAndroidX64HleStubForNative(               \
-            symbol, reinterpret_cast<u64>(&function)));                                            \
+            symbol, &function));                                                                   \
     }
 
     PIGLET_NAME("eglGetDisplay", EglGetDisplay);
@@ -5227,10 +5227,41 @@ void* ResolveSymbolByName(const char* name) {
 #endif
 
 #ifndef __ANDROID__
+void SetGuestSwapExpected(bool enabled, const char*) {
+    if (enabled) {
+        LOG_WARNING(Core, "Guest GLES swap requested but no host EGL backend is available");
+    }
+}
 void* ResolveSymbolByName(const char*) {
     return nullptr;
 }
 #endif
+
+std::size_t CompiledPigletDlsymHleTargetCount() noexcept {
+#ifdef __ANDROID__
+    return 1;
+#else
+    // ResolveSymbolByName and RegisterLib expose no Piglet targets on this host.
+    return 0;
+#endif
+}
+
+bool PrewarmAndroidPigletDlsymHleTargets(
+    std::size_t* const materialized_count) {
+    if (materialized_count != nullptr) {
+        *materialized_count = 0;
+    }
+#ifdef __ANDROID__
+    if (Core::AeroLib::GetAndroidX64HleStubForNative(
+            "orbisGlSwapBuffers", &OrbisGlSwapBuffers) == 0) {
+        return false;
+    }
+    if (materialized_count != nullptr) {
+        *materialized_count = 1;
+    }
+#endif
+    return true;
+}
 
 void RegisterLib(Core::Loader::SymbolsResolver* sym) {
 #ifdef __ANDROID__

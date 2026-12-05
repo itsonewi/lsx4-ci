@@ -102,6 +102,20 @@ s32 PS4_SYSV_ABI sceFiberRun(OrbisFiber* fiber, u64 arg_on_run_to, u64* arg_on_r
 
 s32 PS4_SYSV_ABI sceFiberSwitch(OrbisFiber* fiber, u64 arg_on_run_to, u64* arg_on_run);
 
+s32 PS4_SYSV_ABI sceFiberRunImpl(OrbisFiber* fiber, void* addr_context, u64 size_context,
+                                 u64 arg_on_run_to, u64* arg_on_return);
+
+s32 PS4_SYSV_ABI sceFiberSwitchImpl(OrbisFiber* fiber, void* addr_context, u64 size_context,
+                                    u64 arg_on_run_to, u64* arg_on_run);
+
+#ifdef __ANDROID__
+s32 PS4_SYSV_ABI TraceFiberRunImpl(OrbisFiber* fiber, void* addr_context, u64 size_context,
+                                   u64 arg_on_run_to, u64* arg_on_return);
+
+s32 PS4_SYSV_ABI TraceFiberSwitchImpl(OrbisFiber* fiber, void* addr_context, u64 size_context,
+                                      u64 arg_on_run_to, u64* arg_on_run);
+#endif
+
 s32 PS4_SYSV_ABI sceFiberGetSelf(OrbisFiber** fiber);
 
 s32 PS4_SYSV_ABI sceFiberReturnToThread(u64 arg_on_return, u64* arg_on_run);

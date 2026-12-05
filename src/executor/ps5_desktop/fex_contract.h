@@ -25,9 +25,9 @@ inline constexpr std::size_t HleGuestStubEmittedSize = 225;
 static_assert(HleGuestStubEmittedSize <= HleGuestStubSize);
 static_assert(CurrentHleGuestStubEmittedSize <= HleGuestStubSize);
 
-
-
-
+// The retiring AArch64 JIT owns the architectural return after ThunkOp.  It
+// therefore requires the original frame-only stub and must not execute FEX's
+// private-return epilogue.
 [[nodiscard]] std::size_t BuildCurrentHleGuestStub(
     std::span<std::uint8_t, HleGuestStubSize> code, std::uint64_t thunk,
     std::span<const std::uint8_t, HleThunkIdentitySize> identity) noexcept;
@@ -55,4 +55,4 @@ struct ExecutableRangeDelta {
     std::span<const Lsx4FexExecutableRangeV5> published,
     std::span<const Lsx4FexExecutableRangeV5> current);
 
-}
+} // namespace Executor::Ps5Fex

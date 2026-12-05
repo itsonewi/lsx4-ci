@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <boost/container/static_vector.hpp>
+#include <boost/container/small_vector.hpp>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <stdexcept>
 #include <string_view>
@@ -21,6 +23,7 @@
 #include "sdl_window.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
+#include "video_core/renderer_vulkan/vk_driver_axis.h"
 #include "video_core/mobile_gpu_optimization.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
 
@@ -72,12 +75,315 @@ static inline void usleep(unsigned) {}
 #include <sys/mman.h>
 #include <unistd.h>
 #include <csignal>
+#if defined(__APPLE__)
+#include <sys/ucontext.h>
+#else
 #include <ucontext.h>
+#endif
+#ifdef __ANDROID__
+#include <fcntl.h>
+#include <sys/syscall.h>
+#endif
+#endif
+
+#ifdef __ANDROID__
+namespace {
+
+PFN_vkCmdPipelineBarrier2 g_a750_barrier_capture_next{};
+std::atomic<unsigned long long> g_a750_barrier_capture_sequence{};
+
+struct A750BufferBarrierCapture {
+    u64 handle{};
+    u64 src_stage{};
+    u64 src_access{};
+    u64 dst_stage{};
+    u64 dst_access{};
+    u64 offset{};
+    u64 size{};
+};
+
+struct A750ImageBarrierCapture {
+    u64 handle{};
+    u64 src_stage{};
+    u64 src_access{};
+    u64 dst_stage{};
+    u64 dst_access{};
+    u64 old_layout{};
+    u64 new_layout{};
+    u64 aspect{};
+    u64 base_mip{};
+    u64 levels{};
+    u64 base_layer{};
+    u64 layers{};
+    u64 reserved{};
+};
+
+struct A750BarrierCapture {
+    u64 magic{};
+    u64 version{};
+    u64 struct_size{};
+    u64 sequence{};
+    u64 committed_sequence{};
+    u64 tid{};
+    u64 caller{};
+    u64 command_buffer{};
+    u64 dependency_flags{};
+    u64 memory_barrier_count{};
+    u64 buffer_barrier_count{};
+    u64 image_barrier_count{};
+    u64 pnext{};
+    u64 anomaly{};
+    u64 captured_buffer_count{};
+    u64 captured_image_count{};
+    std::array<A750BufferBarrierCapture, 4> buffers{};
+    std::array<A750ImageBarrierCapture, 4> images{};
+};
+
+static_assert(sizeof(A750BarrierCapture) == 768);
+A750BarrierCapture* g_a750_barrier_capture{};
+
+unsigned long long VulkanHandleBits(const VkCommandBuffer handle) {
+    return reinterpret_cast<unsigned long long>(handle);
+}
+
+unsigned long long VulkanHandleBits(const VkImage handle) {
+    return reinterpret_cast<unsigned long long>(handle);
+}
+
+unsigned long long VulkanHandleBits(const VkBuffer handle) {
+    return reinterpret_cast<unsigned long long>(handle);
+}
+
+VKAPI_ATTR void VKAPI_CALL ExecutorA750CaptureCmdPipelineBarrier2(
+    VkCommandBuffer command_buffer, const VkDependencyInfo* dependency_info) {
+    constexpr unsigned long long NullDependency = 1ULL << 0;
+    constexpr unsigned long long NullMemoryBarrierArray = 1ULL << 1;
+    constexpr unsigned long long NullBufferBarrierArray = 1ULL << 2;
+    constexpr unsigned long long NullImageBarrierArray = 1ULL << 3;
+    constexpr unsigned long long NullImage = 1ULL << 4;
+    constexpr unsigned long long EmptyAspect = 1ULL << 5;
+    constexpr unsigned long long EmptyLevelRange = 1ULL << 6;
+    constexpr unsigned long long EmptyLayerRange = 1ULL << 7;
+    constexpr unsigned long long UndefinedNewLayout = 1ULL << 8;
+    constexpr unsigned long long SourceAccessWithoutStage = 1ULL << 9;
+    constexpr unsigned long long DestinationAccessWithoutStage = 1ULL << 10;
+    constexpr unsigned long long NullBuffer = 1ULL << 11;
+    constexpr unsigned long long EmptyBufferRange = 1ULL << 12;
+
+    const unsigned long long sequence =
+        g_a750_barrier_capture_sequence.fetch_add(1, std::memory_order_relaxed) + 1;
+    unsigned long long anomaly = 0;
+    if (dependency_info == nullptr) {
+        anomaly |= NullDependency;
+    } else {
+        if (dependency_info->memoryBarrierCount != 0 &&
+            dependency_info->pMemoryBarriers == nullptr) {
+            anomaly |= NullMemoryBarrierArray;
+        }
+        if (dependency_info->bufferMemoryBarrierCount != 0 &&
+            dependency_info->pBufferMemoryBarriers == nullptr) {
+            anomaly |= NullBufferBarrierArray;
+        }
+        if (dependency_info->imageMemoryBarrierCount != 0 &&
+            dependency_info->pImageMemoryBarriers == nullptr) {
+            anomaly |= NullImageBarrierArray;
+        }
+        if (dependency_info->pMemoryBarriers != nullptr) {
+            for (u32 index = 0; index < dependency_info->memoryBarrierCount; ++index) {
+                const VkMemoryBarrier2& barrier = dependency_info->pMemoryBarriers[index];
+                if (barrier.srcAccessMask != 0 && barrier.srcStageMask == 0) {
+                    anomaly |= SourceAccessWithoutStage;
+                }
+                if (barrier.dstAccessMask != 0 && barrier.dstStageMask == 0) {
+                    anomaly |= DestinationAccessWithoutStage;
+                }
+            }
+        }
+        if (dependency_info->pBufferMemoryBarriers != nullptr) {
+            for (u32 index = 0; index < dependency_info->bufferMemoryBarrierCount; ++index) {
+                const VkBufferMemoryBarrier2& barrier =
+                    dependency_info->pBufferMemoryBarriers[index];
+                if (barrier.buffer == VK_NULL_HANDLE) {
+                    anomaly |= NullBuffer;
+                }
+                if (barrier.size == 0) {
+                    anomaly |= EmptyBufferRange;
+                }
+                if (barrier.srcAccessMask != 0 && barrier.srcStageMask == 0) {
+                    anomaly |= SourceAccessWithoutStage;
+                }
+                if (barrier.dstAccessMask != 0 && barrier.dstStageMask == 0) {
+                    anomaly |= DestinationAccessWithoutStage;
+                }
+            }
+        }
+        if (dependency_info->pImageMemoryBarriers != nullptr) {
+            for (u32 index = 0; index < dependency_info->imageMemoryBarrierCount; ++index) {
+                const VkImageMemoryBarrier2& barrier =
+                    dependency_info->pImageMemoryBarriers[index];
+                if (barrier.image == VK_NULL_HANDLE) {
+                    anomaly |= NullImage;
+                }
+                if (barrier.subresourceRange.aspectMask == 0) {
+                    anomaly |= EmptyAspect;
+                }
+                if (barrier.subresourceRange.levelCount == 0) {
+                    anomaly |= EmptyLevelRange;
+                }
+                if (barrier.subresourceRange.layerCount == 0) {
+                    anomaly |= EmptyLayerRange;
+                }
+                if (barrier.newLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
+                    anomaly |= UndefinedNewLayout;
+                }
+                if (barrier.srcAccessMask != 0 && barrier.srcStageMask == 0) {
+                    anomaly |= SourceAccessWithoutStage;
+                }
+                if (barrier.dstAccessMask != 0 && barrier.dstStageMask == 0) {
+                    anomaly |= DestinationAccessWithoutStage;
+                }
+            }
+        }
+    }
+
+    if (g_a750_barrier_capture != nullptr) {
+        A750BarrierCapture capture{
+            .magic = 0x4C53583441373530ULL,
+            .version = 1,
+            .struct_size = sizeof(A750BarrierCapture),
+            .sequence = sequence,
+            .committed_sequence = 0,
+            .tid = static_cast<u64>(::syscall(SYS_gettid)),
+            .caller = reinterpret_cast<u64>(__builtin_return_address(0)),
+            .command_buffer = VulkanHandleBits(command_buffer),
+            .dependency_flags = dependency_info ? dependency_info->dependencyFlags : 0,
+            .memory_barrier_count = dependency_info ? dependency_info->memoryBarrierCount : 0,
+            .buffer_barrier_count = dependency_info ? dependency_info->bufferMemoryBarrierCount : 0,
+            .image_barrier_count = dependency_info ? dependency_info->imageMemoryBarrierCount : 0,
+            .pnext = reinterpret_cast<u64>(dependency_info ? dependency_info->pNext : nullptr),
+            .anomaly = anomaly,
+            .captured_buffer_count =
+                dependency_info ? std::min<u32>(dependency_info->bufferMemoryBarrierCount, 4) : 0,
+            .captured_image_count =
+                dependency_info ? std::min<u32>(dependency_info->imageMemoryBarrierCount, 4) : 0,
+        };
+        if (dependency_info != nullptr && dependency_info->pBufferMemoryBarriers != nullptr) {
+            for (u32 index = 0; index < capture.captured_buffer_count; ++index) {
+                const VkBufferMemoryBarrier2& barrier =
+                    dependency_info->pBufferMemoryBarriers[index];
+                capture.buffers[index] = {
+                    .handle = VulkanHandleBits(barrier.buffer),
+                    .src_stage = barrier.srcStageMask,
+                    .src_access = barrier.srcAccessMask,
+                    .dst_stage = barrier.dstStageMask,
+                    .dst_access = barrier.dstAccessMask,
+                    .offset = barrier.offset,
+                    .size = barrier.size,
+                };
+            }
+        }
+        if (dependency_info != nullptr && dependency_info->pImageMemoryBarriers != nullptr) {
+            for (u32 index = 0; index < capture.captured_image_count; ++index) {
+                const VkImageMemoryBarrier2& barrier =
+                    dependency_info->pImageMemoryBarriers[index];
+                capture.images[index] = {
+                    .handle = VulkanHandleBits(barrier.image),
+                    .src_stage = barrier.srcStageMask,
+                    .src_access = barrier.srcAccessMask,
+                    .dst_stage = barrier.dstStageMask,
+                    .dst_access = barrier.dstAccessMask,
+                    .old_layout = static_cast<u64>(barrier.oldLayout),
+                    .new_layout = static_cast<u64>(barrier.newLayout),
+                    .aspect = barrier.subresourceRange.aspectMask,
+                    .base_mip = barrier.subresourceRange.baseMipLevel,
+                    .levels = barrier.subresourceRange.levelCount,
+                    .base_layer = barrier.subresourceRange.baseArrayLayer,
+                    .layers = barrier.subresourceRange.layerCount,
+                };
+            }
+        }
+        *g_a750_barrier_capture = capture;
+        std::atomic_thread_fence(std::memory_order_release);
+        g_a750_barrier_capture->committed_sequence = sequence;
+    }
+    if (anomaly != 0) {
+        __android_log_print(
+            ANDROID_LOG_ERROR, "LSX4Native",
+            "[EXECUTOR_A750_VK_BARRIER_ANOMALY] sequence=%llu caller=%p anomaly=0x%llx "
+            "memory=%u buffer=%u image=%u",
+            sequence, __builtin_return_address(0), anomaly,
+            dependency_info ? dependency_info->memoryBarrierCount : 0,
+            dependency_info ? dependency_info->bufferMemoryBarrierCount : 0,
+            dependency_info ? dependency_info->imageMemoryBarrierCount : 0);
+    }
+
+    if (g_a750_barrier_capture_next != nullptr) {
+        g_a750_barrier_capture_next(command_buffer, dependency_info);
+    }
+}
+
+bool InstallA750BarrierCapture(PFN_vkCmdPipelineBarrier2& dispatch,
+                               const std::filesystem::path& output_path) {
+    if (dispatch == nullptr || dispatch == &ExecutorA750CaptureCmdPipelineBarrier2) {
+        return false;
+    }
+    const int fd = ::open(output_path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0 || ::ftruncate(fd, sizeof(A750BarrierCapture)) != 0) {
+        if (fd >= 0) {
+            ::close(fd);
+        }
+        return false;
+    }
+    void* const mapped = ::mmap(nullptr, sizeof(A750BarrierCapture), PROT_READ | PROT_WRITE,
+                                MAP_SHARED, fd, 0);
+    ::close(fd);
+    if (mapped == MAP_FAILED) {
+        return false;
+    }
+    g_a750_barrier_capture = static_cast<A750BarrierCapture*>(mapped);
+    g_a750_barrier_capture_next = dispatch;
+    dispatch = &ExecutorA750CaptureCmdPipelineBarrier2;
+    return true;
+}
+
+} // namespace
 #endif
 
 namespace Vulkan {
 
+vk::DeviceSize Instance::StorageMinAlignment() const {
+    const vk::DeviceSize reported = properties.limits.minStorageBufferOffsetAlignment;
+#ifdef __ANDROID__
+    static const vk::DeviceSize forced = [] {
+        const char* value = std::getenv("EXECUTOR_BISECT_FORCE_SSBO_ALIGNMENT");
+        if (value == nullptr || value[0] == '\0') {
+            return vk::DeviceSize{0};
+        }
+        char* end = nullptr;
+        const unsigned long long parsed = std::strtoull(value, &end, 0);
+        if (end == value || *end != '\0' || parsed < 4 || parsed > 4096 ||
+            (parsed & (parsed - 1)) != 0) {
+            return vk::DeviceSize{0};
+        }
+        return static_cast<vk::DeviceSize>(parsed);
+    }();
+    return std::max(reported, forced);
+#else
+    return reported;
+#endif
+}
+
 namespace {
+
+bool ExecutorVkGpuTimelineRequestedAtDeviceCreation() {
+#ifdef __ANDROID__
+    return std::getenv("EXECUTOR_ANDROID_GPU_TIMELINE") != nullptr ||
+           ::access("/data/data/app.lsx4.android/files/lsx4-home/diag-vk-gpu-timeline",
+                    F_OK) == 0;
+#else
+    return false;
+#endif
+}
 
 bool ExecutorDisableVkRobustness() {
 #ifdef __ANDROID__
@@ -106,6 +412,497 @@ bool ExecutorEnableVkCoarseFragment() {
         const auto user_dir = Common::FS::GetUserPath(Common::FS::PathType::UserDir);
         return std::filesystem::exists(user_dir / "run-vk-coarse-fragment") ||
                std::filesystem::exists(user_dir.parent_path() / "run-vk-coarse-fragment");
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+bool ExecutorA750VmaBlock64Requested() {
+#ifdef __ANDROID__
+    static const bool enabled = [] {
+        const auto user_dir = Common::FS::GetUserPath(Common::FS::PathType::UserDir);
+        constexpr std::string_view marker{"run-sm8650-a750-vma-block64-ab"};
+        return std::filesystem::exists(user_dir / marker) ||
+               std::filesystem::exists(user_dir.parent_path() / marker);
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+bool ExecutorA750TurnipVmaBlock64Requested() {
+#ifdef __ANDROID__
+    static const bool enabled = [] {
+        const auto user_dir = Common::FS::GetUserPath(Common::FS::PathType::UserDir);
+        constexpr std::string_view marker{"run-sm8650-a750-turnip-vma-block64-ab"};
+        return std::filesystem::exists(user_dir / marker) ||
+               std::filesystem::exists(user_dir.parent_path() / marker);
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+bool ExecutorA750TurnipBudgetBaselineRequested() {
+#ifdef __ANDROID__
+    static const bool enabled = [] {
+        const auto user_dir = Common::FS::GetUserPath(Common::FS::PathType::UserDir);
+        constexpr std::string_view marker{
+            "run-sm8650-a750-turnip-budget-baseline-ab"};
+        return std::filesystem::is_regular_file(user_dir / marker) ||
+               std::filesystem::is_regular_file(user_dir.parent_path() / marker);
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+bool ExecutorA750TurnipBoundedResidencyRequested() {
+#ifdef __ANDROID__
+    static const bool enabled = [] {
+        const auto user_dir = Common::FS::GetUserPath(Common::FS::PathType::UserDir);
+        constexpr std::string_view marker{
+            "run-sm8650-a750-turnip-bounded-residency-ab"};
+        return std::filesystem::is_regular_file(user_dir / marker) ||
+               std::filesystem::is_regular_file(user_dir.parent_path() / marker);
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+bool ExecutorA750TurnipSustainedResidencyRequested() {
+#ifdef __ANDROID__
+    static const bool enabled = [] {
+        const auto user_dir = Common::FS::GetUserPath(Common::FS::PathType::UserDir);
+        constexpr std::string_view marker{
+            "run-sm8650-a750-turnip-sustained-residency-drain-ab"};
+        return std::filesystem::is_regular_file(user_dir / marker) ||
+               std::filesystem::is_regular_file(user_dir.parent_path() / marker);
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+bool ExecutorA750TurnipSegmentedSparseBdaRequested() {
+#ifdef __ANDROID__
+    static const bool enabled = [] {
+        const auto user_dir = Common::FS::GetUserPath(Common::FS::PathType::UserDir);
+        constexpr std::string_view marker{
+            "run-sm8650-a750-turnip-bda-segmented-sparse-ab"};
+        return std::filesystem::is_regular_file(user_dir / marker) ||
+               std::filesystem::is_regular_file(user_dir.parent_path() / marker);
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+bool ExecutorA750TurnipFlatSparseBdaRequested() {
+#ifdef __ANDROID__
+    static const bool enabled = [] {
+        const auto user_dir = Common::FS::GetUserPath(Common::FS::PathType::UserDir);
+        constexpr std::string_view marker{
+            "run-sm8650-a750-turnip-bda-flat-sparse-ab"};
+        return std::filesystem::is_regular_file(user_dir / marker) ||
+               std::filesystem::is_regular_file(user_dir.parent_path() / marker);
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+bool ExecutorA750QcomSegmentedSparseBdaRequested() {
+#ifdef __ANDROID__
+    static const bool enabled = [] {
+        const auto user_dir = Common::FS::GetUserPath(Common::FS::PathType::UserDir);
+        constexpr std::string_view marker{
+            "run-sm8650-a750-qcom-bda-segmented-sparse-ab"};
+        return std::filesystem::is_regular_file(user_dir / marker) ||
+               std::filesystem::is_regular_file(user_dir.parent_path() / marker);
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+bool ExecutorA750QcomSingleBoundaryRecordingRequested() {
+#ifdef __ANDROID__
+    static const bool enabled = [] {
+        const auto user_dir = Common::FS::GetUserPath(Common::FS::PathType::UserDir);
+        constexpr std::string_view marker{
+            "run-sm8650-a750-qcom-single-boundary-recording-ab"};
+        return std::filesystem::is_regular_file(user_dir / marker) ||
+               std::filesystem::is_regular_file(user_dir.parent_path() / marker);
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+bool ExecutorA750TurnipSparseUploadReservationRequested() {
+#ifdef __ANDROID__
+    static const bool enabled = [] {
+        const auto user_dir = Common::FS::GetUserPath(Common::FS::PathType::UserDir);
+        constexpr std::string_view marker{
+            "run-sm8650-a750-turnip-sparse-upload-reservation-ab"};
+        return std::filesystem::is_regular_file(user_dir / marker) ||
+               std::filesystem::is_regular_file(user_dir.parent_path() / marker);
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+bool ExecutorA750QcomAllUploadReservationRequested() {
+#ifdef __ANDROID__
+    static const bool enabled = [] {
+        const auto user_dir = Common::FS::GetUserPath(Common::FS::PathType::UserDir);
+        constexpr std::string_view marker{
+            "run-sm8650-a750-qcom-all-upload-reservation-ab"};
+        return std::filesystem::is_regular_file(user_dir / marker) ||
+               std::filesystem::is_regular_file(user_dir.parent_path() / marker);
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+bool ExecutorA750QcomStructuralReuseDisabled() {
+#ifdef __ANDROID__
+    static const bool enabled = [] {
+        const auto user_dir = Common::FS::GetUserPath(Common::FS::PathType::UserDir);
+        constexpr std::string_view marker{
+            "run-sm8650-a750-qcom-disable-structural-reuse-ab"};
+        return std::filesystem::is_regular_file(user_dir / marker) ||
+               std::filesystem::is_regular_file(user_dir.parent_path() / marker);
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+bool ExecutorA750QcomFormattedBufferDeferDisabled() {
+#ifdef __ANDROID__
+    static const bool disabled = [] {
+        const auto user_dir = Common::FS::GetUserPath(Common::FS::PathType::UserDir);
+        constexpr std::string_view marker{
+            "run-sm8650-a750-qcom-disable-formatted-buffer-defer-ab"};
+        return std::filesystem::is_regular_file(user_dir / marker) ||
+               std::filesystem::is_regular_file(user_dir.parent_path() / marker);
+    }();
+    return disabled;
+#else
+    return false;
+#endif
+}
+
+bool ExecutorA750QcomAliasedSharedU64LoweringDisabled() {
+#ifdef __ANDROID__
+    static const bool disabled = [] {
+        const auto user_dir = Common::FS::GetUserPath(Common::FS::PathType::UserDir);
+        constexpr std::string_view marker{
+            "run-sm8650-a750-qcom-disable-aliased-shared-u64-lowering-ab"};
+        return std::filesystem::is_regular_file(user_dir / marker) ||
+               std::filesystem::is_regular_file(user_dir.parent_path() / marker);
+    }();
+    return disabled;
+#else
+    return false;
+#endif
+}
+
+bool ExecutorA750VmaBlock64Disabled() {
+#ifdef __ANDROID__
+    static const bool disabled = [] {
+        const auto user_dir = Common::FS::GetUserPath(Common::FS::PathType::UserDir);
+        constexpr std::string_view legacy_marker{
+            "run-disable-sm8650-a750-vma-block64"};
+        constexpr std::string_view composed_marker{
+            "run-disable-sm8650-a750-turnip-composed-memory"};
+        return std::filesystem::exists(user_dir / legacy_marker) ||
+               std::filesystem::exists(user_dir.parent_path() / legacy_marker) ||
+               std::filesystem::exists(user_dir / composed_marker) ||
+               std::filesystem::exists(user_dir.parent_path() / composed_marker);
+    }();
+    return disabled;
+#else
+    return false;
+#endif
+}
+
+bool ExecutorA750CombinedPressureGcRequested() {
+#ifdef __ANDROID__
+    static const bool enabled = [] {
+        const auto user_dir = Common::FS::GetUserPath(Common::FS::PathType::UserDir);
+        constexpr std::string_view marker{"run-sm8650-a750-combined-pressure-gc"};
+        return std::filesystem::is_regular_file(user_dir / marker) ||
+               std::filesystem::is_regular_file(user_dir.parent_path() / marker);
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+bool ExecutorA750ConservativeImageTransitionStagesRequested() {
+#ifdef __ANDROID__
+    static const bool enabled = [] {
+        const auto user_dir = Common::FS::GetUserPath(Common::FS::PathType::UserDir);
+        constexpr std::string_view marker{
+            "run-sm8650-a750-conservative-image-stages-ab"};
+        return std::filesystem::exists(user_dir / marker) ||
+               std::filesystem::exists(user_dir.parent_path() / marker);
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+bool ExecutorA750BarrierCaptureRequested() {
+#ifdef __ANDROID__
+    static const bool enabled = [] {
+        const auto user_dir = Common::FS::GetUserPath(Common::FS::PathType::UserDir);
+        constexpr std::string_view marker{"run-diagnostic-sm8650-a750-vk-barrier-capture"};
+        return std::filesystem::exists(user_dir / marker) ||
+               std::filesystem::exists(user_dir.parent_path() / marker);
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+bool ExecutorA750ResidencyTelemetryRequested() {
+#ifdef __ANDROID__
+    static const bool enabled = [] {
+        const auto user_dir = Common::FS::GetUserPath(Common::FS::PathType::UserDir);
+        constexpr std::string_view marker{"run-diagnostic-sm8650-a750-residency"};
+        return std::filesystem::is_regular_file(user_dir / marker) ||
+               std::filesystem::is_regular_file(user_dir.parent_path() / marker);
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+bool ExecutorA750DescriptorTopologyRequested() {
+#ifdef __ANDROID__
+    static const bool enabled = [] {
+        const auto user_dir = Common::FS::GetUserPath(Common::FS::PathType::UserDir);
+        constexpr std::string_view marker{
+            "diag-sm8650-a750-descriptor-topology"};
+        return std::filesystem::is_regular_file(user_dir / marker) ||
+               std::filesystem::is_regular_file(user_dir.parent_path() / marker);
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+bool ExecutorA750QcomBoundedDescriptorBatchRequested() {
+#ifdef __ANDROID__
+    static const bool enabled = [] {
+        const auto user_dir = Common::FS::GetUserPath(Common::FS::PathType::UserDir);
+        constexpr std::string_view marker{
+            "run-sm8650-a750-qcom-bounded-descriptor-batch-ab"};
+        return std::filesystem::is_regular_file(user_dir / marker) ||
+               std::filesystem::is_regular_file(user_dir.parent_path() / marker);
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+bool ExecutorA750ImageTopologyRequested() {
+#ifdef __ANDROID__
+    static const bool enabled = [] {
+        const auto user_dir = Common::FS::GetUserPath(Common::FS::PathType::UserDir);
+        constexpr std::string_view marker{"diag-sm8650-a750-image-topology"};
+        return std::filesystem::is_regular_file(user_dir / marker) ||
+               std::filesystem::is_regular_file(user_dir.parent_path() / marker);
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+bool ExecutorA750BoundedImageFormatListRequested() {
+#ifdef __ANDROID__
+    static const bool enabled = [] {
+        const auto user_dir = Common::FS::GetUserPath(Common::FS::PathType::UserDir);
+        constexpr std::string_view marker{
+            "opt-sm8650-a750-bounded-image-format-list"};
+        return std::filesystem::is_regular_file(user_dir / marker) ||
+               std::filesystem::is_regular_file(user_dir.parent_path() / marker);
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+bool ExecutorA750ProtectedGcFastNoopRequested() {
+#ifdef __ANDROID__
+    static const bool enabled = [] {
+        const auto user_dir = Common::FS::GetUserPath(Common::FS::PathType::UserDir);
+        constexpr std::string_view marker{
+            "run-sm8650-a750-d9-protected-gc-fast-noop-ab"};
+        return std::filesystem::is_regular_file(user_dir / marker) ||
+               std::filesystem::is_regular_file(user_dir.parent_path() / marker);
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+bool ExecutorA750NarrowImageFlagsRequested() {
+#ifdef __ANDROID__
+    static const bool enabled = [] {
+        const auto user_dir = Common::FS::GetUserPath(Common::FS::PathType::UserDir);
+        constexpr std::string_view marker{
+            "run-sm8650-a750-turnip-narrow-image-flags-ab"};
+        return std::filesystem::is_regular_file(user_dir / marker) ||
+               std::filesystem::is_regular_file(user_dir.parent_path() / marker);
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+bool ExecutorA750RoleImageUsageRequested() {
+#ifdef __ANDROID__
+    static const bool enabled = [] {
+        const auto user_dir = Common::FS::GetUserPath(Common::FS::PathType::UserDir);
+        constexpr std::string_view marker{
+            "run-sm8650-a750-turnip-role-image-usage-ab"};
+        return std::filesystem::is_regular_file(user_dir / marker) ||
+               std::filesystem::is_regular_file(user_dir.parent_path() / marker);
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+bool ExecutorA750HostMetadataCompactionDisabled() {
+#ifdef __ANDROID__
+    static const bool disabled = [] {
+        const auto user_dir = Common::FS::GetUserPath(Common::FS::PathType::UserDir);
+        constexpr std::string_view marker{
+            "run-disable-sm8650-a750-host-metadata-compaction"};
+        return std::filesystem::is_regular_file(user_dir / marker) ||
+               std::filesystem::is_regular_file(user_dir.parent_path() / marker);
+    }();
+    return disabled;
+#else
+    return false;
+#endif
+}
+
+bool ExecutorA750PresentSourceSubmitSplitRequested() {
+#ifdef __ANDROID__
+    static const bool enabled = [] {
+        const auto user_dir = Common::FS::GetUserPath(Common::FS::PathType::UserDir);
+        constexpr std::string_view marker{
+            "run-diagnostic-sm8650-a750-present-source-submit-split"};
+        return std::filesystem::is_regular_file(user_dir / marker) ||
+               std::filesystem::is_regular_file(user_dir.parent_path() / marker);
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+bool ExecutorA750VideoOutCandidateUidRequested() {
+#ifdef __ANDROID__
+    static const bool enabled = [] {
+        const auto user_dir = Common::FS::GetUserPath(Common::FS::PathType::UserDir);
+        constexpr std::string_view marker{
+            "run-diagnostic-sm8650-a750-videoout-candidate-uid"};
+        return std::filesystem::is_regular_file(user_dir / marker) ||
+               std::filesystem::is_regular_file(user_dir.parent_path() / marker);
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+bool ExecutorA750VideoOutSlot0TrackingRequested() {
+#ifdef __ANDROID__
+    static const bool enabled = [] {
+        const auto user_dir = Common::FS::GetUserPath(Common::FS::PathType::UserDir);
+        constexpr std::string_view marker{
+            "run-diagnostic-sm8650-a750-videoout-slot0-tracking"};
+        return std::filesystem::is_regular_file(user_dir / marker) ||
+               std::filesystem::is_regular_file(user_dir.parent_path() / marker);
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+bool ExecutorA750ExplicitImageSubresourcesRequested() {
+#ifdef __ANDROID__
+    static const bool enabled = [] {
+        const auto user_dir = Common::FS::GetUserPath(Common::FS::PathType::UserDir);
+        constexpr std::string_view marker{"run-sm8650-a750-explicit-image-subresources-ab"};
+        return std::filesystem::exists(user_dir / marker) ||
+               std::filesystem::exists(user_dir.parent_path() / marker);
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+bool ExecutorA750ReadOnlyDepthStencilAccessRequested() {
+#ifdef __ANDROID__
+    static const bool enabled = [] {
+        const auto user_dir = Common::FS::GetUserPath(Common::FS::PathType::UserDir);
+        constexpr std::string_view marker{"run-sm8650-a750-readonly-depth-access-ab"};
+        return std::filesystem::exists(user_dir / marker) ||
+               std::filesystem::exists(user_dir.parent_path() / marker);
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+bool ExecutorA750SplitDepthStencilBarriersRequested() {
+#ifdef __ANDROID__
+    static const bool enabled = [] {
+        const auto user_dir = Common::FS::GetUserPath(Common::FS::PathType::UserDir);
+        constexpr std::string_view marker{
+            "run-sm8650-a750-split-depth-stencil-barriers-ab"};
+        return std::filesystem::exists(user_dir / marker) ||
+               std::filesystem::exists(user_dir.parent_path() / marker);
     }();
     return enabled;
 #else
@@ -177,6 +974,155 @@ std::string GetReadableVersion(u32 version) {
     return fmt::format("{}.{}.{}", VK_VERSION_MAJOR(version), VK_VERSION_MINOR(version),
                        VK_VERSION_PATCH(version));
 }
+
+#if defined(ANDROID) || defined(LSX4_APPLE_RUNTIME)
+VkPipelineStageFlags LegacyStageMask(VkPipelineStageFlags2 mask, bool source,
+                                     bool& conservative) {
+    constexpr VkPipelineStageFlags2 mapped_extended =
+        VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_RESOLVE_BIT |
+        VK_PIPELINE_STAGE_2_BLIT_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT |
+        VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
+        VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
+        VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT;
+    VkPipelineStageFlags legacy = static_cast<VkPipelineStageFlags>(mask & 0xffffffffu);
+    if (mask & (VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_RESOLVE_BIT |
+                VK_PIPELINE_STAGE_2_BLIT_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT)) {
+        legacy |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+    }
+    if (mask & (VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
+                VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT)) {
+        legacy |= VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
+    }
+    if (mask & VK_PIPELINE_STAGE_2_PRE_RASTERIZATION_SHADERS_BIT) {
+        legacy |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+                  VK_PIPELINE_STAGE_TESSELLATION_CONTROL_SHADER_BIT |
+                  VK_PIPELINE_STAGE_TESSELLATION_EVALUATION_SHADER_BIT |
+                  VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT;
+    }
+    if ((mask & ~(VkPipelineStageFlags2{0xffffffffu} | mapped_extended)) != 0) {
+        conservative = true;
+    }
+    if (legacy == 0) {
+        legacy = source ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
+                        : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+    }
+    return legacy;
+}
+
+VkAccessFlags LegacyAccessMask(VkAccessFlags2 mask, bool& conservative) {
+    constexpr VkAccessFlags2 mapped_extended =
+        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+        VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+        VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    VkAccessFlags legacy = static_cast<VkAccessFlags>(mask & 0xffffffffu);
+    if (mask & (VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+                VK_ACCESS_2_SHADER_STORAGE_READ_BIT)) {
+        legacy |= VK_ACCESS_SHADER_READ_BIT;
+    }
+    if (mask & VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT) {
+        legacy |= VK_ACCESS_SHADER_WRITE_BIT;
+    }
+    if ((mask & ~(VkAccessFlags2{0xffffffffu} | mapped_extended)) != 0) {
+        conservative = true;
+    }
+    return legacy;
+}
+
+VKAPI_ATTR void VKAPI_CALL LegacyCmdPipelineBarrier2(
+    VkCommandBuffer command_buffer, const VkDependencyInfo* dependency_info) {
+    boost::container::small_vector<VkMemoryBarrier, 8> memory_barriers;
+    boost::container::small_vector<VkBufferMemoryBarrier, 16> buffer_barriers;
+    boost::container::small_vector<VkImageMemoryBarrier, 16> image_barriers;
+    VkPipelineStageFlags src_stages{};
+    VkPipelineStageFlags dst_stages{};
+    bool conservative = dependency_info->pNext != nullptr;
+
+    memory_barriers.reserve(dependency_info->memoryBarrierCount +
+                            (dependency_info->pNext != nullptr ? 1u : 0u));
+    if (dependency_info->pNext != nullptr && dependency_info->memoryBarrierCount == 0 &&
+        dependency_info->bufferMemoryBarrierCount == 0 &&
+        dependency_info->imageMemoryBarrierCount == 0) {
+        memory_barriers.push_back(VkMemoryBarrier{
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        });
+    }
+    for (u32 i = 0; i < dependency_info->memoryBarrierCount; ++i) {
+        const auto& barrier = dependency_info->pMemoryBarriers[i];
+        conservative |= barrier.pNext != nullptr;
+        src_stages |= LegacyStageMask(barrier.srcStageMask, true, conservative);
+        dst_stages |= LegacyStageMask(barrier.dstStageMask, false, conservative);
+        memory_barriers.push_back(VkMemoryBarrier{
+            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = LegacyAccessMask(barrier.srcAccessMask, conservative),
+            .dstAccessMask = LegacyAccessMask(barrier.dstAccessMask, conservative),
+        });
+    }
+    buffer_barriers.reserve(dependency_info->bufferMemoryBarrierCount);
+    for (u32 i = 0; i < dependency_info->bufferMemoryBarrierCount; ++i) {
+        const auto& barrier = dependency_info->pBufferMemoryBarriers[i];
+        conservative |= barrier.pNext != nullptr;
+        src_stages |= LegacyStageMask(barrier.srcStageMask, true, conservative);
+        dst_stages |= LegacyStageMask(barrier.dstStageMask, false, conservative);
+        buffer_barriers.push_back(VkBufferMemoryBarrier{
+            .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+            .srcAccessMask = LegacyAccessMask(barrier.srcAccessMask, conservative),
+            .dstAccessMask = LegacyAccessMask(barrier.dstAccessMask, conservative),
+            .srcQueueFamilyIndex = barrier.srcQueueFamilyIndex,
+            .dstQueueFamilyIndex = barrier.dstQueueFamilyIndex,
+            .buffer = barrier.buffer,
+            .offset = barrier.offset,
+            .size = barrier.size,
+        });
+    }
+    image_barriers.reserve(dependency_info->imageMemoryBarrierCount);
+    for (u32 i = 0; i < dependency_info->imageMemoryBarrierCount; ++i) {
+        const auto& barrier = dependency_info->pImageMemoryBarriers[i];
+        conservative |= barrier.pNext != nullptr;
+        src_stages |= LegacyStageMask(barrier.srcStageMask, true, conservative);
+        dst_stages |= LegacyStageMask(barrier.dstStageMask, false, conservative);
+        image_barriers.push_back(VkImageMemoryBarrier{
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = LegacyAccessMask(barrier.srcAccessMask, conservative),
+            .dstAccessMask = LegacyAccessMask(barrier.dstAccessMask, conservative),
+            .oldLayout = barrier.oldLayout,
+            .newLayout = barrier.newLayout,
+            .srcQueueFamilyIndex = barrier.srcQueueFamilyIndex,
+            .dstQueueFamilyIndex = barrier.dstQueueFamilyIndex,
+            .image = barrier.image,
+            .subresourceRange = barrier.subresourceRange,
+        });
+    }
+    if (conservative) {
+        src_stages = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        dst_stages = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        constexpr VkAccessFlags full_memory =
+            VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        for (auto& barrier : memory_barriers) {
+            barrier.srcAccessMask = full_memory;
+            barrier.dstAccessMask = full_memory;
+        }
+        for (auto& barrier : buffer_barriers) {
+            barrier.srcAccessMask = full_memory;
+            barrier.dstAccessMask = full_memory;
+        }
+        for (auto& barrier : image_barriers) {
+            barrier.srcAccessMask = full_memory;
+            barrier.dstAccessMask = full_memory;
+        }
+    }
+    if (src_stages == 0) {
+        src_stages = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+    }
+    if (dst_stages == 0) {
+        dst_stages = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+    }
+    VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdPipelineBarrier(
+        command_buffer, src_stages, dst_stages, dependency_info->dependencyFlags,
+        static_cast<u32>(memory_barriers.size()), memory_barriers.data(),
+        static_cast<u32>(buffer_barriers.size()), buffer_barriers.data(),
+        static_cast<u32>(image_barriers.size()), image_barriers.data());
+}
+#endif
 
 }
 
@@ -270,7 +1216,7 @@ Instance::Instance(Frontend::WindowSDL& window, s32 physical_device_index,
     properties = physical_device.getProperties();
     memory_properties = physical_device.getMemoryProperties();
     CollectDeviceParameters();
-#if defined(ANDROID)
+#if defined(ANDROID) || defined(LSX4_APPLE_RUNTIME)
     if (properties.apiVersion < TargetVulkanApiVersion) {
         LOG_WARNING(Render_Vulkan,
                   "EXECUTOR_VULKAN_WSI phase=device_api_compat "
@@ -285,7 +1231,7 @@ Instance::Instance(Frontend::WindowSDL& window, s32 physical_device_index,
                VK_VERSION_MAJOR(properties.apiVersion), VK_VERSION_MINOR(properties.apiVersion));
 #endif
 
-#if defined(ANDROID)
+#if defined(ANDROID) || defined(LSX4_APPLE_RUNTIME)
     if (!CreateDevice()) {
         throw std::runtime_error("Android Vulkan device lacks required upstream renderer features");
     }
@@ -319,6 +1265,7 @@ Instance::Instance(Frontend::WindowSDL& window, s32 physical_device_index,
 }
 
 Instance::~Instance() {
+    VideoCore::SetAndroidMemoryPressureMonitorRequested(false);
     vmaDestroyAllocator(allocator);
 }
 
@@ -344,21 +1291,54 @@ bool Instance::CreateDevice() {
         physical_device
             .getFeatures2<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan11Features,
                           vk::PhysicalDeviceVulkan12Features, vk::PhysicalDeviceVulkan13Features,
-                          vk::PhysicalDeviceRobustness2FeaturesEXT,
-                          vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT,
+                           vk::PhysicalDeviceCustomBorderColorFeaturesEXT,
+                           vk::PhysicalDeviceDepthClipControlFeaturesEXT,
+                           vk::PhysicalDeviceDepthClipEnableFeaturesEXT,
+                           vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR,
+                           vk::PhysicalDeviceLegacyVertexAttributesFeaturesEXT,
+                           vk::PhysicalDeviceProvokingVertexFeaturesEXT,
+                           vk::PhysicalDeviceMaintenance8FeaturesKHR,
+                           vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT,
+                           vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT,
+                           vk::PhysicalDeviceRobustness2FeaturesEXT,
+                           vk::PhysicalDeviceVertexAttributeDivisorFeatures,
+                           vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT,
                           vk::PhysicalDeviceFaultFeaturesEXT,
                           vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT,
                           vk::PhysicalDeviceFragmentShadingRateFeaturesKHR,
                           vk::PhysicalDeviceDynamicRenderingLocalReadFeatures,
                           vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT,
                           vk::PhysicalDevicePortabilitySubsetFeaturesKHR,
-                          vk::PhysicalDeviceShaderAtomicFloat2FeaturesEXT,
-                          vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR,
-                          vk::PhysicalDeviceImage2DViewOf3DFeaturesEXT>();
+                           vk::PhysicalDeviceShaderAtomicFloat2FeaturesEXT,
+                           vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR,
+                          vk::PhysicalDeviceImage2DViewOf3DFeaturesEXT,
+                          vk::PhysicalDeviceMultisampledRenderToSingleSampledFeaturesEXT>();
     features = feature_chain.get().features;
     const auto vertex_input_dynamic_state_features =
         feature_chain.get<vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT>();
-
+    const auto vertex_attribute_divisor_features =
+        feature_chain.get<vk::PhysicalDeviceVertexAttributeDivisorFeatures>();
+    const auto custom_border_color_features =
+        feature_chain.get<vk::PhysicalDeviceCustomBorderColorFeaturesEXT>();
+    const auto depth_clip_control_features =
+        feature_chain.get<vk::PhysicalDeviceDepthClipControlFeaturesEXT>();
+    const auto depth_clip_enable_features =
+        feature_chain.get<vk::PhysicalDeviceDepthClipEnableFeaturesEXT>();
+    const auto fragment_shader_barycentric_features =
+        feature_chain.get<vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR>();
+    const auto legacy_vertex_attributes_features =
+        feature_chain.get<vk::PhysicalDeviceLegacyVertexAttributesFeaturesEXT>();
+    const auto provoking_vertex_features =
+        feature_chain.get<vk::PhysicalDeviceProvokingVertexFeaturesEXT>();
+    const auto maintenance_8_features =
+        feature_chain.get<vk::PhysicalDeviceMaintenance8FeaturesKHR>();
+    const auto attachment_feedback_loop_layout_features =
+        feature_chain.get<vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT>();
+    const auto attachment_feedback_loop_dynamic_state_features =
+        feature_chain.get<vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT>();
+    const auto multisampled_render_to_single_sampled_features =
+        feature_chain
+            .get<vk::PhysicalDeviceMultisampledRenderToSingleSampledFeaturesEXT>();
     const vk::StructureChain properties_chain = physical_device.getProperties2<
         vk::PhysicalDeviceProperties2, vk::PhysicalDeviceVulkan11Properties,
         vk::PhysicalDeviceVulkan12Properties, vk::PhysicalDeviceVulkan13Properties,
@@ -391,22 +1371,44 @@ bool Instance::CreateDevice() {
     };
 
     ASSERT(add_extension(VK_KHR_SWAPCHAIN_EXTENSION_NAME));
-    ASSERT(add_extension(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME));
-    ASSERT(add_extension(VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME));
+    const bool push_descriptors = add_extension(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
+    const bool vertex_attribute_divisor =
+        add_extension(VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME);
+    if (!push_descriptors) {
+        push_descriptor_props.maxPushDescriptors = 0;
+    }
 
-#if defined(ANDROID)
     const bool promoted_12 = properties.apiVersion >= VK_API_VERSION_1_2;
     const bool promoted_13 = properties.apiVersion >= VK_API_VERSION_1_3;
-    const bool timeline_semaphore_extension =
-        promoted_12 || add_extension(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
-    const bool buffer_device_address_extension =
-        promoted_12 || add_extension(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
-    const bool dynamic_rendering_extension =
-        promoted_13 || add_extension(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
-    const bool synchronization2_extension =
-        promoted_13 || add_extension(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
-    const bool maintenance4_extension =
-        promoted_13 || add_extension(VK_KHR_MAINTENANCE_4_EXTENSION_NAME);
+    bool timeline_semaphore_khr{};
+    bool buffer_device_address_khr{};
+    bool dynamic_rendering_khr{};
+    bool synchronization2_khr{};
+    bool maintenance4_khr{};
+#if defined(ANDROID) || defined(LSX4_APPLE_RUNTIME)
+    if (!promoted_12) {
+        const auto& queried_vk12 =
+            feature_chain.get<vk::PhysicalDeviceVulkan12Features>();
+        if (queried_vk12.storageBuffer8BitAccess ||
+            queried_vk12.uniformAndStorageBuffer8BitAccess ||
+            queried_vk12.storagePushConstant8) {
+            add_extension(VK_KHR_8BIT_STORAGE_EXTENSION_NAME);
+        }
+        if (queried_vk12.shaderFloat16 || queried_vk12.shaderInt8) {
+            add_extension(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME);
+        }
+        add_extension(VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME);
+    }
+    timeline_semaphore_khr =
+        !promoted_12 && add_extension(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
+    buffer_device_address_khr =
+        !promoted_12 && add_extension(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
+    dynamic_rendering_khr =
+        !promoted_13 && add_extension(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
+    synchronization2_khr =
+        !promoted_13 && add_extension(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
+    maintenance4_khr =
+        !promoted_13 && add_extension(VK_KHR_MAINTENANCE_4_EXTENSION_NAME);
     const bool pipeline_creation_cache_control_extension =
         promoted_13 ||
         add_extension(VK_EXT_PIPELINE_CREATION_CACHE_CONTROL_EXTENSION_NAME);
@@ -416,7 +1418,8 @@ bool Instance::CreateDevice() {
             .pipelineCreationCacheControl;
 #endif
 
-    maintenance_8 = add_extension(VK_KHR_MAINTENANCE_8_EXTENSION_NAME);
+    maintenance_8 = add_extension(VK_KHR_MAINTENANCE_8_EXTENSION_NAME) &&
+                    maintenance_8_features.maintenance8;
     attachment_feedback_loop = add_extension(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME);
     if (attachment_feedback_loop) {
         attachment_feedback_loop =
@@ -425,6 +1428,10 @@ bool Instance::CreateDevice() {
             enabled_extensions.pop_back();
         }
     }
+    attachment_feedback_loop =
+        attachment_feedback_loop &&
+        attachment_feedback_loop_layout_features.attachmentFeedbackLoopLayout &&
+        attachment_feedback_loop_dynamic_state_features.attachmentFeedbackLoopDynamicState;
     dynamic_rendering_local_read =
         add_extension(VK_KHR_DYNAMIC_RENDERING_LOCAL_READ_EXTENSION_NAME);
     if (dynamic_rendering_local_read) {
@@ -523,12 +1530,23 @@ bool Instance::CreateDevice() {
              device_fault_features.deviceFaultVendorBinary);
     device_fault = device_fault_features.deviceFault &&
                    add_extension(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
-    custom_border_color = add_extension(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
-    depth_clip_control = add_extension(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME);
-    depth_clip_enable = add_extension(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME);
+    custom_border_color = add_extension(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME) &&
+                          custom_border_color_features.customBorderColors &&
+                          custom_border_color_features.customBorderColorWithoutFormat;
+    depth_clip_control = add_extension(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME) &&
+                         depth_clip_control_features.depthClipControl;
+    depth_clip_enable = add_extension(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME) &&
+                        depth_clip_enable_features.depthClipEnable;
     vertex_input_dynamic_state =
         vertex_input_dynamic_state_features.vertexInputDynamicState &&
         add_extension(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
+#ifdef __ANDROID__
+    const bool executor_disable_dynamic_vertex_input =
+        std::getenv("EXECUTOR_BISECT_DISABLE_DYNAMIC_VERTEX_INPUT") != nullptr;
+    if (executor_disable_dynamic_vertex_input) {
+        vertex_input_dynamic_state = false;
+    }
+#endif
     list_restart = add_extension(VK_EXT_PRIMITIVE_TOPOLOGY_LIST_RESTART_EXTENSION_NAME);
     if (list_restart) {
         list_restart_features =
@@ -542,16 +1560,35 @@ bool Instance::CreateDevice() {
         add_extension(VK_AMD_SHADER_EXPLICIT_VERTEX_PARAMETER_EXTENSION_NAME);
     if (!amd_shader_explicit_vertex_parameter) {
         fragment_shader_barycentric =
-            add_extension(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
+            add_extension(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME) &&
+            fragment_shader_barycentric_features.fragmentShaderBarycentric;
     }
-    legacy_vertex_attributes = add_extension(VK_EXT_LEGACY_VERTEX_ATTRIBUTES_EXTENSION_NAME);
-    provoking_vertex = add_extension(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME);
+    legacy_vertex_attributes = add_extension(VK_EXT_LEGACY_VERTEX_ATTRIBUTES_EXTENSION_NAME) &&
+                               legacy_vertex_attributes_features.legacyVertexAttributes;
+#ifdef __ANDROID__
+    const bool executor_disable_legacy_vertex_attributes =
+        std::getenv("EXECUTOR_BISECT_DISABLE_LEGACY_VERTEX_ATTRIBUTES") != nullptr;
+    if (executor_disable_legacy_vertex_attributes) {
+        legacy_vertex_attributes = false;
+    }
+    __android_log_print(
+        ANDROID_LOG_INFO, "LSX4Native",
+        "[EXECUTOR_VK_VERTEX_INPUT_ROUTE] dynamic=%u legacy=%u forcedStatic=%u forcedNoLegacy=%u",
+        vertex_input_dynamic_state ? 1u : 0u, legacy_vertex_attributes ? 1u : 0u,
+        executor_disable_dynamic_vertex_input ? 1u : 0u,
+        executor_disable_legacy_vertex_attributes ? 1u : 0u);
+#endif
+    provoking_vertex = add_extension(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME) &&
+                       provoking_vertex_features.provokingVertexLast;
     shader_stencil_export = add_extension(VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME);
     image_load_store_lod = add_extension(VK_AMD_SHADER_IMAGE_LOAD_STORE_LOD_EXTENSION_NAME);
     amd_gcn_shader = add_extension(VK_AMD_GCN_SHADER_EXTENSION_NAME);
     amd_shader_trinary_minmax = add_extension(VK_AMD_SHADER_TRINARY_MINMAX_EXTENSION_NAME);
     nv_framebuffer_mixed_samples = add_extension(VK_NV_FRAMEBUFFER_MIXED_SAMPLES_EXTENSION_NAME);
     amd_mixed_attachment_samples = add_extension(VK_AMD_MIXED_ATTACHMENT_SAMPLES_EXTENSION_NAME);
+    const bool multisampled_render_to_single_sampled =
+        multisampled_render_to_single_sampled_features.multisampledRenderToSingleSampled &&
+        add_extension(VK_EXT_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_EXTENSION_NAME);
     shader_atomic_float = add_extension(VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME);
     shader_atomic_float2 = add_extension(VK_EXT_SHADER_ATOMIC_FLOAT_2_EXTENSION_NAME);
     if (shader_atomic_float2) {
@@ -585,8 +1622,9 @@ bool Instance::CreateDevice() {
         LOG_INFO(Render_Vulkan, "- sampler2DViewOf3D: {}",
                  image_2d_view_of_3d_features.sampler2DViewOf3D);
     }
-    const bool calibrated_timestamps =
-        TRACY_GPU_ENABLED ? add_extension(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) : false;
+    calibrated_timestamps =
+        (TRACY_GPU_ENABLED || ExecutorVkGpuTimelineRequestedAtDeviceCreation()) &&
+        add_extension(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
 
 #ifdef __APPLE__
     portability_subset = add_extension(VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME);
@@ -616,6 +1654,9 @@ bool Instance::CreateDevice() {
         LOG_CRITICAL(Render_Vulkan, "Unable to find graphics and/or present queues.");
         return false;
     }
+    graphics_queue_supports_sparse =
+        (family_properties[queue_family_index].queueFlags &
+         vk::QueueFlagBits::eSparseBinding) != vk::QueueFlags{};
 
     static constexpr std::array queue_priorities = {1.0f};
     const vk::DeviceQueueCreateInfo queue_info = {
@@ -627,11 +1668,649 @@ bool Instance::CreateDevice() {
     const auto vk11_features = feature_chain.get<vk::PhysicalDeviceVulkan11Features>();
     vk12_features = feature_chain.get<vk::PhysicalDeviceVulkan12Features>();
     vk13_features = feature_chain.get<vk::PhysicalDeviceVulkan13Features>();
-#if !defined(ANDROID)
+    capability_profile.api_version = properties.apiVersion;
+    capability_profile.spirv_version = SpirvVersionForVulkan(properties.apiVersion);
+#if defined(ANDROID) || defined(LSX4_APPLE_RUNTIME)
+    constexpr CapabilityRoute timeline_fallback = CapabilityRoute::Legacy;
+    constexpr CapabilityRoute bda_fallback = CapabilityRoute::Legacy;
+#else
+    constexpr CapabilityRoute timeline_fallback = CapabilityRoute::Unavailable;
+    constexpr CapabilityRoute bda_fallback = CapabilityRoute::Unavailable;
+#endif
+    capability_profile.timeline_semaphore = SelectPromotedRoute(
+        properties.apiVersion, VK_API_VERSION_1_2, timeline_semaphore_khr,
+        vk12_features.timelineSemaphore, timeline_fallback);
+    capability_profile.buffer_device_address = SelectPromotedRoute(
+        properties.apiVersion, VK_API_VERSION_1_2, buffer_device_address_khr,
+        vk12_features.bufferDeviceAddress, bda_fallback);
+    capability_profile.dynamic_rendering = SelectPromotedRoute(
+        properties.apiVersion, VK_API_VERSION_1_3, dynamic_rendering_khr,
+        vk13_features.dynamicRendering, CapabilityRoute::Legacy);
+    capability_profile.synchronization2 = SelectPromotedRoute(
+        properties.apiVersion, VK_API_VERSION_1_3, synchronization2_khr,
+        vk13_features.synchronization2, CapabilityRoute::Legacy);
+    capability_profile.maintenance4 = SelectPromotedRoute(
+        properties.apiVersion, VK_API_VERSION_1_3, maintenance4_khr,
+        vk13_features.maintenance4, CapabilityRoute::Legacy);
+    capability_profile.push_descriptors =
+        push_descriptors && push_descriptor_props.maxPushDescriptors != 0
+            ? CapabilityRoute::KhrExtension
+            : CapabilityRoute::Legacy;
+    capability_profile.vertex_attribute_divisor =
+        vertex_attribute_divisor &&
+        vertex_attribute_divisor_features.vertexAttributeInstanceRateDivisor;
+    capability_profile.dynamic_rendering_local_read =
+        dynamic_rendering_local_read && IsDynamicRenderingSupported();
+    dynamic_rendering_local_read = capability_profile.dynamic_rendering_local_read;
+    capability_profile.fragment_shading_rate = fragment_shading_rate;
+    capability_profile.extended_dynamic_state3 = dynamic_state_3;
+    capability_profile.robustness2 = robustness2;
+    capability_profile.memory_budget = supports_memory_budget;
+    capability_profile.shader_float16 = vk12_features.shaderFloat16;
+    capability_profile.multisampled_render_to_single_sampled =
+        multisampled_render_to_single_sampled;
+    const MobileDriverFamily reported_mobile_driver_family =
+        driver_id == vk::DriverId::eArmProprietary
+            ? MobileDriverFamily::ArmProprietary
+            : driver_id == vk::DriverId::eQualcommProprietary
+            ? MobileDriverFamily::QualcommProprietary
+            : driver_id == vk::DriverId::eMesaTurnip
+            ? MobileDriverFamily::MesaTurnip
+#if defined(LSX4_APPLE_RUNTIME)
+            : driver_id == vk::DriverId::eMoltenvk
+            ? MobileDriverFamily::MoltenVk
+#endif
+            : MobileDriverFamily::Unknown;
+    const MobileDriverFamily mobile_driver_family =
+        ResolveMobileDriverFamily(reported_mobile_driver_family, properties.vendorID);
+    capability_profile.preferred_spatial_upscaler =
+        PreferredSpatialUpscalerForFamily(mobile_driver_family);
+    capability_profile.driver_version = properties.driverVersion;
+    capability_profile.reported_mobile_driver_family = reported_mobile_driver_family;
+    capability_profile.mobile_driver_family = mobile_driver_family;
+    capability_profile.mobile_gpu_model =
+        ResolveMobileGpuModel(properties.vendorID, properties.deviceID);
+    capability_profile.mobile_gpu_generation =
+        ResolveMobileGpuGeneration(capability_profile.mobile_gpu_model);
+    capability_profile.gpu_compatibility_route = ResolveGpuCompatibilityRoute(
+        reported_mobile_driver_family, properties.vendorID, properties.deviceID);
+    capability_profile.pipeline_warmup =
+        ResolvePipelineWarmupPolicy(reported_mobile_driver_family);
+    capability_profile.imgui_upload =
+        ResolveImGuiUploadPolicy(reported_mobile_driver_family);
+#if defined(LSX4_APPLE_RUNTIME)
+    // UIKit/AppKit hosts use the same completed-upload retirement contract
+    // as the Android metadata compaction route, without enabling GPU quirks.
+    capability_profile.imgui_upload.release_font_cpu_pixels = true;
+#endif
+    const bool a750_qcom_single_boundary_recording_requested =
+        ExecutorA750QcomSingleBoundaryRecordingRequested();
+    capability_profile.command_submission = ResolveCommandSubmissionPolicy(
+        capability_profile.gpu_compatibility_route,
+        a750_qcom_single_boundary_recording_requested);
+    capability_profile.exact_proprietary_adreno750 =
+        capability_profile.gpu_compatibility_route ==
+        GpuCompatibilityRoute::Adreno750QualcommProprietary;
+    capability_profile.exact_proprietary_adreno840 =
+        capability_profile.gpu_compatibility_route ==
+        GpuCompatibilityRoute::Adreno840QualcommProprietary;
+    capability_profile.exact_mesa_turnip_adreno750 =
+        capability_profile.gpu_compatibility_route ==
+        GpuCompatibilityRoute::Adreno750MesaTurnip;
+    capability_profile.exact_mesa_turnip_adreno840 =
+        capability_profile.gpu_compatibility_route ==
+        GpuCompatibilityRoute::Adreno840MesaTurnip;
+    const std::string effective_driver_package_sha =
+        DriverAxis::EffectivePackageSha256();
+    capability_profile.mobile_driver_build = ResolveMobileDriverBuild(
+        reported_mobile_driver_family, properties.vendorID, properties.deviceID,
+        properties.driverVersion, effective_driver_package_sha);
+    capability_profile.exact_mesa_turnip_a750_d9_lineage =
+        capability_profile.exact_mesa_turnip_adreno750 &&
+        IsMesaTurnipA750D9LineageBuild(capability_profile.mobile_driver_build);
+    const bool a750_qcom_bounded_descriptor_batch_requested =
+        ExecutorA750QcomBoundedDescriptorBatchRequested();
+    capability_profile.descriptor_binding = ResolveDescriptorBindingPolicy(
+        capability_profile.gpu_compatibility_route,
+        capability_profile.mobile_driver_build,
+        a750_qcom_bounded_descriptor_batch_requested);
+    const bool candidate_a750_turnip_memory_policy_build =
+        HasCandidateA750TurnipComposedMemoryPolicy(
+            capability_profile.mobile_driver_build);
+    const bool product_default_a750_turnip_memory_policy =
+        HasProductDefaultA750TurnipComposedMemoryPolicy(
+            capability_profile.mobile_driver_build);
+    const bool validated_a750_turnip_memory_policy_disabled =
+        ExecutorA750VmaBlock64Disabled();
+    const bool a750_turnip_budget_baseline_requested =
+        ExecutorA750TurnipBudgetBaselineRequested();
+    const bool a750_turnip_sparse_upload_reservation_requested =
+        ExecutorA750TurnipSparseUploadReservationRequested();
+    const bool a750_turnip_bounded_residency_requested =
+        ExecutorA750TurnipBoundedResidencyRequested();
+    const bool a750_turnip_sustained_residency_requested =
+        ExecutorA750TurnipSustainedResidencyRequested();
+    const bool a750_qcom_all_upload_reservation_requested =
+        ExecutorA750QcomAllUploadReservationRequested();
+    capability_profile.memory_policy = ResolveMobileMemoryPolicy(
+        reported_mobile_driver_family, properties.vendorID, properties.deviceID,
+        capability_profile.mobile_driver_build,
+        a750_turnip_budget_baseline_requested,
+        validated_a750_turnip_memory_policy_disabled,
+        a750_turnip_sparse_upload_reservation_requested,
+        a750_turnip_bounded_residency_requested,
+        a750_turnip_sustained_residency_requested,
+        a750_qcom_all_upload_reservation_requested);
+
+#if defined(LSX4_APPLE_RUNTIME)
+    const auto* exact_upload_option = std::getenv("LSX4_APPLE_EXACT_DIRTY_UPLOAD");
+    const bool exact_upload_requested = exact_upload_option &&
+        std::strcmp(exact_upload_option, "1") == 0 &&
+        reported_mobile_driver_family == MobileDriverFamily::MoltenVk;
+    capability_profile.memory_policy = ApplyExactDirtyUploadDiagnostic(
+        capability_profile.memory_policy, exact_upload_requested);
+    if (exact_upload_requested) {
+        std::fprintf(stderr, "[APPLE_EXACT_DIRTY_UPLOAD_POLICY] route=moltenvk mode=exact-dirty-ranges scope=all-cpu-dirty-uploads ownershipTransactionUnchanged=1\n");
+    }
+#endif
+
+    const bool a750_turnip_segmented_sparse_bda_requested =
+        ExecutorA750TurnipSegmentedSparseBdaRequested();
+    const bool a750_turnip_flat_sparse_bda_requested =
+        ExecutorA750TurnipFlatSparseBdaRequested();
+    const bool a750_qcom_segmented_sparse_bda_requested =
+        ExecutorA750QcomSegmentedSparseBdaRequested();
+    capability_profile.memory_policy.bda_page_table = ResolveBdaPageTablePolicy(
+        reported_mobile_driver_family, properties.vendorID, properties.deviceID,
+        capability_profile.mobile_driver_build,
+        a750_turnip_segmented_sparse_bda_requested,
+        a750_qcom_segmented_sparse_bda_requested,
+        validated_a750_turnip_memory_policy_disabled,
+        IsSparseBufferResidencySupported(), properties.limits.maxStorageBufferRange,
+        a750_turnip_flat_sparse_bda_requested);
+    const bool a750_combined_pressure_gc_requested =
+        ExecutorA750CombinedPressureGcRequested();
+    capability_profile.aggregate_memory_pressure =
+        ResolveAggregateMemoryPressurePolicy(
+            capability_profile.gpu_compatibility_route,
+            CanReportMemoryUsage(),
+            capability_profile.memory_policy.residency_retirement,
+            a750_combined_pressure_gc_requested);
+    // Android process PSS/graphics/swap is an independent pressure domain from
+    // VK_EXT_memory_budget.  Ask the off-render-thread sampler for every exact
+    // A750 route whose resolved aggregate policy can consume it.  In
+    // particular this includes the marker-gated coordinated-nonblocking
+    // Turnip candidate: the driver heap stayed below its soft limit while the
+    // process reached LMKD.  The typed policy remains false for A840, Mali,
+    // unknown packages and marker-free Turnip, so those paths do not start the
+    // sampler or gain a renderer branch.
+    VideoCore::SetAndroidMemoryPressureMonitorRequested(
+        capability_profile.aggregate_memory_pressure.cache_pressure_active);
+    const bool a750_qcom_structural_reuse_disabled =
+        ExecutorA750QcomStructuralReuseDisabled();
+    capability_profile.graphics_lookup = ResolveGraphicsLookupPolicy(
+        capability_profile.gpu_compatibility_route,
+        a750_qcom_structural_reuse_disabled);
+    // D9 has now completed the same generation-guarded structural-signature
+    // route with the Bloodborne A750 residency fixes enabled.  User-data-only
+    // register traffic cannot change GraphicsStructuralSignature: the guard
+    // still requires the primitive override, Other generation and
+    // ShaderProgram generation to match, and descriptor/SRT refresh remains
+    // mandatory below it.  Promote only the imported package whose complete
+    // SHA resolved to this build; A840, proprietary A750 and every other
+    // Turnip package retain their existing policy.
+    if (capability_profile.exact_mesa_turnip_a750_d9_lineage) {
+        capability_profile.graphics_lookup.structural_signature_reuse_default =
+            true;
+    }
+    const bool a750_barrier_capture_requested = ExecutorA750BarrierCaptureRequested();
+    capability_profile.diagnostic_a750_barrier_capture =
+        EnableExactProprietaryAdreno750BarrierCapture(
+            reported_mobile_driver_family, properties.vendorID, properties.deviceID,
+            a750_barrier_capture_requested);
+    const bool a750_residency_telemetry_requested =
+        ExecutorA750ResidencyTelemetryRequested();
+    capability_profile.diagnostic_a750_residency_telemetry =
+        EnableExactA750TurnipD9ResidencyTelemetry(
+            capability_profile.gpu_compatibility_route,
+            capability_profile.mobile_driver_build,
+            a750_residency_telemetry_requested);
+    capability_profile.optimization_a750_protected_gc_fast_noop_ab =
+        ExecutorA750ProtectedGcFastNoopRequested() &&
+        capability_profile.exact_mesa_turnip_a750_d9_lineage;
+    const bool a750_descriptor_topology_requested =
+        ExecutorA750DescriptorTopologyRequested();
+    capability_profile.diagnostic_a750_descriptor_topology =
+        a750_descriptor_topology_requested &&
+        (capability_profile.exact_proprietary_adreno750 ||
+         capability_profile.exact_mesa_turnip_adreno750);
+    const bool a750_image_topology_requested =
+        ExecutorA750ImageTopologyRequested();
+    capability_profile.diagnostic_a750_image_topology =
+        a750_image_topology_requested &&
+        (capability_profile.exact_proprietary_adreno750 ||
+         capability_profile.exact_mesa_turnip_adreno750);
+    const bool a750_bounded_image_format_list_requested =
+        ExecutorA750BoundedImageFormatListRequested();
+    capability_profile.optimization_a750_bounded_image_format_list =
+        a750_bounded_image_format_list_requested &&
+        (capability_profile.exact_proprietary_adreno750 ||
+         capability_profile.exact_mesa_turnip_adreno750);
+    const bool a750_narrow_image_flags_requested =
+        ExecutorA750NarrowImageFlagsRequested();
+    capability_profile.optimization_a750_narrow_image_flags =
+        a750_narrow_image_flags_requested &&
+        capability_profile.exact_mesa_turnip_a750_d9_lineage;
+    const bool a750_role_image_usage_requested =
+        ExecutorA750RoleImageUsageRequested();
+    capability_profile.optimization_a750_role_image_usage =
+        a750_role_image_usage_requested &&
+        capability_profile.exact_mesa_turnip_a750_d9_lineage;
+    const bool a750_host_metadata_compaction_disabled =
+        ExecutorA750HostMetadataCompactionDisabled();
+    capability_profile.optimization_a750_host_metadata_compaction =
+        capability_profile.exact_proprietary_adreno750 &&
+        !a750_host_metadata_compaction_disabled;
+    const bool a750_present_source_submit_split_requested =
+        ExecutorA750PresentSourceSubmitSplitRequested();
+    capability_profile.diagnostic_a750_present_source_submit_split =
+        capability_profile.exact_proprietary_adreno750 &&
+        a750_present_source_submit_split_requested;
+    const bool a750_videoout_candidate_uid_requested =
+        ExecutorA750VideoOutCandidateUidRequested();
+    capability_profile.diagnostic_a750_videoout_candidate_uid =
+        capability_profile.exact_proprietary_adreno750 &&
+        a750_videoout_candidate_uid_requested;
+    const bool a750_videoout_slot0_tracking_requested =
+        ExecutorA750VideoOutSlot0TrackingRequested();
+    capability_profile.diagnostic_a750_videoout_slot0_tracking =
+        capability_profile.exact_proprietary_adreno750 &&
+        a750_videoout_slot0_tracking_requested;
+    const bool conservative_image_transition_stages_requested =
+        ExecutorA750ConservativeImageTransitionStagesRequested();
+    const bool explicit_image_subresources_requested =
+        ExecutorA750ExplicitImageSubresourcesRequested();
+    const bool read_only_depth_stencil_access_requested =
+        ExecutorA750ReadOnlyDepthStencilAccessRequested();
+    const bool split_depth_stencil_barriers_requested =
+        ExecutorA750SplitDepthStencilBarriersRequested();
+    const bool a750_qcom_formatted_buffer_defer_disabled =
+        ExecutorA750QcomFormattedBufferDeferDisabled();
+    const bool a750_qcom_aliased_shared_u64_lowering_disabled =
+        ExecutorA750QcomAliasedSharedU64LoweringDisabled();
+    capability_profile.driver_quirks = DriverQuirksForFamily(mobile_driver_family);
+#if defined(LSX4_APPLE_RUNTIME)
+    const char* descriptor_sets_env = std::getenv("LSX4_APPLE_ARGUMENT_BUFFER_DESCRIPTOR_SETS");
+    const bool descriptor_sets_requested = descriptor_sets_env &&
+        std::strcmp(descriptor_sets_env, "1") == 0 &&
+        reported_mobile_driver_family == MobileDriverFamily::MoltenVk;
+    capability_profile.push_descriptors = ResolveArgumentBufferDescriptorRoute(
+        capability_profile.push_descriptors, reported_mobile_driver_family, descriptor_sets_requested);
+    if (descriptor_sets_requested) {
+        capability_profile.driver_quirks |= static_cast<u64>(CapabilityQuirk::RequireArgumentBufferDescriptorSets);
+        push_descriptor_props.maxPushDescriptors = 0;
+        std::fprintf(stderr, "[APPLE_ARGUMENT_BUFFER_DESCRIPTOR_POLICY] pushDescriptors=legacy descriptorSets=1 quirk=RequireArgumentBufferDescriptorSets\n");
+    }
+#endif
+
+#if defined(LSX4_APPLE_RUNTIME)
+    if (mobile_driver_family == MobileDriverFamily::MoltenVk) {
+        const char* diagnostic = std::getenv("LSX4_APPLE_PHYSICAL_DRS_POLICY");
+        const bool legacy = diagnostic && std::strcmp(diagnostic, "legacy") == 0;
+        if (legacy) {
+            capability_profile.driver_quirks &=
+                ~static_cast<u64>(CapabilityQuirk::DisablePhysicalDrsResolve);
+        }
+        std::fprintf(stderr,
+            "[APPLE_ANDROID_DRS_POLICY] family=moltenvk physicalDrsQuarantined=%d\n",
+            legacy ? 0 : 1);
+        std::fprintf(stderr, "[APPLE_EMPTY_DISPATCH_POLICY] skipEmptyDirect=%d\n",
+            capability_profile.HasQuirk(CapabilityQuirk::SkipEmptyDirectDispatch) ? 1 : 0);
+    }
+#endif
+    // MoltenVK 1.4.2 can expose incorrect OpArrayLength values for host
+    // compute push descriptors. Carry their exact range in the tiling UBO.
+    if (driver_id == vk::DriverId::eMoltenvk) {
+        capability_profile.driver_quirks |=
+            static_cast<u64>(CapabilityQuirk::ExplicitTilingBufferBounds);
+        capability_profile.emulate_integer_pixel_centers = true;
+    }
+    capability_profile.driver_quirks |= ExactProprietaryAdreno750PipelineQuirks(
+        reported_mobile_driver_family, properties.vendorID, properties.deviceID,
+        !a750_qcom_formatted_buffer_defer_disabled,
+        !a750_qcom_aliased_shared_u64_lowering_disabled);
+    capability_profile.driver_quirks |= ExactProprietaryAdreno840PipelineQuirks(
+        reported_mobile_driver_family, properties.vendorID, properties.deviceID);
+    capability_profile.driver_quirks |= ExactProprietaryAdreno750RuntimeQuirks(
+        reported_mobile_driver_family, properties.vendorID, properties.deviceID);
+    capability_profile.driver_quirks |= ExactMesaTurnipAdreno840RuntimeQuirks(
+        reported_mobile_driver_family, properties.vendorID, properties.deviceID);
+    capability_profile.completion_sidecar = ResolveCompletionSidecarPolicy(
+        reported_mobile_driver_family,
+        capability_profile.HasQuirk(
+            CapabilityQuirk::ElideCpuCompletionSidecarBarrier));
+    capability_profile.driver_quirks |= ExactProprietaryAdreno750Quirks(
+        reported_mobile_driver_family, properties.vendorID, properties.deviceID,
+        conservative_image_transition_stages_requested,
+        explicit_image_subresources_requested,
+        read_only_depth_stencil_access_requested,
+        split_depth_stencil_barriers_requested);
+#if defined(ANDROID) || defined(LSX4_APPLE_RUNTIME)
+    __android_log_print(
+        ANDROID_LOG_INFO, "LSX4Native",
+        "[EXECUTOR_VK_BDA_CAPS] gpu=%s driver=%s exactTurnipA750=%u "
+        "sparseQueue=%u sparseBinding=%u sparseResidencyBuffer=%u "
+        "nonResidentStrict=%u maxStorageBufferRangeMiB=%llu "
+        "logicalBdaTableMiB=512 sparseCandidateEligible=%u requested=%u flatSparseRequested=%u "
+        "candidateBuild=%u productDefault=%u disabled=%u driverBuild=%s policyState=%s "
+        "effective=%s descriptorSegments=%u descriptorSegmentMiB=%llu",
+        MobileGpuModelName(capability_profile.mobile_gpu_model).data(),
+        MobileDriverFamilyName(capability_profile.mobile_driver_family).data(),
+        capability_profile.exact_mesa_turnip_adreno750 ? 1u : 0u,
+        graphics_queue_supports_sparse ? 1u : 0u,
+        features.sparseBinding ? 1u : 0u,
+        features.sparseResidencyBuffer ? 1u : 0u,
+        properties.sparseProperties.residencyNonResidentStrict ? 1u : 0u,
+        static_cast<unsigned long long>(
+            properties.limits.maxStorageBufferRange / (1024ULL * 1024ULL)),
+        capability_profile.exact_mesa_turnip_adreno750 &&
+                IsSparseBufferResidencySupported()
+            ? 1u
+            : 0u,
+        a750_turnip_segmented_sparse_bda_requested ? 1u : 0u,
+        a750_turnip_flat_sparse_bda_requested ? 1u : 0u,
+        candidate_a750_turnip_memory_policy_build ? 1u : 0u,
+        product_default_a750_turnip_memory_policy ? 1u : 0u,
+        validated_a750_turnip_memory_policy_disabled ? 1u : 0u,
+        MobileDriverBuildName(capability_profile.mobile_driver_build).data(),
+        MobileDriverBuildPolicyStateName(ResolveMobileDriverBuildPolicyState(
+            capability_profile.mobile_driver_build)).data(),
+        BdaPageTableModeName(
+            capability_profile.memory_policy.bda_page_table.mode).data(),
+        capability_profile.memory_policy.bda_page_table.descriptor_segments,
+        static_cast<unsigned long long>(
+            capability_profile.memory_policy.bda_page_table.descriptor_segment_size /
+            (1024ULL * 1024ULL)));
+    __android_log_print(
+        ANDROID_LOG_INFO, "LSX4Native",
+        "[EXECUTOR_GPU_COMPATIBILITY_PROFILE] route=%s gpu=%s generation=%s "
+        "driver=%s reportedDriver=%s "
+        "vendor=0x%x "
+        "device=0x%x driverVersion=0x%x driverBuild=%s api=0x%x exactQcomA750=%u "
+        "exactQcomA840=%u exactTurnipA750=%u exactTurnipA840=%u "
+        "memoryBlockMiB=%llu budgetAccounting=%s residencyRetirement=%s uploadReservation=%s "
+        "uploadReservationScope=%s warmupMax=%u warmupBudgetMs=%u "
+        "imguiPersistentMapAllowed=%u descriptorDedupAbAllowed=%u "
+        "maxDeferredGuestSubmits=%u "
+        "aggregatePressure=%u vmaPressure=%u turnipRetirement=%u combinedGc=%u "
+        "structuralReuseDefault=%u structuralReuseAbAllowed=%u "
+        "quirks=0x%llx",
+        GpuCompatibilityRouteName(
+            capability_profile.gpu_compatibility_route).data(),
+        MobileGpuModelName(capability_profile.mobile_gpu_model).data(),
+        MobileGpuGenerationName(
+            capability_profile.mobile_gpu_generation).data(),
+        MobileDriverFamilyName(capability_profile.mobile_driver_family).data(),
+        MobileDriverFamilyName(
+            capability_profile.reported_mobile_driver_family).data(),
+        properties.vendorID, properties.deviceID, properties.driverVersion,
+        MobileDriverBuildName(capability_profile.mobile_driver_build).data(),
+        properties.apiVersion,
+        capability_profile.exact_proprietary_adreno750 ? 1u : 0u,
+        capability_profile.exact_proprietary_adreno840 ? 1u : 0u,
+        capability_profile.exact_mesa_turnip_adreno750 ? 1u : 0u,
+        capability_profile.exact_mesa_turnip_adreno840 ? 1u : 0u,
+        static_cast<unsigned long long>(
+            capability_profile.memory_policy.preferred_large_heap_block_size /
+            (1024ULL * 1024ULL)),
+        MemoryBudgetAccountingName(
+            capability_profile.memory_policy.budget_accounting).data(),
+        ResidencyRetirementModeName(
+            capability_profile.memory_policy.residency_retirement).data(),
+        UploadReservationModeName(
+            capability_profile.memory_policy.upload_reservation).data(),
+        UploadReservationScopeName(
+            capability_profile.memory_policy.upload_reservation_scope).data(),
+        capability_profile.pipeline_warmup.maximum_pipelines,
+        capability_profile.pipeline_warmup.time_budget_ms,
+        capability_profile.imgui_upload.allow_persistent_mapping_ab ? 1u : 0u,
+        capability_profile.descriptor_binding.allow_exact_write_dedup_ab ? 1u : 0u,
+        capability_profile.command_submission.maximum_deferred_guest_submit_boundaries,
+        capability_profile.aggregate_memory_pressure.cache_pressure_active ? 1u : 0u,
+        capability_profile.aggregate_memory_pressure.proprietary_vma_sampling ? 1u : 0u,
+        capability_profile.aggregate_memory_pressure.coordinated_turnip_retirement ? 1u : 0u,
+        capability_profile.aggregate_memory_pressure.combined_gc ? 1u : 0u,
+        capability_profile.graphics_lookup.structural_signature_reuse_default ? 1u : 0u,
+        capability_profile.graphics_lookup.allow_generation_guarded_reuse_ab ? 1u : 0u,
+        static_cast<unsigned long long>(capability_profile.driver_quirks));
+    __android_log_print(
+        ANDROID_LOG_INFO, "LSX4Native",
+        "[EXECUTOR_A750_QCOM_RECORDING_BOUND] requested=%u exactQcomA750=%u "
+        "effectiveBoundaries=%u waited=0",
+        a750_qcom_single_boundary_recording_requested ? 1u : 0u,
+        capability_profile.exact_proprietary_adreno750 ? 1u : 0u,
+        capability_profile.command_submission.maximum_deferred_guest_submit_boundaries);
+    __android_log_print(
+        ANDROID_LOG_INFO, "LSX4Native",
+        "[EXECUTOR_A750_TURNIP_UPLOAD_RESERVATION] requested=%u "
+        "exactTurnipA750=%u candidateBuild=%u disabled=%u effective=%s scope=%s",
+        a750_turnip_sparse_upload_reservation_requested ? 1u : 0u,
+        capability_profile.exact_mesa_turnip_adreno750 ? 1u : 0u,
+        candidate_a750_turnip_memory_policy_build ? 1u : 0u,
+        validated_a750_turnip_memory_policy_disabled ? 1u : 0u,
+        UploadReservationModeName(
+            capability_profile.memory_policy.upload_reservation).data(),
+        UploadReservationScopeName(
+            capability_profile.memory_policy.upload_reservation_scope).data());
+    __android_log_print(
+        ANDROID_LOG_INFO, "LSX4Native",
+        "[EXECUTOR_A750_QCOM_UPLOAD_RESERVATION] requested=%u "
+        "exactQcomA750=%u effective=%s scope=%s",
+        a750_qcom_all_upload_reservation_requested ? 1u : 0u,
+        capability_profile.exact_proprietary_adreno750 ? 1u : 0u,
+        UploadReservationModeName(
+            capability_profile.memory_policy.upload_reservation).data(),
+        UploadReservationScopeName(
+            capability_profile.memory_policy.upload_reservation_scope).data());
+    __android_log_print(
+        ANDROID_LOG_INFO, "LSX4Native",
+        "[EXECUTOR_A750_QCOM_STRUCTURAL_REUSE] disabledRequested=%u "
+        "exactQcomA750=%u effective=%u",
+        a750_qcom_structural_reuse_disabled ? 1u : 0u,
+        capability_profile.exact_proprietary_adreno750 ? 1u : 0u,
+        capability_profile.graphics_lookup.structural_signature_reuse_default
+            ? 1u
+            : 0u);
+    __android_log_print(
+        ANDROID_LOG_INFO, "LSX4Native",
+        "[EXECUTOR_A750_QCOM_PIPELINE_QUIRKS] formattedDeferDisabledRequested=%u "
+        "sharedU64LoweringDisabledRequested=%u exactQcomA750=%u "
+        "formattedDeferEffective=%u sharedU64LoweringEffective=%u",
+        a750_qcom_formatted_buffer_defer_disabled ? 1u : 0u,
+        a750_qcom_aliased_shared_u64_lowering_disabled ? 1u : 0u,
+        capability_profile.exact_proprietary_adreno750 ? 1u : 0u,
+        capability_profile.HasQuirk(
+            CapabilityQuirk::DeferFormattedBufferTypesUntilLowering)
+            ? 1u
+            : 0u,
+        capability_profile.HasQuirk(CapabilityQuirk::LowerAliasedSharedU64ToU32)
+            ? 1u
+            : 0u);
+    __android_log_print(
+        ANDROID_LOG_INFO, "LSX4Native",
+        "[EXECUTOR_A750_TURNIP_BOUNDED_RESIDENCY] requested=%u "
+        "exactTurnipA750=%u candidateBuild=%u disabled=%u accounting=%s "
+        "retirement=%s",
+        a750_turnip_bounded_residency_requested ? 1u : 0u,
+        capability_profile.exact_mesa_turnip_adreno750 ? 1u : 0u,
+        candidate_a750_turnip_memory_policy_build ? 1u : 0u,
+        validated_a750_turnip_memory_policy_disabled ? 1u : 0u,
+        MemoryBudgetAccountingName(
+            capability_profile.memory_policy.budget_accounting).data(),
+        ResidencyRetirementModeName(
+            capability_profile.memory_policy.residency_retirement).data());
+    __android_log_print(
+        ANDROID_LOG_INFO, "LSX4Native",
+        "[EXECUTOR_A750_TURNIP_SUSTAINED_RESIDENCY] requested=%u "
+        "exactTurnipA750=%u candidateBuild=%u disabled=%u retirement=%s "
+        "cadenceMs=1000 waited=0",
+        a750_turnip_sustained_residency_requested ? 1u : 0u,
+        capability_profile.exact_mesa_turnip_adreno750 ? 1u : 0u,
+        candidate_a750_turnip_memory_policy_build ? 1u : 0u,
+        validated_a750_turnip_memory_policy_disabled ? 1u : 0u,
+        ResidencyRetirementModeName(
+            capability_profile.memory_policy.residency_retirement).data());
+    __android_log_print(
+        ANDROID_LOG_INFO, "LSX4Native",
+        "[EXECUTOR_A750_TURNIP_BUDGET_BASELINE] requested=%u "
+        "exactTurnipA750=%u effective=%u",
+        a750_turnip_budget_baseline_requested ? 1u : 0u,
+        capability_profile.exact_mesa_turnip_adreno750 ? 1u : 0u,
+        capability_profile.memory_policy.budget_accounting ==
+                MemoryBudgetAccounting::ReportedUsageWithInitialBaseline
+            ? 1u
+            : 0u);
+    __android_log_print(
+        ANDROID_LOG_INFO, "LSX4Native",
+        "[EXECUTOR_A750_COMBINED_PRESSURE_GC] requested=%u exactProprietaryA750=%u "
+        "effective=%u softPercent=55 hardPercent=65",
+        a750_combined_pressure_gc_requested ? 1u : 0u,
+        capability_profile.exact_proprietary_adreno750 ? 1u : 0u,
+        capability_profile.aggregate_memory_pressure.combined_gc ? 1u : 0u);
+    __android_log_print(
+        ANDROID_LOG_INFO, "LSX4Native",
+        "[EXECUTOR_A750_IMAGE_TRANSITION_STAGES] requested=%u exactProprietaryA750=%u "
+        "effective=%u",
+        conservative_image_transition_stages_requested ? 1u : 0u,
+        capability_profile.exact_proprietary_adreno750 ? 1u : 0u,
+        capability_profile.HasQuirk(
+            CapabilityQuirk::ConservativeImageTransitionStages)
+            ? 1u
+            : 0u);
+    __android_log_print(
+        ANDROID_LOG_INFO, "LSX4Native",
+        "[EXECUTOR_A750_EXPLICIT_IMAGE_SUBRESOURCES] requested=%u exactProprietaryA750=%u "
+        "effective=%u",
+        explicit_image_subresources_requested ? 1u : 0u,
+        capability_profile.exact_proprietary_adreno750 ? 1u : 0u,
+        capability_profile.HasQuirk(CapabilityQuirk::ExplicitFullImageSubresourceCounts)
+            ? 1u
+            : 0u);
+    __android_log_print(
+        ANDROID_LOG_INFO, "LSX4Native",
+        "[EXECUTOR_A750_READONLY_DEPTH_ACCESS] requested=%u exactProprietaryA750=%u "
+        "effective=%u",
+        read_only_depth_stencil_access_requested ? 1u : 0u,
+        capability_profile.exact_proprietary_adreno750 ? 1u : 0u,
+        capability_profile.HasQuirk(CapabilityQuirk::ReadOnlyDepthStencilAccess)
+            ? 1u
+            : 0u);
+    __android_log_print(
+        ANDROID_LOG_INFO, "LSX4Native",
+        "[EXECUTOR_A750_SPLIT_DEPTH_STENCIL_BARRIERS] requested=%u "
+        "exactProprietaryA750=%u separateLayouts=%u effective=%u",
+        split_depth_stencil_barriers_requested ? 1u : 0u,
+        capability_profile.exact_proprietary_adreno750 ? 1u : 0u,
+        vk12_features.separateDepthStencilLayouts ? 1u : 0u,
+        capability_profile.HasQuirk(CapabilityQuirk::SplitDepthStencilImageBarriers) &&
+                vk12_features.separateDepthStencilLayouts
+            ? 1u
+            : 0u);
+    __android_log_print(
+        ANDROID_LOG_INFO, "LSX4Native",
+        "[EXECUTOR_A750_VK_BARRIER_CAPTURE] requested=%u exactProprietaryA750=%u "
+        "effective=%u",
+        a750_barrier_capture_requested ? 1u : 0u,
+        capability_profile.exact_proprietary_adreno750 ? 1u : 0u,
+        capability_profile.diagnostic_a750_barrier_capture ? 1u : 0u);
+    __android_log_print(
+        ANDROID_LOG_INFO, "LSX4Native",
+        "[EXECUTOR_A750_RESIDENCY_TELEMETRY] requested=%u exactTurnipA750=%u "
+        "driverBuild=%u exactD9Build=%u effective=%u",
+        a750_residency_telemetry_requested ? 1u : 0u,
+        capability_profile.exact_mesa_turnip_adreno750 ? 1u : 0u,
+        static_cast<u32>(capability_profile.mobile_driver_build),
+        capability_profile.exact_mesa_turnip_a750_d9_lineage ? 1u : 0u,
+        capability_profile.diagnostic_a750_residency_telemetry ? 1u : 0u);
+    __android_log_print(
+        ANDROID_LOG_INFO, "LSX4Native",
+        "[EXECUTOR_A750_DESCRIPTOR_TOPOLOGY] requested=%u exactProprietaryA750=%u "
+        "exactTurnipA750=%u effective=%u maxPushDescriptors=%u "
+        "maxUpdateAfterBindDescriptors=%u",
+        a750_descriptor_topology_requested ? 1u : 0u,
+        capability_profile.exact_proprietary_adreno750 ? 1u : 0u,
+        capability_profile.exact_mesa_turnip_adreno750 ? 1u : 0u,
+        capability_profile.diagnostic_a750_descriptor_topology ? 1u : 0u,
+        push_descriptor_props.maxPushDescriptors,
+        vk12_props.maxUpdateAfterBindDescriptorsInAllPools);
+    __android_log_print(
+        ANDROID_LOG_INFO, "LSX4Native",
+        "[EXECUTOR_A750_IMAGE_TOPOLOGY] requested=%u exactProprietaryA750=%u "
+        "exactTurnipA750=%u effective=%u",
+        a750_image_topology_requested ? 1u : 0u,
+        capability_profile.exact_proprietary_adreno750 ? 1u : 0u,
+        capability_profile.exact_mesa_turnip_adreno750 ? 1u : 0u,
+        capability_profile.diagnostic_a750_image_topology ? 1u : 0u);
+    __android_log_print(
+        ANDROID_LOG_INFO, "LSX4Native",
+        "[EXECUTOR_A750_BOUNDED_IMAGE_FORMAT_LIST] requested=%u "
+        "exactProprietaryA750=%u exactTurnipA750=%u effective=%u",
+        a750_bounded_image_format_list_requested ? 1u : 0u,
+        capability_profile.exact_proprietary_adreno750 ? 1u : 0u,
+        capability_profile.exact_mesa_turnip_adreno750 ? 1u : 0u,
+        capability_profile.optimization_a750_bounded_image_format_list ? 1u : 0u);
+    __android_log_print(
+        ANDROID_LOG_INFO, "LSX4Native",
+        "[EXECUTOR_A750_NARROW_IMAGE_FLAGS] requested=%u exactTurnipA750=%u "
+        "driverBuild=%u effective=%u proof=base-optimal-format-features",
+        a750_narrow_image_flags_requested ? 1u : 0u,
+        capability_profile.exact_mesa_turnip_adreno750 ? 1u : 0u,
+        static_cast<u32>(capability_profile.mobile_driver_build),
+        capability_profile.optimization_a750_narrow_image_flags ? 1u : 0u);
+    __android_log_print(
+        ANDROID_LOG_INFO, "LSX4Native",
+        "[EXECUTOR_A750_ROLE_IMAGE_USAGE] requested=%u exactTurnipA750=%u "
+        "driverBuild=%u effective=%u proof=initial-binding-plus-lossless-expansion",
+        a750_role_image_usage_requested ? 1u : 0u,
+        capability_profile.exact_mesa_turnip_adreno750 ? 1u : 0u,
+        static_cast<u32>(capability_profile.mobile_driver_build),
+        capability_profile.optimization_a750_role_image_usage ? 1u : 0u);
+    __android_log_print(
+        ANDROID_LOG_INFO, "LSX4Native",
+        "[EXECUTOR_A750_HOST_METADATA_COMPACTION] exactProprietaryA750=%u "
+        "disabled=%u effective=%u texturePageChunk=16 bufferPageChunk=256 "
+        "releaseFontCpuPixels=%u",
+        capability_profile.exact_proprietary_adreno750 ? 1u : 0u,
+        a750_host_metadata_compaction_disabled ? 1u : 0u,
+        capability_profile.optimization_a750_host_metadata_compaction ? 1u : 0u,
+        capability_profile.optimization_a750_host_metadata_compaction ? 1u : 0u);
+    __android_log_print(
+        ANDROID_LOG_INFO, "LSX4Native",
+        "[EXECUTOR_A750_PRESENT_SOURCE_SUBMIT_SPLIT] requested=%u "
+        "exactProprietaryA750=%u effective=%u",
+        a750_present_source_submit_split_requested ? 1u : 0u,
+        capability_profile.exact_proprietary_adreno750 ? 1u : 0u,
+        capability_profile.diagnostic_a750_present_source_submit_split ? 1u : 0u);
+    __android_log_print(
+        ANDROID_LOG_INFO, "LSX4Native",
+        "[EXECUTOR_A750_VIDEOOUT_CANDIDATE_UID] requested=%u "
+        "exactProprietaryA750=%u effective=%u",
+        a750_videoout_candidate_uid_requested ? 1u : 0u,
+        capability_profile.exact_proprietary_adreno750 ? 1u : 0u,
+        capability_profile.diagnostic_a750_videoout_candidate_uid ? 1u : 0u);
+    __android_log_print(
+        ANDROID_LOG_INFO, "LSX4Native",
+        "[EXECUTOR_A750_VIDEOOUT_SLOT0_TRACKING] requested=%u "
+        "exactProprietaryA750=%u effective=%u",
+        a750_videoout_slot0_tracking_requested ? 1u : 0u,
+        capability_profile.exact_proprietary_adreno750 ? 1u : 0u,
+        capability_profile.diagnostic_a750_videoout_slot0_tracking ? 1u : 0u);
+#endif
+#if !defined(ANDROID) && !defined(LSX4_APPLE_RUNTIME)
     pipeline_creation_cache_control =
         vk13_features.pipelineCreationCacheControl;
 #endif
-#if defined(ANDROID)
+#if defined(ANDROID) || defined(LSX4_APPLE_RUNTIME)
     const auto log_feature_fallback = [&](std::string_view feature, bool available,
                                           std::string_view action) {
         if (available) {
@@ -644,18 +2323,15 @@ bool Instance::CreateDevice() {
                     VK_VERSION_MINOR(TargetVulkanApiVersion), VK_VERSION_MAJOR(properties.apiVersion),
                     VK_VERSION_MINOR(properties.apiVersion));
     };
-    const bool timeline_semaphore_ready =
-        timeline_semaphore_extension && vk12_features.timelineSemaphore;
-    const bool buffer_device_address_ready =
-        buffer_device_address_extension && vk12_features.bufferDeviceAddress;
-    const bool dynamic_rendering_ready =
-        dynamic_rendering_extension && vk13_features.dynamicRendering;
-    const bool synchronization2_ready =
-        synchronization2_extension && vk13_features.synchronization2;
-    const bool maintenance4_ready = maintenance4_extension && vk13_features.maintenance4;
-    log_feature_fallback("timelineSemaphore", timeline_semaphore_ready, "presenter_unsupported");
+    const bool timeline_semaphore_ready = IsTimelineSemaphoreSupported();
+    const bool buffer_device_address_ready = IsBufferDeviceAddressSupported();
+    const bool dynamic_rendering_ready = IsDynamicRenderingSupported();
+    const bool synchronization2_ready = IsSynchronization2Supported();
+    const bool maintenance4_ready = IsMaintenance4Supported();
+    log_feature_fallback("timelineSemaphore", timeline_semaphore_ready,
+                         "fence_virtual_timeline");
     log_feature_fallback("bufferDeviceAddress", buffer_device_address_ready,
-                         "presenter_unsupported");
+                         "descriptor_flatbuffer");
     log_feature_fallback("dynamicRendering", dynamic_rendering_ready, "presenter_unsupported");
     log_feature_fallback("synchronization2", synchronization2_ready, "presenter_unsupported");
     log_feature_fallback("maintenance4", maintenance4_ready, "presenter_unsupported");
@@ -712,6 +2388,12 @@ bool Instance::CreateDevice() {
                 .shaderFloat64 = features.shaderFloat64,
                 .shaderInt64 = features.shaderInt64,
                 .shaderInt16 = features.shaderInt16,
+                .sparseBinding =
+                    capability_profile.memory_policy.bda_page_table.mode !=
+                    BdaPageTableMode::FlatResident,
+                .sparseResidencyBuffer =
+                    capability_profile.memory_policy.bda_page_table.mode !=
+                    BdaPageTableMode::FlatResident,
             },
         },
         vk::PhysicalDeviceVulkan11Features{
@@ -732,8 +2414,8 @@ bool Instance::CreateDevice() {
             .uniformBufferStandardLayout = vk12_features.uniformBufferStandardLayout,
             .separateDepthStencilLayouts = vk12_features.separateDepthStencilLayouts,
             .hostQueryReset = vk12_features.hostQueryReset,
-            .timelineSemaphore = vk12_features.timelineSemaphore,
-            .bufferDeviceAddress = vk12_features.bufferDeviceAddress,
+            .timelineSemaphore = IsTimelineSemaphoreSupported(),
+            .bufferDeviceAddress = IsBufferDeviceAddressSupported(),
             .shaderOutputLayer = vk12_features.shaderOutputLayer,
         },
         vk::PhysicalDeviceVulkan13Features{
@@ -742,13 +2424,14 @@ bool Instance::CreateDevice() {
             .pipelineCreationCacheControl = pipeline_creation_cache_control,
             .shaderDemoteToHelperInvocation = vk13_features.shaderDemoteToHelperInvocation,
             .subgroupSizeControl = vk13_features.subgroupSizeControl,
-            .synchronization2 = vk13_features.synchronization2,
-            .dynamicRendering = vk13_features.dynamicRendering,
-            .maintenance4 = vk13_features.maintenance4,
+            .synchronization2 = IsSynchronization2Supported(),
+            .dynamicRendering = IsDynamicRenderingSupported(),
+            .maintenance4 = IsMaintenance4Supported(),
         },
         vk::PhysicalDeviceCustomBorderColorFeaturesEXT{
-            .customBorderColors = true,
-            .customBorderColorWithoutFormat = true,
+            .customBorderColors = custom_border_color_features.customBorderColors,
+            .customBorderColorWithoutFormat =
+                custom_border_color_features.customBorderColorWithoutFormat,
         },
         vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT{
             .extendedDynamicState3ColorWriteMask =
@@ -763,10 +2446,10 @@ bool Instance::CreateDevice() {
                 dynamic_rendering_local_read_features.dynamicRenderingLocalRead,
         },
         vk::PhysicalDeviceDepthClipControlFeaturesEXT{
-            .depthClipControl = true,
+            .depthClipControl = depth_clip_control_features.depthClipControl,
         },
         vk::PhysicalDeviceDepthClipEnableFeaturesEXT{
-            .depthClipEnable = true,
+            .depthClipEnable = depth_clip_enable_features.depthClipEnable,
         },
         vk::PhysicalDeviceRobustness2FeaturesEXT{
             .robustBufferAccess2 =
@@ -788,25 +2471,30 @@ bool Instance::CreateDevice() {
                 list_restart_features.primitiveTopologyPatchListRestart,
         },
         vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR{
-            .fragmentShaderBarycentric = true,
+            .fragmentShaderBarycentric =
+                fragment_shader_barycentric_features.fragmentShaderBarycentric,
         },
         vk::PhysicalDeviceLegacyVertexAttributesFeaturesEXT{
-            .legacyVertexAttributes = true,
+            .legacyVertexAttributes = legacy_vertex_attributes_features.legacyVertexAttributes,
         },
         vk::PhysicalDeviceProvokingVertexFeaturesEXT{
-            .provokingVertexLast = true,
+            .provokingVertexLast = provoking_vertex_features.provokingVertexLast,
         },
         vk::PhysicalDeviceVertexAttributeDivisorFeatures{
-            .vertexAttributeInstanceRateDivisor = true,
+            .vertexAttributeInstanceRateDivisor =
+                vertex_attribute_divisor_features.vertexAttributeInstanceRateDivisor,
         },
         vk::PhysicalDeviceMaintenance8FeaturesKHR{
-            .maintenance8 = true,
+            .maintenance8 = maintenance_8_features.maintenance8,
         },
         vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT{
-            .attachmentFeedbackLoopLayout = true,
+            .attachmentFeedbackLoopLayout =
+                attachment_feedback_loop_layout_features.attachmentFeedbackLoopLayout,
         },
         vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT{
-            .attachmentFeedbackLoopDynamicState = true,
+            .attachmentFeedbackLoopDynamicState =
+                attachment_feedback_loop_dynamic_state_features
+                    .attachmentFeedbackLoopDynamicState,
         },
         vk::PhysicalDeviceShaderAtomicFloat2FeaturesEXT{
             .shaderBufferFloat32AtomicMinMax =
@@ -826,6 +2514,9 @@ bool Instance::CreateDevice() {
         vk::PhysicalDeviceImage2DViewOf3DFeaturesEXT{
             .image2DViewOf3D = image_2d_view_of_3d_features.image2DViewOf3D,
             .sampler2DViewOf3D = image_2d_view_of_3d_features.sampler2DViewOf3D,
+        },
+        vk::PhysicalDeviceMultisampledRenderToSingleSampledFeaturesEXT{
+            .multisampledRenderToSingleSampled = multisampled_render_to_single_sampled,
         },
 #ifdef __APPLE__
         vk::PhysicalDevicePortabilitySubsetFeaturesKHR{
@@ -877,6 +2568,9 @@ bool Instance::CreateDevice() {
     if (!vertex_input_dynamic_state) {
         device_chain.unlink<vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT>();
     }
+    if (!vertex_attribute_divisor) {
+        device_chain.unlink<vk::PhysicalDeviceVertexAttributeDivisorFeatures>();
+    }
     if (!list_restart) {
         device_chain.unlink<vk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT>();
     }
@@ -915,6 +2609,139 @@ bool Instance::CreateDevice() {
 
     VULKAN_HPP_DEFAULT_DISPATCHER.init(*device);
 
+#if defined(ANDROID) || defined(LSX4_APPLE_RUNTIME)
+    auto& dispatch = VULKAN_HPP_DEFAULT_DISPATCHER;
+#define LSX4_ALIAS_PROMOTED(core_name, extension_name)                                      \
+    if (dispatch.core_name == nullptr && dispatch.extension_name != nullptr) {              \
+        dispatch.core_name = reinterpret_cast<PFN_##core_name>(dispatch.extension_name);    \
+    }
+    LSX4_ALIAS_PROMOTED(vkCmdPipelineBarrier2, vkCmdPipelineBarrier2KHR)
+    LSX4_ALIAS_PROMOTED(vkCmdWriteTimestamp2, vkCmdWriteTimestamp2KHR)
+    LSX4_ALIAS_PROMOTED(vkQueueSubmit2, vkQueueSubmit2KHR)
+    LSX4_ALIAS_PROMOTED(vkCmdBeginRendering, vkCmdBeginRenderingKHR)
+    LSX4_ALIAS_PROMOTED(vkCmdEndRendering, vkCmdEndRenderingKHR)
+    LSX4_ALIAS_PROMOTED(vkGetDeviceBufferMemoryRequirements,
+                        vkGetDeviceBufferMemoryRequirementsKHR)
+    LSX4_ALIAS_PROMOTED(vkGetDeviceImageMemoryRequirements,
+                        vkGetDeviceImageMemoryRequirementsKHR)
+    LSX4_ALIAS_PROMOTED(vkGetDeviceImageSparseMemoryRequirements,
+                        vkGetDeviceImageSparseMemoryRequirementsKHR)
+    LSX4_ALIAS_PROMOTED(vkGetSemaphoreCounterValue, vkGetSemaphoreCounterValueKHR)
+    LSX4_ALIAS_PROMOTED(vkWaitSemaphores, vkWaitSemaphoresKHR)
+    LSX4_ALIAS_PROMOTED(vkSignalSemaphore, vkSignalSemaphoreKHR)
+    LSX4_ALIAS_PROMOTED(vkGetBufferDeviceAddress, vkGetBufferDeviceAddressKHR)
+    LSX4_ALIAS_PROMOTED(vkGetBufferOpaqueCaptureAddress, vkGetBufferOpaqueCaptureAddressKHR)
+    LSX4_ALIAS_PROMOTED(vkGetDeviceMemoryOpaqueCaptureAddress,
+                        vkGetDeviceMemoryOpaqueCaptureAddressKHR)
+#undef LSX4_ALIAS_PROMOTED
+    if (IsDynamicRenderingSupported() &&
+        (dispatch.vkCmdBeginRendering == nullptr || dispatch.vkCmdEndRendering == nullptr)) {
+        capability_profile.dynamic_rendering = CapabilityRoute::Legacy;
+        capability_profile.dynamic_rendering_local_read = false;
+    }
+    if (IsSynchronization2Supported() && dispatch.vkCmdPipelineBarrier2 == nullptr) {
+        capability_profile.synchronization2 = CapabilityRoute::Legacy;
+    }
+    if (!IsSynchronization2Supported()) {
+        dispatch.vkCmdPipelineBarrier2 = &LegacyCmdPipelineBarrier2;
+        __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
+                            "[EXECUTOR_VK_PROMOTED_FALLBACK] command=vkCmdPipelineBarrier2 mode=legacy");
+    }
+#ifdef __ANDROID__
+    if (capability_profile.diagnostic_a750_barrier_capture) {
+        const auto user_dir = Common::FS::GetUserPath(Common::FS::PathType::UserDir);
+        const bool installed = InstallA750BarrierCapture(
+            dispatch.vkCmdPipelineBarrier2,
+            user_dir / "diagnostic-a750-last-vk-barrier.bin");
+        __android_log_print(
+            installed ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR, "LSX4Native",
+            "[EXECUTOR_A750_VK_BARRIER_CAPTURE_INSTALL] installed=%u",
+            installed ? 1u : 0u);
+        if (!installed) {
+            capability_profile.diagnostic_a750_barrier_capture = false;
+        }
+    }
+#endif
+    if (IsPushDescriptorSupported() && dispatch.vkCmdPushDescriptorSetKHR == nullptr) {
+        capability_profile.push_descriptors = CapabilityRoute::Legacy;
+        push_descriptor_props.maxPushDescriptors = 0;
+    }
+    if (IsMaintenance4Supported() &&
+        (dispatch.vkGetDeviceBufferMemoryRequirements == nullptr ||
+         dispatch.vkGetDeviceImageMemoryRequirements == nullptr)) {
+        capability_profile.maintenance4 = CapabilityRoute::Legacy;
+    }
+    if (IsTimelineSemaphoreSupported() &&
+        (dispatch.vkGetSemaphoreCounterValue == nullptr || dispatch.vkWaitSemaphores == nullptr ||
+         dispatch.vkSignalSemaphore == nullptr)) {
+        capability_profile.timeline_semaphore = CapabilityRoute::Legacy;
+    }
+    if (IsBufferDeviceAddressSupported() && dispatch.vkGetBufferDeviceAddress == nullptr) {
+        capability_profile.buffer_device_address = CapabilityRoute::Legacy;
+    }
+#endif
+
+    LOG_INFO(Render_Vulkan,
+             "EXECUTOR_VK_CAPABILITY_PROFILE device={} vendor={:#06x} deviceId={:#010x} "
+             "driverFamily={} reportedDriverFamily={} api={}.{} spirv={}.{} "
+             "timeline={} bda={} rendering={} sync2={} maintenance4={} push={} "
+             "divisor={} localRead={} fsr={} dynState3={} storageAlign={} uniformAlign={} "
+             "quirks={:#x} compatible={}",
+             properties.deviceName.data(), properties.vendorID, properties.deviceID,
+             MobileDriverFamilyName(mobile_driver_family),
+             MobileDriverFamilyName(reported_mobile_driver_family),
+             VK_VERSION_MAJOR(capability_profile.api_version),
+             VK_VERSION_MINOR(capability_profile.api_version),
+             (capability_profile.spirv_version >> 16) & 0xff,
+             (capability_profile.spirv_version >> 8) & 0xff,
+             CapabilityRouteName(capability_profile.timeline_semaphore),
+             CapabilityRouteName(capability_profile.buffer_device_address),
+             CapabilityRouteName(capability_profile.dynamic_rendering),
+             CapabilityRouteName(capability_profile.synchronization2),
+             CapabilityRouteName(capability_profile.maintenance4),
+             CapabilityRouteName(capability_profile.push_descriptors),
+             capability_profile.vertex_attribute_divisor,
+             capability_profile.dynamic_rendering_local_read,
+             capability_profile.fragment_shading_rate,
+             capability_profile.extended_dynamic_state3,
+             StorageMinAlignment(), UniformMinAlignment(),
+             capability_profile.driver_quirks,
+             capability_profile.RuntimeCompatible());
+#if defined(ANDROID) || defined(LSX4_APPLE_RUNTIME)
+    __android_log_print(
+        ANDROID_LOG_INFO, "LSX4Native",
+        "[EXECUTOR_VK_CAPABILITY_PROFILE] device=%s vendor=0x%04x deviceId=0x%08x "
+        "driverFamily=%s reportedDriverFamily=%s api=%u.%u spirv=%u.%u "
+        "timeline=%s bda=%s rendering=%s sync2=%s maintenance4=%s push=%s "
+        "divisor=%u localRead=%u fsr=%u dynState3=%u storageAlign=%llu uniformAlign=%llu "
+        "quirks=0x%llx compatible=%u",
+        properties.deviceName.data(), properties.vendorID, properties.deviceID,
+        MobileDriverFamilyName(mobile_driver_family).data(),
+        MobileDriverFamilyName(reported_mobile_driver_family).data(),
+        VK_VERSION_MAJOR(capability_profile.api_version),
+        VK_VERSION_MINOR(capability_profile.api_version),
+        (capability_profile.spirv_version >> 16) & 0xff,
+        (capability_profile.spirv_version >> 8) & 0xff,
+        CapabilityRouteName(capability_profile.timeline_semaphore).data(),
+        CapabilityRouteName(capability_profile.buffer_device_address).data(),
+        CapabilityRouteName(capability_profile.dynamic_rendering).data(),
+        CapabilityRouteName(capability_profile.synchronization2).data(),
+        CapabilityRouteName(capability_profile.maintenance4).data(),
+        CapabilityRouteName(capability_profile.push_descriptors).data(),
+        capability_profile.vertex_attribute_divisor ? 1u : 0u,
+        capability_profile.dynamic_rendering_local_read ? 1u : 0u,
+        capability_profile.fragment_shading_rate ? 1u : 0u,
+        capability_profile.extended_dynamic_state3 ? 1u : 0u,
+        static_cast<unsigned long long>(StorageMinAlignment()),
+        static_cast<unsigned long long>(UniformMinAlignment()),
+        static_cast<unsigned long long>(capability_profile.driver_quirks),
+        capability_profile.RuntimeCompatible() ? 1u : 0u);
+#endif
+    if (!capability_profile.RuntimeCompatible()) {
+        LOG_CRITICAL(Render_Vulkan, "Vulkan device lacks a complete renderer capability route");
+        return false;
+    }
+
     graphics_queue = device->getQueue(queue_family_index, 0);
     present_queue = device->getQueue(queue_family_index, 0);
 
@@ -923,23 +2750,27 @@ bool Instance::CreateDevice() {
             physical_device.getCalibrateableTimeDomainsEXT();
         if (time_domains_result == vk::Result::eSuccess) {
 #if _WIN64
-            const bool has_host_time_domain =
+            calibrated_host_time_domain = vk::TimeDomainEXT::eQueryPerformanceCounter;
+            calibrated_timestamp_host_domain =
                 std::find(time_domains.cbegin(), time_domains.cend(),
-                          vk::TimeDomainEXT::eQueryPerformanceCounter) != time_domains.cend();
+                          calibrated_host_time_domain) != time_domains.cend();
 #elif __linux__
-            const bool has_host_time_domain =
+            calibrated_host_time_domain = vk::TimeDomainEXT::eClockMonotonicRaw;
+            calibrated_timestamp_host_domain =
                 std::find(time_domains.cbegin(), time_domains.cend(),
-                          vk::TimeDomainEXT::eClockMonotonicRaw) != time_domains.cend();
+                          calibrated_host_time_domain) != time_domains.cend();
 #else
-            const bool has_host_time_domain = false;
+            calibrated_timestamp_host_domain = false;
 #endif
-            if (has_host_time_domain) {
+            if (calibrated_timestamp_host_domain) {
+#if TRACY_GPU_ENABLED
                 static constexpr std::string_view context_name{"vk_rasterizer"};
                 profiler_context = TracyVkContextHostCalibrated(
                     *instance, physical_device, *device,
                     VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr,
                     VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr);
                 TracyVkContextName(profiler_context, context_name.data(), context_name.size());
+#endif
             }
         } else {
             LOG_WARNING(Render_Vulkan, "Could not query calibrated time domains for profiling: {}",
@@ -948,6 +2779,31 @@ bool Instance::CreateDevice() {
     }
 
     CreateAllocator();
+    return true;
+}
+
+bool Instance::QueryCalibratedTimestamp(CalibratedTimestampPair& pair) const noexcept {
+    if (!calibrated_timestamps || !calibrated_timestamp_host_domain || !device ||
+        VULKAN_HPP_DEFAULT_DISPATCHER.vkGetCalibratedTimestampsEXT == nullptr) {
+        return false;
+    }
+    const std::array<vk::CalibratedTimestampInfoKHR, 2> infos{
+        vk::CalibratedTimestampInfoKHR{.timeDomain = vk::TimeDomainEXT::eDevice},
+        vk::CalibratedTimestampInfoKHR{.timeDomain = calibrated_host_time_domain},
+    };
+    std::array<u64, 2> timestamps{};
+    u64 max_deviation_ns{};
+    const vk::Result result = device->getCalibratedTimestampsEXT(
+        static_cast<u32>(infos.size()), infos.data(), timestamps.data(),
+        &max_deviation_ns);
+    if (result != vk::Result::eSuccess) {
+        return false;
+    }
+    pair = {
+        .device_ticks = timestamps[0],
+        .host_timestamp = timestamps[1],
+        .max_deviation_ns = max_deviation_ns,
+    };
     return true;
 }
 
@@ -1070,17 +2926,59 @@ void Instance::CreateAllocator() {
     };
 
     const VmaAllocatorCreateFlags allocator_flags =
-        properties.apiVersion >= VK_API_VERSION_1_2 ? VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT
-                                                    : 0;
+        IsBufferDeviceAddressSupported() ? VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT : 0;
+
+    const bool exact_qcom_a750 = capability_profile.exact_proprietary_adreno750;
+    const bool exact_turnip_a750 = capability_profile.exact_mesa_turnip_adreno750;
+    const bool a750_block64_requested = ExecutorA750VmaBlock64Requested();
+    const bool a750_turnip_block64_requested = ExecutorA750TurnipVmaBlock64Requested();
+    const bool a750_block64_disabled = ExecutorA750VmaBlock64Disabled();
+    const VkDeviceSize routed_block_size = static_cast<VkDeviceSize>(
+        capability_profile.memory_policy.preferred_large_heap_block_size);
+    const bool use_a750_block64 = !a750_block64_disabled &&
+        ((exact_qcom_a750 &&
+         (routed_block_size != 0 || a750_block64_requested)) ||
+         (exact_turnip_a750 &&
+          (routed_block_size != 0 || a750_turnip_block64_requested)));
+    constexpr VkDeviceSize A750LargeHeapBlockSize = VkDeviceSize{64} * 1024 * 1024;
+    const VkDeviceSize effective_block_size =
+        use_a750_block64
+            ? (routed_block_size != 0 ? routed_block_size : A750LargeHeapBlockSize)
+            : VkDeviceSize{0};
 
     const VmaAllocatorCreateInfo allocator_info = {
         .flags = allocator_flags,
         .physicalDevice = physical_device,
         .device = *device,
+        .preferredLargeHeapBlockSize = effective_block_size,
         .pVulkanFunctions = &functions,
         .instance = *instance,
         .vulkanApiVersion = std::min(properties.apiVersion, TargetVulkanApiVersion),
     };
+
+#ifdef __ANDROID__
+    __android_log_print(
+        ANDROID_LOG_INFO, "LSX4Native",
+        "[EXECUTOR_A750_VMA_BLOCK_POLICY] requested=%d turnipRequested=%d disabled=%d "
+        "candidateBuild=%d productDefault=%d driverBuild=%s policyState=%s enabled=%d blockMiB=%llu "
+        "exactDevice=%d exactTurnipDevice=%d",
+        a750_block64_requested ? 1 : 0, a750_turnip_block64_requested ? 1 : 0,
+        a750_block64_disabled ? 1 : 0,
+        HasCandidateA750TurnipComposedMemoryPolicy(
+            capability_profile.mobile_driver_build)
+            ? 1
+            : 0,
+        HasProductDefaultA750TurnipComposedMemoryPolicy(
+            capability_profile.mobile_driver_build)
+            ? 1
+            : 0,
+        MobileDriverBuildName(capability_profile.mobile_driver_build).data(),
+        MobileDriverBuildPolicyStateName(ResolveMobileDriverBuildPolicyState(
+            capability_profile.mobile_driver_build)).data(),
+        use_a750_block64 ? 1 : 0,
+        static_cast<unsigned long long>(effective_block_size / (1024ULL * 1024ULL)),
+        exact_qcom_a750 ? 1 : 0, exact_turnip_a750 ? 1 : 0);
+#endif
 
     const VkResult result = vmaCreateAllocator(&allocator_info, &allocator);
     if (result != VK_SUCCESS) {
@@ -1098,6 +2996,8 @@ void Instance::CollectDeviceParameters() {
 
     driver_id = driver.driverID;
     vendor_name = driver.driverName.data();
+    DriverAxis::RecordActualDevice(static_cast<const VkPhysicalDeviceProperties&>(properties),
+                                   driver.driverName.data(), driver.driverInfo.data());
 
     const std::string model_name{GetModelName()};
     const std::string driver_version = GetDriverVersionName();
@@ -1134,6 +3034,9 @@ void Instance::CollectPhysicalMemoryInfo() {
 
     valid_heaps.clear();
     total_memory_budget = 0;
+    memory_pressure_usage_limit = 0;
+    device_initial_memory_usage = 0;
+    reported_device_memory_budget = 0;
     u64 device_initial_usage = 0;
     for (size_t i = 0; i < num_props; ++i) {
         const bool is_device_local =
@@ -1153,9 +3056,12 @@ void Instance::CollectPhysicalMemoryInfo() {
         }
         total_memory_budget += memory_props.memoryHeaps[i].size;
     }
+    device_initial_memory_usage = device_initial_usage;
+    reported_device_memory_budget = total_memory_budget;
     if (!IsIntegrated()) {
         const u64 system_memory = std::min<u64>(total_memory_budget / 8, 1_GB);
         total_memory_budget -= system_memory;
+        memory_pressure_usage_limit = total_memory_budget;
         return;
     }
 
@@ -1165,10 +3071,46 @@ void Instance::CollectPhysicalMemoryInfo() {
     const u64 system_reserve = std::min<u64>(8_GB, allocatable_memory * 3 / 4);
     const u64 renderer_floor = std::min<u64>(1_GB, allocatable_memory);
     total_memory_budget = std::max(allocatable_memory - system_reserve, renderer_floor);
+    memory_pressure_usage_limit = total_memory_budget;
+    if (supports_memory_budget &&
+        capability_profile.memory_policy.budget_accounting ==
+            MemoryBudgetAccounting::ReportedUsageWithInitialBaseline) {
+        memory_pressure_usage_limit = std::min(
+            reported_device_memory_budget,
+            device_initial_memory_usage + total_memory_budget);
+    }
+    if (supports_memory_budget &&
+        capability_profile.memory_policy.budget_accounting ==
+            MemoryBudgetAccounting::ReportedBudget70Percent) {
+        const u64 reported_incremental_budget =
+            reported_device_memory_budget > device_initial_memory_usage
+                ? reported_device_memory_budget - device_initial_memory_usage
+                : reported_device_memory_budget;
+        memory_pressure_usage_limit = std::min(
+            reported_device_memory_budget,
+            device_initial_memory_usage + reported_incremental_budget * 70 / 100);
+    }
     LOG_INFO(Render_Vulkan,
-             "Integrated GPU memory: renderer budget={} MiB, initial usage={} MiB, heaps=[{}]",
-             total_memory_budget / 1_MB, device_initial_usage / 1_MB,
+             "Integrated GPU memory: renderer budget={} MiB, pressure limit={} MiB, "
+             "reported budget={} MiB, initial usage={} MiB, accounting={}, heaps=[{}]",
+             total_memory_budget / 1_MB, memory_pressure_usage_limit / 1_MB,
+             reported_device_memory_budget / 1_MB, device_initial_usage / 1_MB,
+             MemoryBudgetAccountingName(
+                 capability_profile.memory_policy.budget_accounting),
              fmt::join(valid_heaps, ", "));
+#ifdef __ANDROID__
+    __android_log_print(
+        ANDROID_LOG_INFO, "LSX4Native",
+        "[EXECUTOR_GPU_MEMORY_BUDGET_MODEL] cacheBudgetMiB=%llu "
+        "pressureLimitMiB=%llu reportedBudgetMiB=%llu initialUsageMiB=%llu "
+        "accounting=%s",
+        static_cast<unsigned long long>(total_memory_budget / 1_MB),
+        static_cast<unsigned long long>(memory_pressure_usage_limit / 1_MB),
+        static_cast<unsigned long long>(reported_device_memory_budget / 1_MB),
+        static_cast<unsigned long long>(device_initial_memory_usage / 1_MB),
+        MemoryBudgetAccountingName(
+            capability_profile.memory_policy.budget_accounting).data());
+#endif
 }
 
 void Instance::CollectImageFormatInfo() {
@@ -1189,6 +3131,10 @@ void Instance::CollectImageFormatInfo() {
 void Instance::CollectToolingInfo() const {
     if (driver_id == vk::DriverId::eAmdProprietary ||
         driver_id == vk::DriverId::eIntelProprietaryWindows) {
+        return;
+    }
+    if (VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPhysicalDeviceToolProperties == nullptr) {
+        LOG_INFO(Render_Vulkan, "Vulkan tool properties entry point is unavailable");
         return;
     }
     const auto [tools_result, tools] = physical_device.getToolProperties();
@@ -1249,6 +3195,19 @@ bool Instance::IsFormatSupported(const vk::Format format,
         return true;
     }
     return (GetFormatFeatureFlags(format) & flags) == flags;
+}
+
+bool Instance::IsOptimalImageFormatSupported(
+    const vk::Format format, const vk::FormatFeatureFlags2 flags) const {
+    if (format == vk::Format::eUndefined) [[unlikely]] {
+        return true;
+    }
+    const auto it = format_properties.find(format);
+    if (it == format_properties.end()) {
+        UNIMPLEMENTED_MSG("Properties of format {} have not been queried.",
+                          vk::to_string(format));
+    }
+    return (it->second.optimalTilingFeatures & flags) == flags;
 }
 
 vk::Format Instance::GetSupportedFormat(const vk::Format format,

@@ -19,4 +19,4 @@ void SetAxis(int axis, int value);
 void SetTouchpad(bool pressed, float x, float y);
 std::uint64_t PresentCount();
 
-}
+} // namespace Executor::Ps1Classic

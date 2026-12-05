@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -15,6 +16,7 @@
 
 #include "common/lru_cache.h"
 #include "common/slot_vector.h"
+#include "core/memory.h"
 #include "shader_recompiler/resource.h"
 #include "video_core/multi_level_page_table.h"
 #include "video_core/texture_cache/blit_helper.h"
@@ -39,6 +41,16 @@ class TextureCache {
 
     using ImageIds = boost::container::small_vector<ImageId, 16>;
 
+    struct ExactSurfaceHotEntry {
+        u64 identity{};
+        ImageId image_id{};
+        u64 image_uid{};
+        bool valid{};
+    };
+
+    static constexpr size_t ExactSurfaceHotEntryCount = 4096;
+    static_assert((ExactSurfaceHotEntryCount & (ExactSurfaceHotEntryCount - 1)) == 0);
+
     struct Traits {
         using Entry = ImageIds;
         static constexpr size_t AddressSpaceBits = 40;
@@ -48,6 +60,13 @@ class TextureCache {
     using PageTable = MultiLevelPageTable<Traits>;
 
 public:
+    struct ResidencyTelemetrySnapshot {
+        u64 guest_bytes{};
+        u64 image_entries{};
+        u64 image_view_entries{};
+        u64 sampler_entries{};
+    };
+
     enum class BindingType : u32 {
         Texture,
         Storage,
@@ -87,6 +106,33 @@ public:
             : info{group, cpu_address}, type{BindingType::VideoOut} {}
     };
 
+    class ExactSurfaceBindBatch {
+    public:
+        ExactSurfaceBindBatch(const ExactSurfaceBindBatch&) = delete;
+        ExactSurfaceBindBatch& operator=(const ExactSurfaceBindBatch&) = delete;
+        ExactSurfaceBindBatch(ExactSurfaceBindBatch&&) noexcept = default;
+        ExactSurfaceBindBatch& operator=(ExactSurfaceBindBatch&&) noexcept = default;
+
+        [[nodiscard]] bool IsActive() const noexcept {
+            return owner != nullptr && lock.owns_lock();
+        }
+
+        void End() noexcept {
+            if (lock.owns_lock()) {
+                lock.unlock();
+            }
+            owner = nullptr;
+        }
+
+    private:
+        friend class TextureCache;
+        explicit ExactSurfaceBindBatch(TextureCache& cache);
+
+        TextureCache* owner{};
+        std::unique_lock<std::mutex> lock{};
+        u32 exact_hits{};
+    };
+
 public:
     TextureCache(const Vulkan::Instance& instance, Vulkan::Scheduler& scheduler,
                  AmdGpu::Liverpool* liverpool, BufferCache& buffer_cache, PageManager& tracker);
@@ -98,61 +144,98 @@ public:
 
     void InvalidateMemory(VAddr addr, size_t size);
 
+    // A protected guest write is observed before the faulting CPU instruction
+    // is retried. Publish GPU-authored images first when the write covers only
+    // part of their guest allocation, so the later CPU upload cannot replace
+    // untouched GPU texels with stale backing memory.
+    void PublishGpuImagesBeforeCpuWrite(VAddr addr, size_t size);
+
+    // Caller already owns TextureCache::mutex (for example RefreshImage).
+    void InvalidateMemoryLocked(VAddr addr, size_t size);
+
     void InvalidateMemoryFromGPU(VAddr address, size_t max_size);
 
     void UnmapMemory(VAddr cpu_addr, size_t size);
 
     void ProcessDownloadImages();
 
+    [[nodiscard]] bool HasPendingDownloadImages() const noexcept {
+        return !download_images.empty();
+    }
+
     ImageId executor_replay_color_target{};
     std::vector<ImageId> executor_replay_color_candidates;
     std::vector<ImageId> executor_live_drawn_color_candidates;
+    struct ExecutorLiveColorCandidateUid {
+        ImageId image_id{};
+        u64 image_uid{};
+    };
+    struct ExecutorLiveResolvePairUid {
+        ImageId source_id{};
+        u64 source_uid{};
+        ImageId destination_id{};
+        u64 destination_uid{};
+    };
+    std::vector<ExecutorLiveColorCandidateUid> executor_live_drawn_color_candidates_uid;
+    std::vector<ExecutorLiveResolvePairUid> executor_live_resolve_pairs_uid;
     std::atomic<u32> executor_live_last_color_target{};
+    std::atomic<u64> executor_live_uid_last_color_uid{};
     std::mutex executor_replay_candidates_mutex;
     void ExecutorReplayReadbackColorTarget();
-    void ExecutorTrackLiveDrawnColorTarget(ImageId image_id);
+    void ExecutorTrackLiveDrawnColorTarget(ImageId image_id, u64 image_uid);
+    void ExecutorTrackLiveResolvedColorTarget(ImageId source_id, u64 source_uid,
+                                              ImageId destination_id, u64 destination_uid);
     [[nodiscard]] ImageId ExecutorTakeLiveFullResolutionTarget(u32 width, u32 height,
                                                                ImageId preferred = {});
 
     void ExecutorTraceVideoOutSource(ImageId image_id, u64 sequence, u32 flags_before_refresh);
 
     [[nodiscard]] bool ExecutorGpuContentProbeEnabled() const;
+    [[nodiscard]] u64 ExecutorGpuContentProbeExtentFilter() const;
+    void ExecutorGpuContentProbeObserveImage(const AmdGpu::Image& image) const;
     [[nodiscard]] bool ExecutorGpuContentProbeDrawSelected(
-        u64 sequence, u64 fragment_hash, u64 attachment_signature, u32 color_attachment_count,
-        u32 color_width, u32 color_height, bool has_depth, u32 element_count, bool indirect) const;
+        u64 sequence, u64 fragment_hash, u64 attachment_signature,
+        u32 color_attachment_count, u32 color_width, u32 color_height, bool has_depth,
+        u32 element_count, bool indirect, bool sampled_extent_matches = false) const;
     [[nodiscard]] bool ExecutorGpuContentProbeDispatchSelected(u64 sequence) const;
     void ExecutorGpuContentProbe(ImageId image_id, ExecutorGpuContentRole role, u32 stage,
                                  u64 stage_hash, u64 sequence);
 
     [[nodiscard]] ImageId FindImage(ImageDesc& desc, bool exact_fmt = false);
 
+    [[nodiscard]] ExactSurfaceBindBatch BeginExactSurfaceBindBatch();
+
+    [[nodiscard]] ImageId FindImageExactHot(ImageDesc& desc,
+                                            ExactSurfaceBindBatch& batch);
+
     [[nodiscard]] ImageId FindImageFromRange(VAddr address, size_t size, bool ensure_valid = true);
 
-    [[nodiscard]] ImageView& FindTexture(ImageId image_id, const ImageDesc& desc);
+    [[nodiscard]] ImageView* FindTexture(ImageId image_id, const ImageDesc& desc);
 
-    [[nodiscard]] ImageView& FindRenderTarget(ImageId image_id, const ImageDesc& desc);
+    [[nodiscard]] ImageView* FindRenderTarget(ImageId image_id, const ImageDesc& desc);
 
-    [[nodiscard]] ImageView& FindDepthTarget(ImageId image_id, const ImageDesc& desc);
+    [[nodiscard]] ImageView* FindDepthTarget(ImageId image_id, const ImageDesc& desc);
 
-    void UpdateImage(ImageId image_id) {
-        std::scoped_lock lock{mutex};
-        Image& image = slot_images[image_id];
-        TrackImage(image_id);
-        TouchImage(image);
-        RefreshImage(image);
-    }
+    [[nodiscard]] bool UpdateImage(ImageId image_id);
 
     [[nodiscard]] std::tuple<ImageId, int, int> ResolveOverlap(const ImageInfo& info,
                                                                BindingType binding,
                                                                ImageId cache_img_id,
-                                                               ImageId merged_image_id);
+                                                               ImageId merged_image_id,
+                                                               std::unique_lock<std::mutex>& lock);
 
     [[nodiscard]] ImageId ResolveDepthOverlap(const ImageInfo& requested_info, BindingType binding,
                                               ImageId cache_img_id);
 
-    [[nodiscard]] ImageId ExpandImage(const ImageInfo& info, ImageId image_id);
+    [[nodiscard]] ImageId ExpandImage(const ImageInfo& info, BindingType binding,
+                                      ImageId image_id,
+                                      std::unique_lock<std::mutex>& lock);
 
-    void RefreshImage(Image& image);
+    [[nodiscard]] bool RefreshImage(
+        Image& image,
+        Core::MemoryManager::SnapshotReadGuard* external_snapshot_guard = nullptr);
+    [[nodiscard]] bool RefreshImageOrdered(
+        ImageId image_id, std::unique_lock<std::mutex>& lock);
 
     [[nodiscard]] vk::Sampler GetSampler(const AmdGpu::Sampler& sampler,
                                          AmdGpu::BorderColorBuffer border_color_base);
@@ -216,7 +299,18 @@ public:
         return false;
     }
 
-    void RunGarbageCollector(std::optional<size_t> sampled_device_memory = std::nullopt);
+    void RunGarbageCollector(std::optional<size_t> sampled_device_memory = std::nullopt,
+                             bool force_pressure_scan = false);
+
+    [[nodiscard]] ResidencyTelemetrySnapshot
+    GetResidencyTelemetrySnapshot() const noexcept {
+        return {
+            .guest_bytes = total_used_memory,
+            .image_entries = static_cast<u64>(slot_images.size()),
+            .image_view_entries = static_cast<u64>(slot_image_views.size()),
+            .sampler_entries = static_cast<u64>(samplers.size()),
+        };
+    }
 
     /// Device-local residency threshold shared with small renderer-owned
     /// auxiliary pools. This keeps those pools inside the same mobile memory
@@ -284,7 +378,13 @@ private:
 
     ImageId GetNullImage(vk::Format format);
 
-    bool DownloadImageMemory(ImageId image_id, bool sync = false);
+    enum class ImageDownloadClassification : u8 {
+        LinearImage,
+        GarbageCollection,
+    };
+
+    bool DownloadImageMemory(ImageId image_id, bool sync,
+                             ImageDownloadClassification classification);
 
     void DownloadedImagesThread(const std::stop_token& token);
 
@@ -293,6 +393,10 @@ private:
     void RegisterImage(ImageId image);
 
     void UnregisterImage(ImageId image);
+
+    void TrackImageMetaResidency(Image& image, VAddr address);
+
+    void UntrackImageMetaResidencies(Image& image);
 
     void TrackImage(ImageId image_id);
     void TrackImageHead(ImageId image_id);
@@ -314,16 +418,37 @@ private:
         DeleteImage(image_id);
     }
 
-    void GarbageCollectImages(std::optional<size_t> sampled_device_memory);
+    void GarbageCollectImages(std::optional<size_t> sampled_device_memory,
+                              bool force_pressure_scan);
     void GarbageCollectSamplers();
     void RefreshManagedResidencyPolicy(bool force = false);
 
+    [[nodiscard]] ImageId FindExactSurfaceHotImageLocked(const ImageInfo& info);
+
 private:
+    struct HleResidencyLeaseControl {
+        std::mutex mutex;
+        std::condition_variable cv;
+        PageManager* owner{};
+        u32 running{};
+        bool closing{};
+    };
+    struct HleResidencyLease {
+        std::shared_ptr<HleResidencyLeaseControl> control;
+        VAddr address{};
+        u64 size{};
+        bool held{};
+
+        ~HleResidencyLease();
+        void Release() noexcept;
+    };
+
     const Vulkan::Instance& instance;
     Vulkan::Scheduler& scheduler;
     AmdGpu::Liverpool* liverpool;
     BufferCache& buffer_cache;
     PageManager& tracker;
+    std::shared_ptr<HleResidencyLeaseControl> hle_residency_lease_control;
     BlitHelper blit_helper;
     TileManager tile_manager;
     Common::SlotVector<Image> slot_images;
@@ -343,6 +468,10 @@ private:
     Common::LeastRecentlyUsedCache<ImageId, u64> lru_cache;
     Common::LeastRecentlyUsedCache<u64, u64> sampler_lru_cache;
     tsl::robin_map<u64, ImageIds> exact_surface_index;
+    std::unique_ptr<ExactSurfaceHotEntry[]> exact_surface_hot_entries;
+    bool exact_surface_hot_cache_enabled = false;
+    bool exact_surface_prehash_probe_enabled = false;
+    bool exact_surface_bind_batch_proof_logged = false;
     PageTable page_table;
     std::mutex mutex;
     std::mutex samplers_mutex;

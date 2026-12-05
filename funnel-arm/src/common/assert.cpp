@@ -6,6 +6,10 @@
 #include "common/logging/backend.h"
 
 #include <cstdio>
+#if defined(LSX4_APPLE_RUNTIME)
+#include <execinfo.h>
+#include <unistd.h>
+#endif
 
 #ifdef __ANDROID__
 #include <atomic>
@@ -34,9 +38,19 @@ void assert_fail_impl(const char* expression, const char* file, const int line) 
     std::fflush(stdout);
     return;
 #else
+#if defined(LSX4_APPLE_RUNTIME)
+    // Error path only, before emitting the deliberate host breakpoint. No
+    // extra work on a successful assertion or inside the signal handler.
+    std::fprintf(stderr, "[APPLE_ASSERT_CONTEXT] expression=%s file=%s line=%d\n",
+                 expression, file, line);
+    void* frames[32];
+    const int count = backtrace(frames, 32);
+    backtrace_symbols_fd(frames, count, STDERR_FILENO);
+#else
     (void)expression;
     (void)file;
     (void)line;
+#endif
     Common::Log::Stop();
     std::fflush(stdout);
     Crash();

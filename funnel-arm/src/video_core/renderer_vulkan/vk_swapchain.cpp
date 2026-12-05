@@ -11,6 +11,14 @@
 #include "sdl_window.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_swapchain.h"
+#if defined(LSX4_APPLE_RUNTIME)
+#include <pthread.h>
+#include <thread>
+#include "core/debug_state.h"
+#endif
+#if defined(LSX4_APPLE_RUNTIME)
+#include "AppleHostServices.h"
+#endif
 
 #ifdef __ANDROID__
 #include <android/log.h>
@@ -38,7 +46,9 @@ Swapchain::Swapchain(const Instance& instance_, const Frontend::WindowSDL& windo
     FindPresentMode();
 
     Create(window.GetWidth(), window.GetHeight());
-    ImGui::Core::Initialize(instance, window, image_count, surface_format.format);
+    if (instance.UseHostUiComposition()) {
+        ImGui::Core::Initialize(instance, window, image_count, surface_format.format);
+    }
 }
 
 Swapchain::~Swapchain() {
@@ -89,9 +99,14 @@ void Swapchain::Create(u32 width_, u32 height_) {
 
     LOG_INFO(Render_Vulkan,
              "EXECUTOR_VULKAN_WSI phase=create_before surfaceCurrentTransform={} "
-             "swapchainPreTransform={} aligned={}",
+             "swapchainPreTransform={} aligned={} surfaceFormat={} colorSpace={} "
+             "extent={}x{} imageCount={} imageUsage=0x{:x}",
              vk::to_string(surface_current_transform), vk::to_string(swapchain_info.preTransform),
-             surface_current_transform == swapchain_info.preTransform ? "YES" : "NO");
+             surface_current_transform == swapchain_info.preTransform ? "YES" : "NO",
+             vk::to_string(swapchain_info.imageFormat),
+             vk::to_string(swapchain_info.imageColorSpace), swapchain_info.imageExtent.width,
+             swapchain_info.imageExtent.height, swapchain_info.minImageCount,
+             static_cast<VkImageUsageFlags>(swapchain_info.imageUsage));
     auto [swapchain_result, chain] = instance.GetDevice().createSwapchainKHR(swapchain_info);
     if (swapchain_result != vk::Result::eSuccess) {
         LOG_WARNING(Render_Vulkan,
@@ -131,14 +146,43 @@ void Swapchain::SetHDR(bool hdr) {
 
     needs_hdr = hdr;
     Recreate(width, height);
-    ImGui::Core::OnSurfaceFormatChange(needs_hdr ? SURFACE_FORMAT_HDR.format
-                                                 : surface_format.format);
+    if (instance.UseHostUiComposition()) {
+        ImGui::Core::OnSurfaceFormatChange(needs_hdr ? SURFACE_FORMAT_HDR.format
+                                                     : surface_format.format);
+    }
 }
+
+#if defined(LSX4_APPLE_RUNTIME)
+// Presentation submits Metal work too; while the lifecycle pause holds the guest
+// (app inactive or in the background) a present would be rejected and lose the
+// device. Off the main thread, wait for the app to become active again.
+static bool ExecutorPresentationHeldForLifecycle() {
+    if (!DebugState.IsGuestThreadsPaused()) {
+        return false;
+    }
+    if (pthread_main_np() != 0) {
+        return true;
+    }
+    static std::atomic<unsigned> hold_logs{0};
+    if (hold_logs.fetch_add(1, std::memory_order_relaxed) < 16) {
+        std::fprintf(stderr, "[LSX4_GPU_LIFECYCLE_HOLD] engine=presentation\n");
+    }
+    while (DebugState.IsGuestThreadsPaused()) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{5});
+    }
+    return false;
+}
+#endif
 
 bool Swapchain::AcquireNextImage() {
     if (terminal) {
         return false;
     }
+#if defined(LSX4_APPLE_RUNTIME)
+    if (ExecutorPresentationHeldForLifecycle()) {
+        return false;
+    }
+#endif
     if (!swapchain || image_acquired.empty()) {
         needs_recreation = true;
         return false;
@@ -196,6 +240,22 @@ bool Swapchain::Present() {
     if (terminal) {
         return false;
     }
+#if defined(LSX4_APPLE_RUNTIME)
+    // The image is already acquired; a main-thread caller cannot wait here, so
+    // it presents as before.
+    (void)ExecutorPresentationHeldForLifecycle();
+#endif
+
+#if defined(LSX4_APPLE_RUNTIME)
+    if (const auto capture = Lsx4::Apple::TakeDiagnosticFrameCapture()) {
+        // The caller holds Scheduler::submit_mutex. Wait for rendered pixels
+        // before the diagnostic reads them, and before presentation discards
+        // the drawable. This is never enabled in a performance measurement.
+        if (instance.GetDevice().waitIdle() == vk::Result::eSuccess) {
+            capture(static_cast<VkImage>(images[image_index]));
+        }
+    }
+#endif
 
     const vk::PresentInfoKHR present_info = {
         .waitSemaphoreCount = 1,
@@ -313,6 +373,13 @@ void Swapchain::FindPresentMode() {
                     vk::to_string(present_mode), vk::to_string(fallback));
         present_mode = fallback;
     }
+#ifdef __ANDROID__
+    const std::string effective_mode = vk::to_string(present_mode);
+    __android_log_print(ANDROID_LOG_INFO, "LSX4Native",
+                        "[EXECUTOR_VULKAN_PRESENT_MODE] requested=%s effective=%s "
+                        "supportedCount=%zu",
+                        requested_mode.c_str(), effective_mode.c_str(), modes.size());
+#endif
 }
 
 bool Swapchain::SetSurfaceProperties() {

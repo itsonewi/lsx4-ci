@@ -20,6 +20,7 @@
 
 #ifdef __ANDROID__
 #include <android/log.h>
+#include <unistd.h>
 #endif
 
 extern std::unique_ptr<Vulkan::Presenter> presenter;
@@ -56,6 +57,22 @@ constexpr u32 PixelFormatBpp(PixelFormat pixel_format) {
 }
 
 #ifdef __ANDROID__
+static void ExecutorApplyPresentThreadAffinityAb() {
+    constexpr const char* MarkerPath =
+        "/data/data/app.lsx4.android/files/lsx4-home/"
+        "run-ab-present-thread-graphics-affinity";
+    if (::access(MarkerPath, F_OK) != 0) {
+        return;
+    }
+
+    const bool applied = Common::ApplyCurrentThreadAffinity(
+        Common::ThreadAffinityClass::GraphicsDriver);
+    __android_log_print(
+        applied ? ANDROID_LOG_INFO : ANDROID_LOG_WARN, "LSX4Native",
+        "[EXECUTOR_PRESENT_THREAD_AFFINITY_AB] enabled=1 class=graphics_driver applied=%d",
+        applied ? 1 : 0);
+}
+
 static bool ExecutorTraceLiveWide() {
     return std::getenv("EXECUTOR_TRACE_LIVE_WIDE_HOT") != nullptr;
 }
@@ -428,6 +445,8 @@ bool VideoOutDriver::SubmitFlip(VideoOutPort* port, s32 index, s64 flip_arg,
 #ifdef __ANDROID__
     ExecutorLogVideoOutPortState("submit_after_pending", port, requested_index, index, flip_arg,
                                  is_eop);
+#endif
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
     if (liverpool != nullptr && presenter != nullptr) {
         // Presentation is the externally visible frame boundary. Publish all
         // guest graphics before the presenter transitions/reads the selected
@@ -446,6 +465,12 @@ bool VideoOutDriver::SubmitFlip(VideoOutPort* port, s32 index, s64 flip_arg,
 }
 
 void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_arg, bool is_eop) {
+#if defined(__ANDROID__) || defined(LSX4_APPLE_RUNTIME)
+    // This is the logical guest-frame boundary. Physical presentation may
+    // repeat the previous image for UI/vblank reasons and therefore cannot be
+    // used to age guest GPU resources.
+    Vulkan::ExecutorNotifyGuestFlip();
+#endif
 #ifdef __ANDROID__
     ExecutorLogVideoOutPortState("internal_enter", port, index, index, flip_arg, is_eop);
 #endif
@@ -499,6 +524,7 @@ void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_
 #ifdef __ANDROID__
         ExecutorLogVideoOutPortState("internal_no_presenter_done", port, index, index, flip_arg,
                                      is_eop);
+        Vulkan::ExecutorVkGpuTimelineFrameBoundary(flip_arg, is_eop, 0);
 #endif
         return;
     }
@@ -517,15 +543,34 @@ void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_
         frame = presenter->PrepareFrame(group, buffer.address_left);
     }
 
-    std::scoped_lock lock{mutex};
-    requests.push({
-        .frame = frame,
-        .ready_tick = frame ? frame->ready_tick : 0,
-        .port = port,
-        .flip_arg = flip_arg,
-        .index = index,
-        .eop = is_eop,
-    });
+#ifdef __ANDROID__
+    u64 overlap_trace_frame_token{};
+    if (frame != nullptr) {
+        frame->gpu_timeline_epoch = Vulkan::ExecutorVkGpuTimelineCurrentFrameEpoch();
+        overlap_trace_frame_token = Vulkan::ExecutorVkGpuTimelineReserveFrameToken();
+        frame->overlap_trace_frame_token = overlap_trace_frame_token;
+    }
+#endif
+
+    {
+        std::scoped_lock lock{mutex};
+        requests.push({
+            .frame = frame,
+            .ready_tick = frame ? frame->ready_tick : 0,
+            .port = port,
+            .flip_arg = flip_arg,
+            .index = index,
+            .eop = is_eop,
+        });
+#ifdef __ANDROID__
+        // Publish the diagnostic frame boundary while the request queue remains locked.  The
+        // present thread cannot consume this exact Frame before its token-bearing boundary is
+        // visible, while the request itself has already been published as required by the
+        // VideoOut epoch contract.
+        Vulkan::ExecutorVkGpuTimelineFrameBoundary(flip_arg, is_eop,
+                                                   overlap_trace_frame_token);
+#endif
+    }
 #ifdef __ANDROID__
     ExecutorLogVideoOutPortState("internal_queued", port, index, index, flip_arg, is_eop);
 #endif
@@ -536,6 +581,9 @@ void VideoOutDriver::PresentThread(std::stop_token token) {
 
     Common::SetCurrentThreadName("shadPS4:PresentThread");
     Common::SetCurrentThreadRealtime(vblank_period);
+#ifdef __ANDROID__
+    ExecutorApplyPresentThreadAffinityAb();
+#endif
 
     Common::AccurateTimer timer{vblank_period};
 

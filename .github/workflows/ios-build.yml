@@ -3,32 +3,35 @@ name: ios ipa
 on:
   workflow_dispatch:
     inputs:
-      build_core:
-        description: Also try to compile the Funnel ARM renderer core for iOS
-        type: boolean
-        default: false
+      target:
+        description: What to build
+        type: choice
+        options:
+          - core
+          - full
+          - both
+        default: core
       marketing_version:
         description: CFBundleShortVersionString for the packaged app
         type: string
-        default: "1.0"
+        default: "128.9954"
   push:
     branches: [main]
-    paths:
-      - "ios/**"
-      - "scripts/package-ios-ipa.sh"
-      - ".github/workflows/ios-build.yml"
 
 env:
-  IOS_DEPLOYMENT_TARGET: "15.0"
+  IOS_DEPLOYMENT_TARGET: "17.0"
+  TARGET: ${{ github.event.inputs.target || 'core' }}
 
 jobs:
-  ipa:
-    name: build unsigned ipa
-    runs-on: macos-latest
-    timeout-minutes: 120
+  build:
+    name: build ios (${{ github.event.inputs.target || 'core' }})
+    runs-on: macos-14
+    timeout-minutes: 300
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
       - name: Toolchain report
         run: |
@@ -36,122 +39,174 @@ jobs:
           xcodebuild -version
           xcode-select -p
           xcrun --sdk iphoneos --show-sdk-version
-          xcrun --sdk iphoneos --show-sdk-path
           cmake --version | head -1
           ninja --version
+          rustc --version
+          cargo --version
+          sysctl -n hw.ncpu
 
-      - name: Configure iOS project
+      - name: Build x86-64 decoder (Rust, aarch64-apple-ios)
         run: |
           set -euo pipefail
-          BUILD_NUMBER="${GITHUB_RUN_NUMBER}"
-          REVISION="${GITHUB_SHA:0:12}"
-          VERSION="${{ github.event.inputs.marketing_version || '1.0' }}"
-          echo "LSX4_IOS_MARKETING_VERSION=${VERSION}" >> "$GITHUB_ENV"
-          cmake -S ios -B build-ios -G Ninja \
+          rustup target add aarch64-apple-ios
+          cd funnel-arm/src/common/iced_x86_ffi
+          cargo build --release --target aarch64-apple-ios --locked
+          test -f target/aarch64-apple-ios/release/liblsx_iced_decoder.a
+          echo "DECODER_LIBRARY=$PWD/target/aarch64-apple-ios/release/liblsx_iced_decoder.a" >> "$GITHUB_ENV"
+
+      - name: Restore FFmpeg build
+        if: env.TARGET == 'full' || env.TARGET == 'both'
+        uses: actions/cache@v4
+        with:
+          path: |
+            LSX4iOS/.build/media-iphoneos
+            LSX4iOS/.build/media-work
+          key: ffmpeg-iphoneos-${{ hashFiles('scripts/build-ffmpeg-android-pic.ps1') }}-${{ runner.os }}
+
+      - name: Build FFmpeg for iPhoneOS
+        if: env.TARGET == 'full' || env.TARGET == 'both'
+        run: |
+          set -euo pipefail
+          python3 LSX4iOS/RuntimeCore/build_media.py --sdk iphoneos
+          test -f LSX4iOS/.build/media-iphoneos/lib/libavcodec.a
+
+      - name: Fetch MoltenVK 1.4.2 (static, iOS arm64)
+        if: env.TARGET == 'full' || env.TARGET == 'both'
+        run: |
+          set -euo pipefail
+          mkdir -p build-deps
+          curl -fsSL --retry 5 --retry-all-errors \
+            -o build-deps/MoltenVK-ios.tar \
+            https://github.com/KhronosGroup/MoltenVK/releases/download/v1.4.2/MoltenVK-ios.tar
+          tar -xf build-deps/MoltenVK-ios.tar -C build-deps
+          MVK_LIB="$(find build-deps/MoltenVK -path '*ios-arm64/libMoltenVK.a' | head -1)"
+          test -n "$MVK_LIB"
+          lipo -info "$MVK_LIB"
+          echo "MOLTENVK_LIBRARY=$PWD/$MVK_LIB" >> "$GITHUB_ENV"
+
+      - name: Configure runtime core
+        if: env.TARGET == 'core' || env.TARGET == 'both'
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-ios-core -G Ninja \
             -DCMAKE_SYSTEM_NAME=iOS \
             -DCMAKE_OSX_SYSROOT=iphoneos \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DCMAKE_OSX_DEPLOYMENT_TARGET="${IOS_DEPLOYMENT_TARGET}" \
             -DCMAKE_BUILD_TYPE=Release \
-            -DLSX4_IOS_BUILD_REVISION="${REVISION}" \
-            -DLSX4_IOS_BUILD_NUMBER="${BUILD_NUMBER}" \
-            -DLSX4_IOS_MARKETING_VERSION="${VERSION}" \
-            -DLSX4_IOS_DEPLOYMENT_TARGET="${IOS_DEPLOYMENT_TARGET}" \
-            -DLSX4_IOS_BUILD_CORE="${{ github.event.inputs.build_core == 'true' && 'ON' || 'OFF' }}" \
-            2>&1 | tee build-ios-configure.log
+            -DLSX4_APPLE_CORE_BUILD_PROBE=ON \
+            -DLSX4_APPLE_DECODER_LIBRARY="${DECODER_LIBRARY}" \
+            2>&1 | tee configure-core.log
 
-      - name: Build app bundle
+      - name: Build runtime core probe
+        if: env.TARGET == 'core' || env.TARGET == 'both'
         run: |
           set -o pipefail
-          cmake --build build-ios --target LSX4 -j"$(sysctl -n hw.ncpu)" \
-            2>&1 | tee build-ios.log
+          cmake --build build-ios-core --target lsx4_shared_core_probe \
+            -j"$(sysctl -n hw.ncpu)" 2>&1 | tee build-core.log
 
-      - name: Package unsigned IPA
+      - name: Package core probe
+        if: env.TARGET == 'core' || env.TARGET == 'both'
         run: |
           set -euo pipefail
-          APP_PATH="$(find build-ios -maxdepth 3 -name 'LSX4.app' -type d | head -1)"
-          if [ -z "$APP_PATH" ]; then
-            echo "error: LSX4.app was not produced" >&2
-            find build-ios -maxdepth 3 -name '*.app' -o -maxdepth 2 -name 'LSX4' | head -20
-            exit 1
-          fi
-          IPA_NAME="LSX4-${LSX4_IOS_MARKETING_VERSION}-${GITHUB_RUN_NUMBER}-unsigned.ipa"
-          bash scripts/package-ios-ipa.sh "$APP_PATH" "$PWD/$IPA_NAME"
-          echo "IPA_PATH=$PWD/$IPA_NAME" >> "$GITHUB_ENV"
-          echo "APP_PATH=$APP_PATH" >> "$GITHUB_ENV"
+          APP="$(find build-ios-core -maxdepth 5 -name 'LSX4RuntimeProbe.app' -type d | head -1)"
+          test -n "$APP"
+          cp -R LSX4iOS/Resources/. "$APP/"
+          mkdir -p dist
+          rm -rf dist/Payload && mkdir -p dist/Payload
+          cp -R "$APP" dist/Payload/
+          (cd dist && zip -qry "../LSX4-core-${GITHUB_RUN_NUMBER}-unsigned.ipa" Payload)
+          echo "CORE_IPA=$PWD/LSX4-core-${GITHUB_RUN_NUMBER}-unsigned.ipa" >> "$GITHUB_ENV"
+          echo "CORE_APP=$APP" >> "$GITHUB_ENV"
 
-      - name: Verify runtime framework ABI
+      - name: Verify core probe bundle
+        if: env.TARGET == 'core' || env.TARGET == 'both'
         run: |
           set -euo pipefail
-          FW="$APP_PATH/Frameworks/LSX4Runtime.framework/LSX4Runtime"
-          if [ ! -f "$FW" ]; then
-            echo "error: LSX4Runtime.framework was not embedded in the app" >&2
-            find "$APP_PATH" -maxdepth 3 | head -40
-            exit 1
-          fi
-          lipo -info "$FW"
-          otool -L "$FW" | head -8
-          nm -gU "$FW" | awk '{print $NF}' | sort -u > exported.txt
-          echo "exported symbols: $(wc -l < exported.txt)"
-          missing=0
-          while read -r sym; do
-            case "$sym" in ""|\#*) continue;; esac
-            if ! grep -qx "_$sym" exported.txt; then
-              echo "missing symbol: $sym"
-              missing=$((missing + 1))
-            fi
-          done < ios/runtime/required-symbols.txt
-          echo "missing required symbols: $missing"
-          if [ "$missing" -ne 0 ]; then
-            exit 1
-          fi
+          BIN="$CORE_APP/LSX4RuntimeProbe"
+          test -f "$BIN"
+          lipo -info "$BIN"
+          size=$(stat -f%z "$BIN")
+          echo "core binary: $size bytes"
+          test "$size" -gt 200000
+          nm -gU "$BIN" | grep -q _LSX4RunSharedCoreProbe
+          nm -gU "$BIN" | grep -q _LSX4RuntimeProbeReportReady
+          echo "core probe verification ok"
 
-      - name: Verify runtime resources
+      - name: Configure full console runtime
+        if: env.TARGET == 'full' || env.TARGET == 'both'
         run: |
           set -euo pipefail
-          echo "CpuProfiles:    $(ls "$APP_PATH/CpuProfiles" | wc -l)"
-          echo "LocalLaunch:    $(ls "$APP_PATH/CpuProfiles/LocalLaunch" | wc -l)"
-          for f in IOSGamePatches.json IOSManagedOptimizations.json PS5IOSProfiles.json                    compatibility_catalog.json ConsoleStrings.json GoldStrings.json                    ReleaseStrings.json GenericCpuProfile.ini lsx4-local-jit.js; do
-            if [ ! -f "$APP_PATH/$f" ]; then
-              echo "error: missing bundle resource $f" >&2
-              exit 1
-            fi
-          done
-          test "$(ls "$APP_PATH/CpuProfiles"/*.ini | wc -l)" -ge 120
-          echo "resource check ok"
+          cmake -S . -B build-ios-full -G Ninja \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="${IOS_DEPLOYMENT_TARGET}" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLSX4_APPLE_BUILD_FULL_CONSOLE=ON \
+            -DLSX4_APPLE_FULL_CONSOLE_LINK_PROBE=ON \
+            -DLSX4_APPLE_FULL_CONSOLE_DEVICE_PROBE=ON \
+            -DLSX4_APPLE_DECODER_LIBRARY="${DECODER_LIBRARY}" \
+            -DLSX4_APPLE_MOLTENVK_LIBRARY="${MOLTENVK_LIBRARY}" \
+            -DLSX4_APPLE_MEDIA_ROOT="$PWD/LSX4iOS/.build/media-iphoneos" \
+            2>&1 | tee configure-full.log
 
-      - name: Verify IPA contents
+      - name: Build full console runtime
+        if: env.TARGET == 'full' || env.TARGET == 'both'
+        run: |
+          set -o pipefail
+          cmake --build build-ios-full --target lsx4_full_console_link_probe \
+            -j"$(sysctl -n hw.ncpu)" 2>&1 | tee build-full.log
+
+      - name: Package full console app
+        if: env.TARGET == 'full' || env.TARGET == 'both'
         run: |
           set -euo pipefail
-          unzip -l "$IPA_PATH" | head -24
-          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP_PATH/Info.plist"
-          /usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP_PATH/Info.plist"
-          /usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP_PATH/Info.plist"
-          size=$(stat -f%z "$IPA_PATH")
-          binary=$(stat -f%z "$APP_PATH/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP_PATH/Info.plist")")
-          echo "ipa size: $size bytes, app binary: $binary bytes"
-          if [ "$binary" -lt 20000 ]; then
-            echo "error: app binary is suspiciously small ($binary bytes)" >&2
-            exit 1
-          fi
+          APP="$(find build-ios-full -maxdepth 5 -name 'LSX4RuntimeProbe.app' -type d | head -1)"
+          test -n "$APP"
+          cp -R LSX4iOS/Resources/. "$APP/"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${{ github.event.inputs.marketing_version || '128.9954' }}" "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c "Add :MinimumOSVersion string ${IOS_DEPLOYMENT_TARGET}" "$APP/Info.plist" 2>/dev/null || \
+            /usr/libexec/PlistBuddy -c "Set :MinimumOSVersion ${IOS_DEPLOYMENT_TARGET}" "$APP/Info.plist"
+          mkdir -p dist
+          rm -rf dist/Payload && mkdir -p dist/Payload
+          cp -R "$APP" dist/Payload/
+          (cd dist && zip -qry "../LSX4-${GITHUB_RUN_NUMBER}-unsigned.ipa" Payload)
+          echo "FULL_IPA=$PWD/LSX4-${GITHUB_RUN_NUMBER}-unsigned.ipa" >> "$GITHUB_ENV"
+          echo "FULL_APP=$APP" >> "$GITHUB_ENV"
+
+      - name: Verify full console bundle
+        if: env.TARGET == 'full' || env.TARGET == 'both'
+        run: |
+          set -euo pipefail
+          BIN="$FULL_APP/LSX4RuntimeProbe"
+          test -f "$BIN"
+          lipo -info "$BIN"
+          size=$(stat -f%z "$BIN")
+          echo "full binary: $size bytes"
+          test "$size" -gt 5000000
+          otool -L "$BIN" | head -12
+          nm -gU "$BIN" | grep -q _vkGetInstanceProcAddr
+          echo "full console verification ok"
 
       - name: Compile error summary
         if: failure()
         run: |
-          set -o pipefail
-          for log in build-ios-configure.log build-ios.log; do
+          for log in configure-core.log build-core.log configure-full.log build-full.log; do
             [ -f "$log" ] || continue
             echo "=== $log ==="
-            grep -nE "error:|CMake Error|fatal error" "$log" | head -60 || echo "(no compiler errors)"
+            grep -nE "error:|CMake Error|fatal error|ld: " "$log" | head -80 || echo "(no errors in this log)"
           done
 
-      - name: Upload IPA
-        if: always() && env.IPA_PATH != ''
+      - name: Upload IPAs
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: lsx4-ios-unsigned-ipa
-          path: ${{ env.IPA_PATH }}
-          if-no-files-found: error
+          path: |
+            LSX4-core-*-unsigned.ipa
+            LSX4-[0-9]*-unsigned.ipa
+          if-no-files-found: warn
 
       - name: Upload build logs
         if: always()
@@ -159,6 +214,8 @@ jobs:
         with:
           name: lsx4-ios-build-logs
           path: |
-            build-ios.log
-            build-ios-configure.log
+            configure-core.log
+            build-core.log
+            configure-full.log
+            build-full.log
           if-no-files-found: ignore

@@ -43,9 +43,14 @@ void SetManagedVulkanDriverOptimization(bool enabled) noexcept;
 [[nodiscard]] bool IsManagedVulkanDriverOptimization() noexcept;
 [[nodiscard]] bool IsManagedVulkanStateDeduplication() noexcept;
 [[nodiscard]] bool IsManagedVulkanPipelineBindDeduplication() noexcept;
-[[nodiscard]] bool IsManagedVulkanDescriptorDeduplication() noexcept;
+[[nodiscard]] bool IsManagedVulkanPushConstantDeduplication() noexcept;
+[[nodiscard]] bool IsManagedVulkanExactReadOnlyBufferBindReuse() noexcept;
+[[nodiscard]] bool IsManagedVulkanExactSurfaceBindBatch() noexcept;
+[[nodiscard]] bool IsManagedVulkanDescriptorDeduplication(
+    bool profile_allows_exact_write_dedup_ab) noexcept;
 [[nodiscard]] bool IsManagedVulkanVertexBindDeduplication() noexcept;
 [[nodiscard]] bool IsManagedVulkanTransferCoalescing() noexcept;
+[[nodiscard]] bool IsManagedVulkanHleTransferDeferral() noexcept;
 [[nodiscard]] bool IsManagedVulkanSubmitCoalescing() noexcept;
 [[nodiscard]] bool IsManagedVulkanRenderScopeReuse() noexcept;
 

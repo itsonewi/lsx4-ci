@@ -25,6 +25,18 @@ class Instance;
 class Scheduler;
 class DescriptorHeap;
 
+void RecordPipelineDescriptorTopology(
+    bool uses_push_descriptors, u32 descriptor_bindings,
+    u32 max_push_descriptors,
+    u32 max_update_after_bind_descriptors) noexcept;
+void RecordRendererImageCreationTopology(
+    bool mutable_format, bool extended_usage, bool color_storage,
+    bool depth, bool block, u64 allocation_bytes,
+    u32 bounded_format_list_entries) noexcept;
+void RecordRendererImageViewTopology(bool format_reinterpreted,
+                                     bool storage_view, u32 base_format,
+                                     u32 view_format) noexcept;
+
 class Pipeline {
 public:
     Pipeline(const Instance& instance, Scheduler& scheduler, DescriptorHeap& desc_heap,
@@ -68,6 +80,20 @@ public:
 
     const Shader::Info* TryGetStage(Shader::LogicalStage stage) const noexcept {
         return stages[u32(stage)];
+    }
+
+    // Serialized background warm-up owns metadata-only Shader::Info objects:
+    // their persistent resource layout is valid, but runtime user-data spans
+    // are intentionally empty.  Once a foreground lookup has refreshed the
+    // canonical Program::info, point the already-compiled pipeline at that
+    // live object.  This is a pointer publication on the GPU command thread;
+    // it does not introduce guest/host or Vulkan synchronization.
+    void RebindStageInfo(Shader::LogicalStage stage,
+                         const Shader::Info* info) noexcept {
+        auto& current = stages[u32(stage)];
+        if (current != info) [[unlikely]] {
+            current = info;
+        }
     }
 
     bool IsCompute() const {

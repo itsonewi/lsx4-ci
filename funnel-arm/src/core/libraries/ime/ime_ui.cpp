@@ -5,6 +5,7 @@
 #include <vector>
 #include "ime_ui.h"
 #include "imgui/imgui_std.h"
+#include "imgui/renderer/imgui_core.h"
 
 namespace Libraries::Ime {
 
@@ -230,13 +231,14 @@ void ImeUi::Draw() {
 
         SetCursorPosX(button_start_pos);
 
-        if (Button(button_text, BUTTON_SIZE) || (IsKeyPressed(ImGuiKey_Enter))) {
+        if (Button(button_text, BUTTON_SIZE) ||
+            ImGui::Core::ConsumeHostTextSubmit(GetID("##ImeInput")) || IsKeyPressed(ImGuiKey_Enter)) {
             state->SendEnterEvent();
         }
 
         SameLine(0.0f, button_spacing);
 
-        if (Button("Close##ImeClose", BUTTON_SIZE)) {
+        if (Button("Close##ImeClose", BUTTON_SIZE) || IsKeyPressed(ImGuiKey_Escape)) {
             state->SendCloseEvent();
         }
     }
