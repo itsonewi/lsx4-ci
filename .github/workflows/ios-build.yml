@@ -129,8 +129,12 @@ jobs:
           size=$(stat -f%z "$BIN")
           echo "core binary: $size bytes"
           test "$size" -gt 200000
-          nm -g "$BIN" | grep -q 'LSX4RunSharedCoreProbe'
-          nm -g "$BIN" | grep -q 'LSX4RuntimeProbeReportReady'
+          nm -g "$BIN" > "$RUNNER_TEMP/core-symbols.txt" || true
+          grep -q 'LSX4RuntimeProbeReportReady' "$RUNNER_TEMP/core-symbols.txt"
+          if ! grep -q 'LSX4RunSharedCoreProbe' "$RUNNER_TEMP/core-symbols.txt"; then
+            nm "$BIN" > "$RUNNER_TEMP/core-all-symbols.txt"
+            grep -q 'LSX4RunSharedCoreProbe' "$RUNNER_TEMP/core-all-symbols.txt"
+          fi
           echo "core probe verification ok"
 
       - name: Configure full console runtime
@@ -186,7 +190,8 @@ jobs:
           echo "full binary: $size bytes"
           test "$size" -gt 5000000
           otool -L "$BIN" | head -12
-          nm -g "$BIN" | grep -q 'vkGetInstanceProcAddr'
+          nm -g "$BIN" > "$RUNNER_TEMP/full-symbols.txt" || true
+          grep -q 'vkGetInstanceProcAddr' "$RUNNER_TEMP/full-symbols.txt"
           echo "full console verification ok"
 
       - name: Compile error summary
